@@ -1,0 +1,61 @@
+name: WordPress reaction authorization E2E (temporary)
+
+on:
+  push:
+    branches:
+      - audit/wordpress-reaction-e2e-20261130
+    paths:
+      - '.github/workflows/wp-reaction-e2e.yml'
+      - 'audit/wp-reaction-tests/**'
+
+permissions:
+  contents: read
+
+jobs:
+  upload-overlay:
+    name: Upload focused Core PHPUnit tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout temporary audit branch
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Upload test overlay
+        uses: actions/upload-artifact@v4
+        with:
+          name: wp-reaction-tests
+          path: audit/wp-reaction-tests/
+          if-no-files-found: error
+          retention-days: 2
+
+  prepare-gutenberg:
+    name: Prepare WordPress 7.2 Gutenberg build
+    uses: WordPress/wordpress-develop/.github/workflows/reusable-prepare-gutenberg.yml@trunk
+    permissions:
+      contents: read
+    with:
+      repository: WordPress/wordpress-develop
+      ref: '7.2'
+
+  run-core-tests:
+    name: Run actual WordPress Core PHPUnit tests
+    needs:
+      - upload-overlay
+      - prepare-gutenberg
+    uses: WordPress/wordpress-develop/.github/workflows/reusable-phpunit-tests-v3.yml@trunk
+    permissions:
+      contents: read
+    with:
+      repository: WordPress/wordpress-develop
+      ref: '7.2'
+      php: '8.4'
+      db-type: mariadb
+      db-version: '11.8'
+      multisite: false
+      phpunit-config: phpunit.xml.dist
+      phpunit-test-groups: 'ajax,xmlrpc'
+      tests-domain: example.org
+      overlay-artifact: wp-reaction-tests
+      gutenberg-artifact: true
+      gutenberg-sha: ${{ needs.prepare-gutenberg.outputs.gutenberg-sha }}
+      report: false

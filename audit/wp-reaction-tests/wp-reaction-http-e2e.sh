@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
 # Real HTTP end-to-end proof against the WordPress Core local Docker environment.
-# Runs only against the disposable WordPress test site created by npm run env:install.
 set -Eeuo pipefail
 
 BASE_URL="http://localhost:${LOCAL_PORT:-8889}"
@@ -15,14 +14,12 @@ COOKIE_JAR="$TMP_DIR/cookies.txt"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 wpcli() {
-  npm --silent run env:cli -- "$@"
+  npm --silent run env:cli -- "$@" --path=/var/www/src
 }
-
 fail() {
   echo "FAIL: $*" >&2
   exit 1
 }
-
 for binary in curl jq python3; do
   command -v "$binary" >/dev/null 2>&1 || fail "Missing required command: $binary"
 done
@@ -86,14 +83,12 @@ from html.parser import HTMLParser
 import sys
 
 path, expected_id = sys.argv[1], sys.argv[2]
-
 class FormParser(HTMLParser):
     def __init__(self):
         super().__init__()
         self.in_trash_form = False
         self.fields = {}
         self.candidate = {}
-
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
         if tag == 'form':
@@ -103,7 +98,6 @@ class FormParser(HTMLParser):
             name = attrs.get('name')
             if name:
                 self.candidate[name] = attrs.get('value', '')
-
     def handle_endtag(self, tag):
         if tag == 'form' and self.in_trash_form:
             if (self.candidate.get('action') == 'trashcomment'

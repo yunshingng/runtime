@@ -7,6 +7,12 @@ on:
     paths:
       - '.github/workflows/wp-reaction-e2e.yml'
       - 'audit/wp-reaction-tests/**'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/wp-reaction-e2e.yml'
+      - 'audit/wp-reaction-tests/**'
 
 permissions:
   contents: read
@@ -38,24 +44,100 @@ jobs:
       ref: '7.2'
 
   run-core-tests:
-    name: Run actual WordPress Core PHPUnit tests
+    name: Run WordPress 7.2 Core PHPUnit tests
     needs:
       - upload-overlay
       - prepare-gutenberg
-    uses: WordPress/wordpress-develop/.github/workflows/reusable-phpunit-tests-v3.yml@trunk
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
     permissions:
       contents: read
-    with:
-      repository: WordPress/wordpress-develop
-      ref: '7.2'
-      php: '8.4'
-      db-type: mariadb
-      db-version: '11.8'
-      multisite: false
-      phpunit-config: phpunit.xml.dist
-      phpunit-test-groups: 'ajax,xmlrpc'
-      tests-domain: example.org
-      overlay-artifact: wp-reaction-tests
-      gutenberg-artifact: true
-      gutenberg-sha: ${{ needs.prepare-gutenberg.outputs.gutenberg-sha }}
-      report: false
+    env:
+      LOCAL_PHP: '8.4-fpm'
+      LOCAL_PHP_XDEBUG: 'false'
+      LOCAL_PHP_XDEBUG_MODE: 'develop,debug'
+      LOCAL_PHP_PCOV: 'false'
+      LOCAL_DB_TYPE: mariadb
+      LOCAL_DB_VERSION: '11.8'
+      LOCAL_PHP_MEMCACHED: 'false'
+      LOCAL_WP_TESTS_DOMAIN: example.org
+      PHPUNIT_CONFIG: phpunit.xml.dist
+      PUPPETEER_SKIP_DOWNLOAD: 'true'
+    steps:
+      - name: Checkout WordPress 7.2 source
+        uses: actions/checkout@v4
+        with:
+          repository: WordPress/wordpress-develop
+          ref: '7.2'
+          persist-credentials: false
+
+      - name: Download reaction test overlay
+        uses: actions/download-artifact@v4
+        with:
+          name: wp-reaction-tests
+          path: .
+
+      - name: Download prepared Gutenberg build
+        uses: actions/download-artifact@v4
+        with:
+          name: gutenberg-build-7.2
+          path: gutenberg
+          include-hidden-files: true
+
+      - name: Configure local environment identity
+        run: |
+          echo "PHP_FPM_UID=$(id -u)" >> "$GITHUB_ENV"
+          echo "PHP_FPM_GID=$(id -g)" >> "$GITHUB_ENV"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
+      - name: Set up PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          coverage: none
+
+      - name: Install Composer dependencies
+        uses: ramsey/composer-install@v4
+        with:
+          custom-cache-suffix: wordpress-7.2-reaction-e2e
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Build WordPress development assets
+        run: npm run build:dev
+        env:
+          GUTENBERG_EXPECTED_SHA: ${{ needs.prepare-gutenberg.outputs.gutenberg-sha }}
+
+      - name: Pull WordPress test containers
+        run: npm run env:pull
+
+      - name: Start WordPress test containers
+        run: npm run env:start
+
+      - name: Install WordPress test site
+        run: npm run env:install
+
+      - name: Run actual AJAX and XML-RPC Core tests
+        run: |
+          node ./tools/local-env/scripts/docker.js run php ./vendor/bin/phpunit \
+            --verbose \
+            -c "${PHPUNIT_CONFIG}" \
+            --group "ajax,xmlrpc" \
+            --fail-on-empty-test-suite
+
+      - name: Upload PHPUnit evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wp-reaction-phpunit-evidence
+          path: |
+            tests/phpunit/build/logs/junit.xml
+            tests/phpunit/build/logs/
+          if-no-files-found: warn
+          retention-days: 7

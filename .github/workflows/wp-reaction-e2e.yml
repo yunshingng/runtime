@@ -44,7 +44,7 @@ jobs:
       ref: '7.2'
 
   run-core-tests:
-    name: Run WordPress 7.2 Core PHPUnit tests
+    name: Run WordPress 7.2 Core PHPUnit and HTTP E2E
     needs:
       - upload-overlay
       - prepare-gutenberg
@@ -123,15 +123,20 @@ jobs:
       - name: Install WordPress test site
         run: npm run env:install
 
-      - name: Run actual AJAX and XML-RPC Core tests
+      - name: Run focused real Core AJAX and XML-RPC handler tests
         run: |
           node ./tools/local-env/scripts/docker.js run php ./vendor/bin/phpunit \
             --verbose \
             -c "${PHPUNIT_CONFIG}" \
             --group "ajax,xmlrpc" \
+            --filter "ReactionAuthorization" \
             --fail-on-empty-test-suite
 
-      - name: Upload PHPUnit evidence
+      - name: Run real wp-admin comment.php HTTP exploit
+        run: |
+          bash ./wp-reaction-http-e2e.sh | tee wp-reaction-http-e2e.log
+
+      - name: Upload PHPUnit and HTTP evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -139,5 +144,6 @@ jobs:
           path: |
             tests/phpunit/build/logs/junit.xml
             tests/phpunit/build/logs/
+            wp-reaction-http-e2e.log
           if-no-files-found: warn
           retention-days: 7

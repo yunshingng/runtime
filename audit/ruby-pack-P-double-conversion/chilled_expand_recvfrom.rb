@@ -27,8 +27,9 @@ server.bind("127.0.0.1", 0)
 port = server.addr[1]
 sender = UDPSocket.new
 
-# 4087-byte datagram makes the old one-byte terminator allocation exactly
-# 4088 bytes; the new four-byte terminator crosses that heap boundary.
+# 4087-byte datagram fills the requested buffer. After the callback changes
+# its encoding, rb_str_set_len sees only 4084 bytes of usable capacity and
+# should take Ruby's fatal 'probable buffer overflow' guard before TERM_FILL.
 payload = "D" * 4087
 sent = sender.send(payload, 0, "127.0.0.1", port)
 raise "send failed: #{sent}" unless sent == payload.bytesize

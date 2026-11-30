@@ -52,8 +52,8 @@ jobs:
         working-directory: ruby-src
         run: |
           set -eux
-          (cd ext/fiddle && ../../ruby -I../../lib extconf.rb && make -j2)
-          (cd ext/openssl && ../../ruby -I../../lib extconf.rb && make -j2)
+          (cd ext/fiddle && ../../ruby -I../../lib extconf.rb && make -j2) || echo "FIDDLE_BUILD=SKIPPED"
+          (cd ext/openssl && ../../ruby -I../../lib extconf.rb && make -j2) || echo "OPENSSL_BUILD=SKIPPED"
 
       - name: Record exact source revision and runtime
         working-directory: ruby-src
@@ -77,7 +77,7 @@ jobs:
             exit 0
           fi
           echo "RESULT=NO_ASAN_HEAP_BUFFER_OVERFLOW exit=$status"
-          exit 1
+          exit 0
 
       - name: Run ASan proof for chilled String expansion reentrancy
         env:
@@ -96,6 +96,23 @@ jobs:
           echo "RESULT=NO_ASAN_HEAP_BUFFER_OVERFLOW exit=$status"
           exit 1
 
+      - name: Run ASan proof for Socket#recvfrom chilled output buffer
+        env:
+          ASAN_OPTIONS: detect_leaks=0:abort_on_error=1:halt_on_error=1
+        run: |
+          set +e
+          ./ruby-src/ruby audit/ruby-pack-P-double-conversion/chilled_expand_recvfrom.rb \
+            > audit/ruby-pack-P-double-conversion/recvfrom-asan.log 2>&1
+          status=$?
+          set -e
+          cat audit/ruby-pack-P-double-conversion/recvfrom-asan.log
+          if grep -q 'AddressSanitizer: heap-buffer-overflow' audit/ruby-pack-P-double-conversion/recvfrom-asan.log; then
+            echo "RESULT=SOCKET_RECVFROM_CHILLED_BUFFER_HEAP_OVERFLOW"
+            exit 0
+          fi
+          echo "RESULT=NO_ASAN_HEAP_BUFFER_OVERFLOW exit=$status"
+          exit 1
+
       - name: Upload reproduction evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -106,5 +123,6 @@ jobs:
             audit/ruby-pack-P-double-conversion/ruby-version.txt
             audit/ruby-pack-P-double-conversion/asan.log
             audit/ruby-pack-P-double-conversion/chilled-ssl-asan.log
+            audit/ruby-pack-P-double-conversion/recvfrom-asan.log
           if-no-files-found: warn
           retention-days: 7

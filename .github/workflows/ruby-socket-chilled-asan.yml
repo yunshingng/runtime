@@ -54,6 +54,43 @@ jobs:
           ./autogen.sh
           ./configure --disable-install-doc --disable-yjit --disable-rjit
           make -j2
+      - name: Build minimal ASan C helper for rb_str_modify_expand
+        run: |
+          CONFIG_HEADER="$(find ruby-src -path '*/ruby/config.h' -print -quit)"
+          if [ -z "$CONFIG_HEADER" ]; then
+            echo "ruby/config.h not found"
+            find ruby-src -name config.h -o -name rbconfig.rb
+            exit 1
+          fi
+          CONFIG_INCLUDE="$(dirname "$(dirname "$CONFIG_HEADER")")"
+          gcc -O1 -g -fsanitize=address -fno-omit-frame-pointer \
+            -fPIC -shared \
+            -I ruby-src/include -I "$CONFIG_INCLUDE" \
+            -I ruby-src/.ext/common -I ruby-src \
+            -o audit/ruby-pack-P-double-conversion/expand_outbuf.so \
+            audit/ruby-pack-P-double-conversion/expand_outbuf.c
+
+      - name: Run direct ASan proof for Ruby String terminator-width reentrancy
+        env:
+          ASAN_OPTIONS: detect_leaks=0:abort_on_error=1:halt_on_error=1
+          RUBYOPT: --disable-gems
+        run: |
+          set +e
+          ./ruby-src/ruby \
+            -I ruby-src/.ext/common \
+            audit/ruby-pack-P-double-conversion/chilled_expand_direct.rb \
+            > audit/ruby-pack-P-double-conversion/direct-asan.log 2>&1
+          status=$?
+          set -e
+          cat audit/ruby-pack-P-double-conversion/direct-asan.log
+          if grep -q 'AddressSanitizer: heap-buffer-overflow' \
+              audit/ruby-pack-P-double-conversion/direct-asan.log; then
+            echo "RESULT=CORE_RB_STR_MODIFY_EXPAND_TERMINATOR_HEAP_OVERFLOW"
+            exit 0
+          fi
+          echo "RESULT=NO_ASAN_HEAP_BUFFER_OVERFLOW exit=$status"
+          exit 1
+
       - name: Build ASan-instrumented Socket extension
         working-directory: ruby-src/ext/socket
         run: |

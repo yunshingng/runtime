@@ -10,8 +10,8 @@ $buffer = eval('$buffer = ""')
 $mutate_buffer = true
 
 module ChilledBufferMutation
-  def warn(message, category: nil, **kwargs)
-    if $mutate_buffer && category == :deprecated
+  def warn(message, **kwargs)
+    if $mutate_buffer
       $mutate_buffer = false
       $buffer.force_encoding(UTF32)
       return nil

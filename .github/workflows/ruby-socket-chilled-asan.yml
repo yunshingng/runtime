@@ -71,6 +71,15 @@ jobs:
             -o audit/ruby-pack-P-double-conversion/expand_outbuf.so \
             audit/ruby-pack-P-double-conversion/expand_outbuf.c
 
+      - name: Verify UTF-32BE extension is loadable
+        env:
+          RUBYOPT: --disable-gems
+        run: |
+          echo "UTF-32BE extension paths:"
+          find ruby-src -name 'utf_32be.so' -o -name 'utf_32le.so'
+          ./ruby-src/ruby -I ruby-src -I ruby-src/.ext/common \
+            -e 'enc = Encoding.find("UTF-32BE"); abort "wrong encoding" unless enc.max_char_size == 4; puts "ENCODING_OK=#{enc}"'
+
       - name: Run direct ASan proof for Ruby String terminator-width reentrancy
         env:
           ASAN_OPTIONS: detect_leaks=0:abort_on_error=1:halt_on_error=1
@@ -78,7 +87,7 @@ jobs:
         run: |
           set +e
           ./ruby-src/ruby \
-            -I ruby-src/.ext/common \
+            -I ruby-src -I ruby-src/.ext/common \
             audit/ruby-pack-P-double-conversion/chilled_expand_direct.rb \
             > audit/ruby-pack-P-double-conversion/direct-asan.log 2>&1
           status=$?
@@ -109,7 +118,7 @@ jobs:
         run: |
           git -C ruby-src rev-parse HEAD | tee "audit/ruby-pack-P-double-conversion/${{ matrix.ruby-ref }}.sha"
           ./ruby-src/ruby -v
-          RUBYOPT=--disable-gems ./ruby-src/ruby -I ruby-src/.ext/common -I ruby-src/ext/socket/lib -I ruby-src/ext/socket -e 'require "socket"; puts "Socket loaded"'
+          RUBYOPT=--disable-gems ./ruby-src/ruby -I ruby-src -I ruby-src/.ext/common -I ruby-src/ext/socket/lib -I ruby-src/ext/socket -e 'require "socket"; puts "Socket loaded"'
           set +e
           RUBYOPT=--disable-gems ./ruby-src/ruby -I ruby-src/.ext/common -I ruby-src/ext/socket/lib -I ruby-src/ext/socket audit/ruby-pack-P-double-conversion/chilled_expand_recvfrom.rb \
             > "audit/ruby-pack-P-double-conversion/${{ matrix.ruby-ref }}-recvfrom-asan.log" 2>&1

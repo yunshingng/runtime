@@ -1,0 +1,45 @@
+# Intentionally no frozen_string_literal comment: +buffer+ must be a chilled literal.
+require "socket"
+
+Warning[:deprecated] = true
+$buffer = "x"
+$mutate_buffer = true
+
+module ChilledBufferMutation
+  def warn(message, category: nil, **kwargs)
+    if $mutate_buffer && category == :deprecated
+      $mutate_buffer = false
+      # Reenter String mutation from the chilled-literal warning callback.
+      # This changes TERM_LEN from 1 to 4 after rb_str_modify_expand cached it.
+      $buffer.force_encoding(Encoding::UTF_32BE)
+      return nil
+    end
+    super
+  end
+end
+
+Warning.singleton_class.prepend(ChilledBufferMutation)
+
+server = UDPSocket.new
+server.bind("127.0.0.1", 0)
+port = server.addr[1]
+sender = UDPSocket.new
+
+payload = "D" * 4096
+sent = sender.send(payload, 0, "127.0.0.1", port)
+raise "send failed: #{sent}" unless sent == payload.bytesize
+
+puts "buffer_before=#{ $buffer.bytesize }"
+puts "buffer_encoding_before=#{ $buffer.encoding }"
+puts "datagram_size=#{payload.bytesize}"
+
+# rsock_strbuf() calls rb_str_modify_expand() on the chilled outbuf.
+# recvfrom(2) writes exactly 4096 bytes. rb_str_set_len() then writes a
+# terminator using the reentrantly changed UTF-32BE terminator width.
+result, address = server.recvfrom(payload.bytesize, 0, $buffer)
+
+puts "result_bytesize=#{result.bytesize}"
+puts "result_encoding=#{result.encoding}"
+puts "RESULT=RECVFROM_RETURNED"
+server.close
+sender.close

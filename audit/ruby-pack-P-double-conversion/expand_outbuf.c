@@ -1,12 +1,7 @@
 #include "ruby.h"
 #include <string.h>
 
-/*
- * Minimal model of the CRuby Socket path:
- *   rsock_strbuf() -> rb_str_modify_expand()
- *   recvfrom(2) writes maxlen bytes
- *   rb_str_set_len() writes the encoding-sized terminator
- */
+/* Model rsock_strbuf -> native receive -> rb_str_set_len. */
 static VALUE
 expand_and_fill(VALUE self, VALUE str, VALUE size_value)
 {
@@ -14,7 +9,7 @@ expand_and_fill(VALUE self, VALUE str, VALUE size_value)
     long len = RSTRING_LEN(str);
 
     if (size < 0) {
-        rb_raise(rb_eArgError, "size must be non-negative");
+        rb_raise(rb_eArgError, "negative size");
     }
 
     if (len >= size) {
@@ -24,8 +19,8 @@ expand_and_fill(VALUE self, VALUE str, VALUE size_value)
         rb_str_modify_expand(str, size - len);
     }
 
-    /* Model a full-length recvfrom(2) write. */
-    memset(RSTRING_PTR(str), 'A', (size_t)size);
+    /* Simulate the native recvfrom(2) write into the prepared output buffer. */
+    memset(RSTRING_PTR(str), 'D', (size_t)size);
     rb_str_set_len(str, size);
     return str;
 }

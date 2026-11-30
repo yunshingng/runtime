@@ -2,7 +2,7 @@
 require "socket"
 
 UTF32 = Encoding.find("UTF-32BE")
-raise "UTF-32BE must have four-byte minimum characters" unless UTF32.name == "UTF-32BE"
+raise "UTF-32BE encoding not loaded" unless UTF32.name == "UTF-32BE"
 
 Warning[:deprecated] = true
 $VERBOSE = false
@@ -13,8 +13,6 @@ module ChilledBufferMutation
   def warn(message, category: nil, **kwargs)
     if $mutate_buffer && category == :deprecated
       $mutate_buffer = false
-      # Reenter String mutation from the chilled-literal warning callback.
-      # This changes TERM_LEN from 1 to 4 after rb_str_modify_expand cached it.
       $buffer.force_encoding(UTF32)
       return nil
     end
@@ -29,7 +27,8 @@ server.bind("127.0.0.1", 0)
 port = server.addr[1]
 sender = UDPSocket.new
 
-payload = "D" * 4096
+# 1024 valid UTF-32BE U+0041 code points = 4096 bytes.
+payload = "\x00\x00\x00A" * 1024
 sent = sender.send(payload, 0, "127.0.0.1", port)
 raise "send failed: #{sent}" unless sent == payload.bytesize
 
@@ -37,9 +36,6 @@ puts "buffer_before=#{ $buffer.bytesize }"
 puts "buffer_encoding_before=#{ $buffer.encoding }"
 puts "datagram_size=#{payload.bytesize}"
 
-# BasicSocket#recv(maxlen, flags, outbuf) is the documented API. It calls
-# rsock_strbuf(), then recvfrom(2) writes exactly 4096 bytes. rb_str_set_len()
-# then writes a terminator using the reentrantly changed UTF-32BE term width.
 result = server.recv(payload.bytesize, 0, $buffer)
 
 puts "result_bytesize=#{result.bytesize}"

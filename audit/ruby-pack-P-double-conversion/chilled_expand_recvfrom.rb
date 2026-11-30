@@ -44,6 +44,8 @@ result = server.recv(payload.bytesize, 0, $buffer)
 
 puts "result_bytesize=#{result.bytesize}"
 puts "result_encoding=#{result.encoding}"
+raise "Warning.warn callback was not invoked" if $mutate_buffer
+raise "output buffer encoding was not changed" unless $buffer.encoding == UTF32
 puts "RESULT=RECVFROM_RETURNED"
 server.close
 sender.close

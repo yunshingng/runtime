@@ -3,7 +3,7 @@ require "socket"
 
 Warning[:deprecated] = true
 $VERBOSE = false
-$buffer = eval('$buffer = "x"')
+$buffer = eval('$buffer = ""')
 $mutate_buffer = true
 
 module ChilledBufferMutation

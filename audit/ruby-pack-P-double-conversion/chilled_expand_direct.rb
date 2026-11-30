@@ -1,4 +1,7 @@
 # Intentionally no frozen_string_literal comment: this must be a chilled literal.
+
+UTF32 = Encoding.find("UTF-32BE")
+raise "UTF-32BE must have four-byte minimum characters" unless UTF32.min_char_size == 4
 Warning[:deprecated] = true
 $VERBOSE = false
 
@@ -9,7 +12,7 @@ module ChilledBufferMutation
   def warn(message, category: nil, **kwargs)
     if $mutate_buffer && category == :deprecated
       $mutate_buffer = false
-      $buffer.force_encoding(Encoding.find("UTF-32BE"))
+      $buffer.force_encoding(UTF32)
       return nil
     end
     super

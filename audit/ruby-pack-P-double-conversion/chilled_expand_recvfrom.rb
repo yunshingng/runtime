@@ -1,6 +1,9 @@
 # Intentionally no frozen_string_literal comment: +buffer+ must be a chilled literal.
 require "socket"
 
+UTF32 = Encoding.find("UTF-32BE")
+raise "UTF-32BE must have four-byte minimum characters" unless UTF32.min_char_size == 4
+
 Warning[:deprecated] = true
 $VERBOSE = false
 $buffer = eval('$buffer = ""')
@@ -12,7 +15,7 @@ module ChilledBufferMutation
       $mutate_buffer = false
       # Reenter String mutation from the chilled-literal warning callback.
       # This changes TERM_LEN from 1 to 4 after rb_str_modify_expand cached it.
-      $buffer.force_encoding(Encoding.find("UTF-32BE"))
+      $buffer.force_encoding(UTF32)
       return nil
     end
     super

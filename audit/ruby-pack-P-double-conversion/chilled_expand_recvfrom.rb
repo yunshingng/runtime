@@ -12,7 +12,7 @@ module ChilledBufferMutation
       $mutate_buffer = false
       # Reenter String mutation from the chilled-literal warning callback.
       # This changes TERM_LEN from 1 to 4 after rb_str_modify_expand cached it.
-      $buffer.force_encoding(Encoding::UTF_32BE)
+      $buffer.force_encoding(Encoding.find("UTF-32BE"))
       return nil
     end
     super

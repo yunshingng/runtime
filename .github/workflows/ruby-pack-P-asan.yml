@@ -1,0 +1,85 @@
+name: CRuby Array#pack P conversion reentrancy (ASan)
+
+on:
+  push:
+    branches:
+      - audit/ruby-pack-P-double-conversion-20261201
+    paths:
+      - '.github/workflows/ruby-pack-P-asan.yml'
+      - 'audit/ruby-pack-P-double-conversion/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  asan-reproduction:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout harness
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Checkout current CRuby master
+        uses: actions/checkout@v4
+        with:
+          repository: ruby/ruby
+          ref: master
+          path: ruby-src
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential autoconf bison pkg-config \
+            libssl-dev libyaml-dev zlib1g-dev libffi-dev \
+            libreadline-dev libgmp-dev libncurses-dev
+
+      - name: Configure CRuby master with AddressSanitizer
+        working-directory: ruby-src
+        env:
+          CFLAGS: -O1 -g -fsanitize=address -fno-omit-frame-pointer
+          LDFLAGS: -fsanitize=address
+        run: |
+          ./autogen.sh
+          ./configure --disable-install-doc --disable-yjit --disable-rjit
+          make -j2
+
+      - name: Record exact source revision and runtime
+        working-directory: ruby-src
+        run: |
+          git rev-parse HEAD | tee ../audit/ruby-pack-P-double-conversion/ruby-master.sha
+          ./ruby -v | tee ../audit/ruby-pack-P-double-conversion/ruby-version.txt
+          ./ruby -e 'require "fiddle"; puts "Fiddle=#{Fiddle::VERSION}"' | tee -a ../audit/ruby-pack-P-double-conversion/ruby-version.txt
+
+      - name: Run ASan proof
+        env:
+          ASAN_OPTIONS: detect_leaks=0:abort_on_error=1:halt_on_error=1
+        run: |
+          set +e
+          ./ruby-src/ruby audit/ruby-pack-P-double-conversion/pack_p_double_to_str.rb \
+            > audit/ruby-pack-P-double-conversion/asan.log 2>&1
+          status=$?
+          set -e
+          cat audit/ruby-pack-P-double-conversion/asan.log
+          if grep -q 'AddressSanitizer: heap-buffer-overflow' audit/ruby-pack-P-double-conversion/asan.log; then
+            echo "RESULT=PACK_P_DOUBLE_TO_STR_HEAP_BUFFER_OVERFLOW"
+            exit 0
+          fi
+          echo "RESULT=NO_ASAN_HEAP_BUFFER_OVERFLOW exit=$status"
+          exit 1
+
+      - name: Upload reproduction evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ruby-pack-P-asan-evidence
+          path: |
+            audit/ruby-pack-P-double-conversion/ruby-master.sha
+            audit/ruby-pack-P-double-conversion/ruby-version.txt
+            audit/ruby-pack-P-double-conversion/asan.log
+          if-no-files-found: warn
+          retention-days: 7

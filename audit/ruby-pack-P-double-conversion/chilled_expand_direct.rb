@@ -1,7 +1,7 @@
 # Intentionally no frozen_string_literal comment: this must be a chilled literal.
 
 UTF32 = Encoding.find("UTF-32BE")
-raise "UTF-32BE must have four-byte minimum characters" unless UTF32.min_char_size == 4
+raise "UTF-32BE must have four-byte minimum characters" unless UTF32.max_char_size == 4
 Warning[:deprecated] = true
 $VERBOSE = false
 

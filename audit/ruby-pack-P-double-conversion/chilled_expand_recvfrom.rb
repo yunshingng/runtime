@@ -2,6 +2,7 @@
 require "socket"
 
 Warning[:deprecated] = true
+$VERBOSE = false
 $buffer = "x"
 $mutate_buffer = true
 

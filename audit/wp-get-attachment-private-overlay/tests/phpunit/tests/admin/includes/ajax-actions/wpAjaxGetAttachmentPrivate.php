@@ -44,7 +44,12 @@ class Tests_wp_ajax_get_attachment_private_attachment extends WP_Ajax_UnitTestCa
 		$_POST    = array( 'id' => $attachment_id );
 		$_REQUEST = $_POST;
 
-		$this->_handleAjax( 'get-attachment' );
+		try {
+			$this->_handleAjax( 'get-attachment' );
+		} catch ( WPAjaxDieStopException $e ) {
+		} catch ( WPAjaxDieContinueException $e ) {
+		}
+
 		$response = json_decode( $this->_last_response, true );
 
 		$this->assertTrue( $response['success'], 'AJAX succeeds based only on upload_files.' );

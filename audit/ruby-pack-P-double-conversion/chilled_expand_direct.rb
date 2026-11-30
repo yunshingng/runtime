@@ -27,4 +27,6 @@ puts "before_encoding=#{$buffer.encoding}"
 expand_and_fill($buffer, 4087)
 puts "after_length=#{$buffer.bytesize}"
 puts "after_encoding=#{$buffer.encoding}"
+raise "Warning.warn callback was not invoked" if $mutate_buffer
+raise "output buffer encoding was not changed" unless $buffer.encoding == UTF32
 puts "RESULT=CORE_EXPAND_AND_SET_LEN_RETURNED"

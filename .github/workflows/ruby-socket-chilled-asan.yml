@@ -109,7 +109,7 @@ jobs:
           echo "Generated rbconfig/socket files:"
           find ../.. -name rbconfig.rb -o -name socket.so | head -40
           RUBYOPT=--disable-gems ../../ruby \
-            -I../../.ext/common -I../../.ext/x86_64-linux -I../../lib extconf.rb
+            -I../.. -I../../.ext/common -I../../.ext/x86_64-linux -I../../lib extconf.rb
           make -j2
 
       - name: Record runtime and run the real UDP socket reproduction

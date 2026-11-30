@@ -14,6 +14,7 @@ module ChilledBufferMutation
     if $mutate_buffer
       $mutate_buffer = false
       $buffer.force_encoding(UTF32)
+      $stderr.puts("UDP_WARN_HOOK_CHANGED_ENCODING=#{$buffer.encoding}")
       return nil
     end
     super
@@ -27,9 +28,10 @@ server.bind("127.0.0.1", 0)
 port = server.addr[1]
 sender = UDPSocket.new
 
-# 4087-byte datagram fills the requested buffer. After the callback changes
-# its encoding, rb_str_set_len sees only 4084 bytes of usable capacity and
-# should take Ruby's fatal 'probable buffer overflow' guard before TERM_FILL.
+# 4087-byte datagram fills the output buffer. The callback changes the chilled
+# outbuf from UTF-8 (1-byte terminator) to UTF-32BE (4-byte terminator) while
+# rb_str_modify_expand is still running; the resize keeps the old term length.
+# rb_str_set_len then writes the wider terminator beyond the allocation.
 payload = "D" * 4087
 sent = sender.send(payload, 0, "127.0.0.1", port)
 raise "send failed: #{sent}" unless sent == payload.bytesize
@@ -37,6 +39,7 @@ raise "send failed: #{sent}" unless sent == payload.bytesize
 puts "buffer_before=#{ $buffer.bytesize }"
 puts "buffer_encoding_before=#{ $buffer.encoding }"
 puts "datagram_size=#{payload.bytesize}"
+puts "CALLING_SOCKET_RECV"
 
 result = server.recv(payload.bytesize, 0, $buffer)
 

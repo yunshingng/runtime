@@ -78,7 +78,7 @@ jobs:
           echo "UTF-32BE extension paths:"
           find ruby-src -name 'utf_32be.so' -o -name 'utf_32le.so'
           ./ruby-src/ruby -I ruby-src -I ruby-src/.ext/common -I ruby-src/.ext/x86_64-linux \
-            -e 'enc = Encoding.find("UTF-32BE"); sample = "\\x00\\x00\\x00A".b.force_encoding(enc); abort "UTF-32BE unavailable or invalid" unless sample.valid_encoding? && sample.length == 1 && sample.bytesize == 4; puts "ENCODING_OK=#{enc} sample_length=#{sample.length}"'
+            -e 'enc = Encoding.find("UTF-32BE"); sample = "\x00\x00\x00A".b.force_encoding(enc); abort "UTF-32BE unavailable or invalid" unless sample.valid_encoding? && sample.length == 1 && sample.bytesize == 4; puts "ENCODING_OK=#{enc} sample_length=#{sample.length}"'
 
       - name: Run direct ASan proof for Ruby String terminator-width reentrancy
         env:

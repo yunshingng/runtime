@@ -120,7 +120,7 @@ jobs:
           ./ruby-src/ruby -v
           RUBYOPT=--disable-gems ./ruby-src/ruby -I ruby-src -I ruby-src/.ext/common -I ruby-src/.ext/x86_64-linux -I ruby-src/ext/socket/lib -I ruby-src/ext/socket -e 'require "socket"; puts "Socket loaded"'
           set +e
-          RUBYOPT=--disable-gems ./ruby-src/ruby -I ruby-src/.ext/common -I ruby-src/ext/socket/lib -I ruby-src/ext/socket audit/ruby-pack-P-double-conversion/chilled_expand_recvfrom.rb \
+          RUBYOPT=--disable-gems ./ruby-src/ruby -I ruby-src -I ruby-src/.ext/common -I ruby-src/.ext/x86_64-linux -I ruby-src/ext/socket/lib -I ruby-src/ext/socket audit/ruby-pack-P-double-conversion/chilled_expand_recvfrom.rb \
             > "audit/ruby-pack-P-double-conversion/${{ matrix.ruby-ref }}-recvfrom-asan.log" 2>&1
           status=$?
           set -e

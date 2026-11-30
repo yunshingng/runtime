@@ -32,34 +32,36 @@ EDITOR_ID="$(wpcli user create "$EDITOR_LOGIN" "$EDITOR_EMAIL" --role=editor --u
 [[ "$AUTHOR_ID" =~ ^[0-9]+$ && "$EDITOR_ID" =~ ^[0-9]+$ ]] || fail "Unexpected user IDs."
 
 echo "[2/5] Create an Editor-owned private attachment..."
-cat > "$TMP_DIR/create-attachment.php" <<PHP
-<?php
-\$uploads = wp_upload_dir();
-\$relative = 'wp-private-attachment-${SUFFIX}.txt';
-\$file = trailingslashit( \$uploads['basedir'] ) . \$relative;
-wp_mkdir_p( dirname( \$file ) );
-file_put_contents( \$file, 'PRIVATE FILE CONTENT ${SUFFIX}' );
-\$id = wp_insert_attachment(
+PHP_CODE="$(cat <<'PHP'
+$uploads = wp_upload_dir();
+$relative = 'wp-private-attachment-__SUFFIX__.txt';
+$file = trailingslashit( $uploads['basedir'] ) . $relative;
+wp_mkdir_p( dirname( $file ) );
+file_put_contents( $file, 'PRIVATE FILE CONTENT __SUFFIX__' );
+$id = wp_insert_attachment(
     array(
         'post_mime_type' => 'text/plain',
-        'post_title'     => 'PRIVATE EDITOR ATTACHMENT ${SUFFIX}',
-        'post_content'   => 'PRIVATE DESCRIPTION ${SUFFIX}',
-        'post_excerpt'   => 'PRIVATE CAPTION ${SUFFIX}',
+        'post_title'     => 'PRIVATE EDITOR ATTACHMENT __SUFFIX__',
+        'post_content'   => 'PRIVATE DESCRIPTION __SUFFIX__',
+        'post_excerpt'   => 'PRIVATE CAPTION __SUFFIX__',
         'post_status'    => 'private',
-        'post_author'    => ${EDITOR_ID},
+        'post_author'    => __EDITOR_ID__,
     ),
-    \$file,
+    $file,
     0,
     true
 );
-if ( is_wp_error( \$id ) ) {
-    fwrite( STDERR, \$id->get_error_message() );
+if ( is_wp_error( $id ) ) {
+    fwrite( STDERR, $id->get_error_message() );
     exit( 1 );
 }
-update_post_meta( \$id, '_wp_attached_file', \$relative );
-echo \$id;
+update_post_meta( $id, '_wp_attached_file', $relative );
+echo $id;
 PHP
-ATTACHMENT_ID="$(wpcli eval-file "$TMP_DIR/create-attachment.php")"
+)"
+PHP_CODE="${PHP_CODE//__SUFFIX__/$SUFFIX}"
+PHP_CODE="${PHP_CODE//__EDITOR_ID__/$EDITOR_ID}"
+ATTACHMENT_ID="$(wpcli eval "$PHP_CODE")"
 [[ "$ATTACHMENT_ID" =~ ^[0-9]+$ ]] || fail "Could not create private attachment: $ATTACHMENT_ID"
 
 CAN_UPLOAD="$(wpcli eval "wp_set_current_user($AUTHOR_ID); echo current_user_can('upload_files') ? '1' : '0';")"

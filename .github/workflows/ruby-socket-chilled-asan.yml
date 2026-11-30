@@ -1,0 +1,86 @@
+name: CRuby Socket#recvfrom chilled-buffer ASan matrix
+
+on:
+  push:
+    branches:
+      - audit/ruby-pack-P-double-conversion-20261201
+    paths:
+      - '.github/workflows/ruby-socket-chilled-asan.yml'
+      - 'audit/ruby-pack-P-double-conversion/chilled_expand_recvfrom.rb'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  asan-reproduction:
+    strategy:
+      fail-fast: false
+      matrix:
+        ruby-ref:
+          - master
+          - v4.0.10
+          - v3_4_13
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout harness
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Checkout CRuby source
+        uses: actions/checkout@v4
+        with:
+          repository: ruby/ruby
+          ref: ${{ matrix.ruby-ref }}
+          path: ruby-src
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential autoconf bison pkg-config \
+            libssl-dev libyaml-dev zlib1g-dev libffi-dev \
+            libreadline-dev libgmp-dev libncurses-dev
+
+      - name: Configure CRuby with AddressSanitizer
+        working-directory: ruby-src
+        env:
+          CFLAGS: -O1 -g -fsanitize=address -fno-omit-frame-pointer
+          LDFLAGS: -fsanitize=address
+        run: |
+          ./autogen.sh
+          ./configure --disable-install-doc --disable-yjit --disable-rjit
+          make -j2
+
+      - name: Record runtime and run the real UDP socket reproduction
+        env:
+          ASAN_OPTIONS: detect_leaks=0:abort_on_error=1:halt_on_error=1
+        run: |
+          git -C ruby-src rev-parse HEAD | tee "audit/ruby-pack-P-double-conversion/${{ matrix.ruby-ref }}.sha"
+          ./ruby-src/ruby -v
+          ./ruby-src/ruby -e 'require "socket"; puts "Socket loaded"'
+          set +e
+          ./ruby-src/ruby audit/ruby-pack-P-double-conversion/chilled_expand_recvfrom.rb \
+            > "audit/ruby-pack-P-double-conversion/${{ matrix.ruby-ref }}-recvfrom-asan.log" 2>&1
+          status=$?
+          set -e
+          cat "audit/ruby-pack-P-double-conversion/${{ matrix.ruby-ref }}-recvfrom-asan.log"
+          if grep -q 'AddressSanitizer: heap-buffer-overflow' \
+              "audit/ruby-pack-P-double-conversion/${{ matrix.ruby-ref }}-recvfrom-asan.log"; then
+            echo "RESULT=SOCKET_RECVFROM_CHILLED_BUFFER_HEAP_OVERFLOW ref=${{ matrix.ruby-ref }}"
+            exit 0
+          fi
+          echo "RESULT=NO_ASAN_HEAP_BUFFER_OVERFLOW ref=${{ matrix.ruby-ref }} exit=$status"
+          exit 1
+
+      - name: Upload reproduction evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ruby-socket-chilled-asan-${{ matrix.ruby-ref }}
+          path: audit/ruby-pack-P-double-conversion/${{ matrix.ruby-ref }}*
+          if-no-files-found: warn
+          retention-days: 7

@@ -54,6 +54,11 @@ jobs:
           ./autogen.sh
           ./configure --disable-install-doc --disable-yjit --disable-rjit
           make -j2
+      - name: Build ASan-instrumented Socket extension
+        working-directory: ruby-src/ext/socket
+        run: |
+          ../../ruby -I../../lib extconf.rb
+          make -j2
 
       - name: Record runtime and run the real UDP socket reproduction
         env:
@@ -61,9 +66,9 @@ jobs:
         run: |
           git -C ruby-src rev-parse HEAD | tee "audit/ruby-pack-P-double-conversion/${{ matrix.ruby-ref }}.sha"
           ./ruby-src/ruby -v
-          ./ruby-src/ruby -e 'require "socket"; puts "Socket loaded"'
+          ./ruby-src/ruby -I ruby-src/ext/socket/lib -I ruby-src/ext/socket -e 'require "socket"; puts "Socket loaded"'
           set +e
-          ./ruby-src/ruby audit/ruby-pack-P-double-conversion/chilled_expand_recvfrom.rb \
+          ./ruby-src/ruby -I ruby-src/ext/socket/lib -I ruby-src/ext/socket audit/ruby-pack-P-double-conversion/chilled_expand_recvfrom.rb \
             > "audit/ruby-pack-P-double-conversion/${{ matrix.ruby-ref }}-recvfrom-asan.log" 2>&1
           status=$?
           set -e

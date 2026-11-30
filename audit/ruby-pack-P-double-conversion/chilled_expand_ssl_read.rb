@@ -11,7 +11,7 @@ module ChilledBufferMutation
       $mutate_buffer = false
       # Change the output String's terminator width after rb_str_modify_expand
       # has already cached TERM_LEN(buffer), but before SSL_read completes.
-      $buffer.force_encoding(Encoding::UTF_32BE)
+      $buffer.force_encoding(Encoding.find("UTF-32BE"))
       return nil
     end
     super

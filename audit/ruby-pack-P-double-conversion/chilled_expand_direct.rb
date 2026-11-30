@@ -22,7 +22,7 @@ Warning.singleton_class.prepend(ChilledBufferMutation)
 
 # Safe control: without reentrant encoding mutation, the operation must be clean.
 $buffer = eval('$buffer = ""')
-expand_and_fill($buffer, 4088)
+expand_and_fill($buffer, 4087)
 raise "control unexpectedly changed encoding" unless $buffer.encoding == Encoding::UTF_8
 puts "CONTROL_NO_ENCODING_CHANGE=PASS"
 
@@ -32,7 +32,7 @@ $buffer = eval('$buffer = ""')
 $mutate_buffer = true
 puts "before_length=#{$buffer.bytesize}"
 puts "before_encoding=#{$buffer.encoding}"
-expand_and_fill($buffer, 4088)
+expand_and_fill($buffer, 4087)
 puts "after_length=#{$buffer.bytesize}"
 puts "after_encoding=#{$buffer.encoding}"
 raise "Warning.warn callback was not invoked" if $mutate_buffer

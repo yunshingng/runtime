@@ -20,6 +20,7 @@ end
 
 Warning.singleton_class.prepend(ChilledBufferMutation)
 Warning[:deprecated] = true
+$VERBOSE = false
 
 key = OpenSSL::PKey::RSA.new(2048)
 cert = OpenSSL::X509::Certificate.new

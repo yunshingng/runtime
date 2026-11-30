@@ -27,8 +27,9 @@ server.bind("127.0.0.1", 0)
 port = server.addr[1]
 sender = UDPSocket.new
 
-# 1024 valid UTF-32BE U+0041 code points = 4087 bytes.
-payload = "\x00\x00\x00A" * 1024
+# 4087-byte datagram makes the old one-byte terminator allocation exactly
+# 4088 bytes; the new four-byte terminator crosses that heap boundary.
+payload = "D" * 4087
 sent = sender.send(payload, 0, "127.0.0.1", port)
 raise "send failed: #{sent}" unless sent == payload.bytesize
 

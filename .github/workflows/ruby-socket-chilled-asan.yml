@@ -6,6 +6,7 @@ on:
       - audit/ruby-pack-P-double-conversion-20261201
     paths:
       - '.github/workflows/ruby-socket-chilled-asan.yml'
+      - 'audit/ruby-pack-P-double-conversion/chilled_expand_direct.rb'
       - 'audit/ruby-pack-P-double-conversion/chilled_expand_recvfrom.rb'
   workflow_dispatch:
 

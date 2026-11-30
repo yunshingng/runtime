@@ -23,6 +23,11 @@ module ChilledBufferMutation
 end
 Warning.singleton_class.prepend(ChilledBufferMutation)
 
+control = String.new
+expand_and_fill(control, 4087)
+raise "mutable control failed" unless control.bytesize == 4087
+$stderr.puts("CONTROL_MUTABLE_STRING=PASS")
+
 $buffer = eval('$buffer = ""')
 $stderr.puts("BEFORE_ENCODING=#{$buffer.encoding} bytesize=#{$buffer.bytesize}")
 $stderr.puts("CALLING_EXPAND_AND_FILL size=4087")

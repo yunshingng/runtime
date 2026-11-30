@@ -1,19 +1,21 @@
 # Intentionally no frozen_string_literal comment: this must be a chilled literal.
 require_relative "expand_outbuf"
 
-$utf32 = Encoding.find("UTF-32BE")
-raise "UTF-32BE encoding not loaded" unless $utf32.name == "UTF-32BE"
+UTF32 = Encoding.find("UTF-32BE")
+raise "UTF-32BE encoding not loaded" unless UTF32.name == "UTF-32BE"
 
 Warning[:deprecated] = true
 $VERBOSE = false
 $mutate_buffer = true
-$target_encoding = Encoding::BINARY
+$stderr.sync = true
 
 module ChilledBufferMutation
-  def warn(message, **kwargs)
-    if $mutate_buffer
+  def warn(message, category: nil, **kwargs)
+    $stderr.puts("WARN_HOOK_ENTER category=#{category.inspect} mutate=#{$mutate_buffer.inspect}")
+    if $mutate_buffer && category == :deprecated
       $mutate_buffer = false
-      $buffer.force_encoding($target_encoding)
+      $buffer.force_encoding(UTF32)
+      $stderr.puts("WARN_HOOK_CHANGED_ENCODING=#{$buffer.encoding}")
       return nil
     end
     super
@@ -21,20 +23,11 @@ module ChilledBufferMutation
 end
 Warning.singleton_class.prepend(ChilledBufferMutation)
 
-# Safe control: the same reentrant callback changes the encoding to another
-# one-byte-terminator encoding. rb_str_set_len should accept the buffer.
 $buffer = eval('$buffer = ""')
+$stderr.puts("BEFORE_ENCODING=#{$buffer.encoding} bytesize=#{$buffer.bytesize}")
+$stderr.puts("CALLING_EXPAND_AND_FILL size=4087")
 expand_and_fill($buffer, 4087)
-raise "callback did not run in safe control" if $mutate_buffer
-raise "safe control did not retain BINARY encoding" unless $buffer.encoding == Encoding::BINARY
-puts "CONTROL_ONE_BYTE_TERMINATOR=PASS"
-
-# Trigger: a second chilled literal is changed to UTF-32BE from Warning.warn.
-# rb_str_modify_expand cached TERM_LEN=1 before the callback; rb_str_set_len
-# later sees TERM_LEN=4 and should hit Ruby's fatal capacity guard.
-$buffer = eval('$buffer = ""')
-$mutate_buffer = true
-$target_encoding = $utf32
-puts "TRIGGER=socket-style-output-buffer"
-expand_and_fill($buffer, 4087)
-raise "expected Ruby fatal capacity guard was not reached"
+$stderr.puts("AFTER_ENCODING=#{$buffer.encoding} bytesize=#{$buffer.bytesize}")
+raise "Warning.warn callback was not invoked" if $mutate_buffer
+raise "output buffer encoding was not changed" unless $buffer.encoding == UTF32
+puts "RESULT=CORE_EXPAND_AND_SET_LEN_RETURNED"

@@ -111,8 +111,12 @@ jobs:
           ../../ruby -e 'puts $LOAD_PATH'
           echo "Generated rbconfig/socket files:"
           find ../.. -name rbconfig.rb -o -name socket.so | head -40
-          RUBYOPT=--disable-gems ../../ruby \
-            -I../.. -I../../.ext/common -I../../.ext/x86_64-linux -I../../lib extconf.rb
+          if ! RUBYOPT=--disable-gems ../../ruby \
+            -I../.. -I../../.ext/common -I../../.ext/x86_64-linux -I../../lib extconf.rb; then
+            echo "Socket extconf failed; mkmf.log follows:"
+            cat mkmf.log || true
+            exit 1
+          fi
           make -j2
 
       - name: Run real UDP socket reproduction and detect fatal Ruby abort

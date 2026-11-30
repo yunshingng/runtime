@@ -34,10 +34,10 @@ puts "buffer_before=#{ $buffer.bytesize }"
 puts "buffer_encoding_before=#{ $buffer.encoding }"
 puts "datagram_size=#{payload.bytesize}"
 
-# rsock_strbuf() calls rb_str_modify_expand() on the chilled outbuf.
-# recvfrom(2) writes exactly 4096 bytes. rb_str_set_len() then writes a
-# terminator using the reentrantly changed UTF-32BE terminator width.
-result, address = server.recvfrom(payload.bytesize, 0, $buffer)
+# BasicSocket#recv(maxlen, flags, outbuf) is the documented API. It calls
+# rsock_strbuf(), then recvfrom(2) writes exactly 4096 bytes. rb_str_set_len()
+# then writes a terminator using the reentrantly changed UTF-32BE term width.
+result = server.recv(payload.bytesize, 0, $buffer)
 
 puts "result_bytesize=#{result.bytesize}"
 puts "result_encoding=#{result.encoding}"

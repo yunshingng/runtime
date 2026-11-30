@@ -104,20 +104,11 @@ jobs:
           echo "RESULT=NO_EXPECTED_FAILURE exit=$status"
           exit 1
 
-      - name: Build ASan-instrumented Socket extension
-        working-directory: ruby-src/ext/socket
+      - name: Verify the ASan-built Socket extension
         run: |
-          echo "Ruby build load paths:"
-          ../../ruby -e 'puts $LOAD_PATH'
-          echo "Generated rbconfig/socket files:"
-          find ../.. -name rbconfig.rb -o -name socket.so | head -40
-          if ! RUBYOPT=--disable-gems ../../ruby \
-            -I../.. -I../../.ext/common -I../../.ext/x86_64-linux -I../../lib extconf.rb; then
-            echo "Socket extconf failed; mkmf.log follows:"
-            cat mkmf.log || true
-            exit 1
-          fi
-          make -j2
+          test -f ruby-src/.ext/x86_64-linux/socket.so
+          ls -l ruby-src/.ext/x86_64-linux/socket.so
+          file ruby-src/.ext/x86_64-linux/socket.so
 
       - name: Run real UDP socket reproduction and detect fatal Ruby abort
         env:

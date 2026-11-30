@@ -72,6 +72,23 @@ jobs:
           echo "RESULT=NO_ASAN_HEAP_BUFFER_OVERFLOW exit=$status"
           exit 1
 
+      - name: Run ASan proof for chilled String expansion reentrancy
+        env:
+          ASAN_OPTIONS: detect_leaks=0:abort_on_error=1:halt_on_error=1
+        run: |
+          set +e
+          ./ruby-src/ruby audit/ruby-pack-P-double-conversion/chilled_expand_ssl_read.rb \
+            > audit/ruby-pack-P-double-conversion/chilled-ssl-asan.log 2>&1
+          status=$?
+          set -e
+          cat audit/ruby-pack-P-double-conversion/chilled-ssl-asan.log
+          if grep -q 'AddressSanitizer: heap-buffer-overflow' audit/ruby-pack-P-double-conversion/chilled-ssl-asan.log; then
+            echo "RESULT=OPENSSL_SSL_READ_CHILLED_BUFFER_HEAP_OVERFLOW"
+            exit 0
+          fi
+          echo "RESULT=NO_ASAN_HEAP_BUFFER_OVERFLOW exit=$status"
+          exit 1
+
       - name: Upload reproduction evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -81,5 +98,6 @@ jobs:
             audit/ruby-pack-P-double-conversion/ruby-master.sha
             audit/ruby-pack-P-double-conversion/ruby-version.txt
             audit/ruby-pack-P-double-conversion/asan.log
+            audit/ruby-pack-P-double-conversion/chilled-ssl-asan.log
           if-no-files-found: warn
           retention-days: 7

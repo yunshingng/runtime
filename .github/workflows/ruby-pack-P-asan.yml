@@ -48,6 +48,13 @@ jobs:
           ./configure --disable-install-doc --disable-yjit --disable-rjit
           make -j2
 
+      - name: Build ASan-instrumented Fiddle and OpenSSL extensions
+        working-directory: ruby-src
+        run: |
+          set -eux
+          (cd ext/fiddle && ../../ruby -I../../lib extconf.rb && make -j2)
+          (cd ext/openssl && ../../ruby -I../../lib extconf.rb && make -j2)
+
       - name: Record exact source revision and runtime
         working-directory: ruby-src
         run: |
@@ -60,7 +67,7 @@ jobs:
           ASAN_OPTIONS: detect_leaks=0:abort_on_error=1:halt_on_error=1
         run: |
           set +e
-          ./ruby-src/ruby audit/ruby-pack-P-double-conversion/pack_p_double_to_str.rb \
+          ./ruby-src/ruby -I ruby-src/ext/fiddle/lib -I ruby-src/ext/fiddle audit/ruby-pack-P-double-conversion/pack_p_double_to_str.rb \
             > audit/ruby-pack-P-double-conversion/asan.log 2>&1
           status=$?
           set -e
@@ -77,7 +84,7 @@ jobs:
           ASAN_OPTIONS: detect_leaks=0:abort_on_error=1:halt_on_error=1
         run: |
           set +e
-          ./ruby-src/ruby audit/ruby-pack-P-double-conversion/chilled_expand_ssl_read.rb \
+          ./ruby-src/ruby -I ruby-src/ext/openssl/lib -I ruby-src/ext/openssl audit/ruby-pack-P-double-conversion/chilled_expand_ssl_read.rb \
             > audit/ruby-pack-P-double-conversion/chilled-ssl-asan.log 2>&1
           status=$?
           set -e

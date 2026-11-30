@@ -9,7 +9,7 @@ module ChilledBufferMutation
   def warn(message, category: nil, **kwargs)
     if $mutate_buffer && category == :deprecated
       $mutate_buffer = false
-      $buffer.force_encoding(Encoding::UTF_32BE)
+      $buffer.force_encoding(Encoding.find("UTF-32BE"))
       return nil
     end
     super

@@ -1,6 +1,12 @@
 name: CRuby Integer(to_str) GC-liveness ASan
 
 on:
+  push:
+    branches:
+      - audit/ruby-integer-tostr-gc-20261205
+    paths:
+      - 'audit/ruby-integer-tostr-gc/repro.rb'
+      - '.github/workflows/ruby-integer-tostr-asan.yml'
   pull_request:
     branches:
       - audit/ruby-integer-ci-base-20261205

@@ -1,0 +1,87 @@
+name: CRuby Regexp#named_captures GC-liveness ASan
+
+on:
+  push:
+    branches:
+      - audit/ruby-regexp-named-captures-20261205
+    paths:
+      - '.github/workflows/ruby-regexp-named-captures-asan.yml'
+      - 'audit/ruby-regexp-named-captures/repro.rb'
+
+permissions:
+  contents: read
+
+jobs:
+  asan:
+    strategy:
+      fail-fast: false
+      matrix:
+        ruby-ref:
+          - master
+          - v4.0.10
+          - v3_4_13
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - name: Checkout harness
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Checkout CRuby
+        uses: actions/checkout@v4
+        with:
+          repository: ruby/ruby
+          ref: ${{ matrix.ruby-ref }}
+          path: ruby-src
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential autoconf bison pkg-config wget lsb-release software-properties-common gnupg libssl-dev libyaml-dev zlib1g-dev libffi-dev libreadline-dev libgmp-dev libncurses-dev
+      - name: Install Clang 21
+        run: |
+          wget -q https://apt.llvm.org/llvm.sh
+          chmod +x llvm.sh
+          sudo ./llvm.sh 21
+          clang-21 --version
+      - name: Build CRuby with ASan
+        working-directory: ruby-src
+        env:
+          CC: clang-21
+          CFLAGS: -O3 -g -fsanitize=address -fno-omit-frame-pointer
+          LDFLAGS: -fsanitize=address
+        run: |
+          ./autogen.sh
+          ./configure --disable-install-doc --disable-yjit --disable-rjit
+          make -j2
+      - name: Run reproducer
+        env:
+          ASAN_OPTIONS: detect_leaks=0:abort_on_error=1:halt_on_error=1:malloc_context_size=30
+          RUBYOPT: --disable-gems
+        run: |
+          git -C ruby-src rev-parse HEAD | tee ruby-${{ matrix.ruby-ref }}.sha
+          ./ruby-src/ruby -v
+          set +e
+          ./ruby-src/ruby -I ruby-src -I ruby-src/.ext/common -I ruby-src/.ext/x86_64-linux audit/ruby-regexp-named-captures/repro.rb > regexp-named-captures-${{ matrix.ruby-ref }}.log 2>&1
+          status=$?
+          set -e
+          cat regexp-named-captures-${{ matrix.ruby-ref }}.log
+          if grep -q 'AddressSanitizer: heap-use-after-free\|AddressSanitizer: use-after-poison' regexp-named-captures-${{ matrix.ruby-ref }}.log; then
+            echo 'RESULT=REGEXP_NAMED_CAPTURES_UAF_CONFIRMED'
+            exit 0
+          fi
+          if [ "$status" -ne 0 ]; then
+            echo "RESULT=FAILED_WITHOUT_EXPECTED_ASAN_SIGNATURE exit=$status"
+            exit 1
+          fi
+          echo 'RESULT=NO_ASAN_UAF_OBSERVED'
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: regexp-named-captures-asan-${{ matrix.ruby-ref }}
+          path: |
+            regexp-named-captures-${{ matrix.ruby-ref }}.log
+            ruby-${{ matrix.ruby-ref }}.sha
+          if-no-files-found: warn
+          retention-days: 7

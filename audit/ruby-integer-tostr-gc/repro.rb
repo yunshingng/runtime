@@ -1,4 +1,5 @@
 # CRuby public API GC-liveness probes for temporary #to_str Strings.
+# CI trigger refresh 2026-12-05.
 # The conversion object keeps only its source text; each #to_str call returns
 # a fresh String which is not retained by the caller.
 

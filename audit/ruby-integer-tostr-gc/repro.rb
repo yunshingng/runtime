@@ -1,37 +1,62 @@
-# CRuby Integer(obj) -> to_str temporary String GC-liveness probe.
-# The returned String is intentionally not retained by the source object.
+# CRuby public API GC-liveness probes for temporary #to_str Strings.
+# The conversion object keeps only its source text; each #to_str call returns
+# a fresh String which is not retained by the caller.
 
-class EphemeralIntegerSource
-  def initialize(digits)
-    @digits = digits
+require 'date'
+
+class EphemeralText
+  def initialize(text)
+    @text = text
   end
-
   def to_str
-    @digits.dup
+    @text.dup
   end
 end
 
-lengths = [100, 700, 10_000, 50_000]
-lengths.each do |length|
-  digits = '9' * length
-  expected = digits.to_i
+def check_date_strptime
+  source = '2026-12-05'
+  format = '%Y-%m-%d'
+  expected = Date._strptime(source, format)
 
-  # Control: the receiver String remains on the Ruby VM argument stack.
-  GC.stress = true
-  3.times do
-    actual = Integer(digits)
-    abort "String control mismatch at #{length}" unless actual == expected
+  # vfmt is obtained from #to_str; Date._strptime stores its RSTRING_PTR,
+  # allocates the result Hash, and then parses using the raw format pointer.
+  100.times do |i|
+    actual = Date._strptime(source, EphemeralText.new(format))
+    abort "Date._strptime temporary format mismatch at #{i}: #{actual.inspect}" unless actual == expected
   end
 
-  # Candidate: rb_check_string_type(val) obtains a fresh String via #to_str;
-  # object.c then passes it into rb_str_convert_to_inum().
-  20.times do |iteration|
-    actual = Integer(EphemeralIntegerSource.new(digits))
-    abort "to_str conversion mismatch at #{length}/#{iteration}" unless actual == expected
+  # On current master, vstr is also no longer referenced after its pointer
+  # is extracted; older release branches retain it after parsing for encoding.
+  100.times do |i|
+    actual = Date._strptime(EphemeralText.new(source), format)
+    abort "Date._strptime temporary source mismatch at #{i}: #{actual.inspect}" unless actual == expected
   end
 
+  # Exercise both converted arguments at once.
+  100.times do |i|
+    actual = Date._strptime(EphemeralText.new(source), EphemeralText.new(format))
+    abort "Date._strptime two temporaries mismatch at #{i}: #{actual.inspect}" unless actual == expected
+  end
+  puts 'RESULT=DATE_STRPTIME_TO_STR_COMPLETED'
+end
+
+def check_integer_to_str
+  [32, 100, 700, 10_000].each do |length|
+    digits = '9' * length
+    expected = digits.to_i
+    20.times do |i|
+      actual = Integer(EphemeralText.new(digits))
+      abort "Integer(to_str) mismatch length=#{length} iteration=#{i}" unless actual == expected
+    end
+  end
+  puts 'RESULT=INTEGER_TO_STR_COMPLETED'
+end
+
+GC.stress = true
+begin
+  check_date_strptime
+  check_integer_to_str
+ensure
   GC.stress = false
-  puts "RESULT=OK digits=#{length} custom_to_str=20 direct_string=3"
 end
-GC.stress = false
 puts 'RESULT=COMPLETED_WITHOUT_CRASH'

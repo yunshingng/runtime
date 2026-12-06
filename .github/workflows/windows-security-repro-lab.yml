@@ -1,0 +1,38 @@
+name: Windows security repro lab
+
+on:
+  push:
+    branches:
+      - research/windows-security-repro-lab-20261206
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-dotnet:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install exact .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.404
+
+      - name: Record Windows and .NET environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Get-ComputerInfo | Select-Object WindowsProductName, WindowsVersion, OsBuildNumber
+          dotnet --info
+
+      - name: Compile and run a real .NET 10 smoke test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $project = Join-Path $env:RUNNER_TEMP 'DotNetSecurityLab'
+          dotnet new console --framework net10.0 --output $project --no-restore
+          dotnet restore $project
+          dotnet run --project $project --no-restore

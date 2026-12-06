@@ -16,8 +16,8 @@ internal static class Program
         Console.WriteLine("Redirect target: http://127.0.0.2:<port>/capture");
         Console.WriteLine();
 
-        var nugetResult = await RunScenario("NuGet HttpSourceCredentials", CreateNuGetCredentials());
-        var rawResult = await RunScenario("Raw NetworkCredential control", new NetworkCredential(User, Password));
+        var nugetResult = await RunScenario("NuGet HttpSourceCredentials", _ => CreateNuGetCredentials());
+        var rawResult = await RunScenario("Raw NetworkCredential control", _ => new NetworkCredential(User, Password));
         var scopedResult = await RunScenario("URI-scoped CredentialCache control", CreateScopedCredentialCache);
 
         Console.WriteLine();

@@ -1,0 +1,1 @@
+Trigger the local-only NuGet redirect credential reproduction workflow.

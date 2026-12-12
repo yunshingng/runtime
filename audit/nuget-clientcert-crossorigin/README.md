@@ -43,6 +43,13 @@ It constructs the same relevant NuGet handler path as
 
 The program reports both the server-side TLS result and any client request error,
 so a handshake failure is distinguishable from a successful certificate capture.
+
+A received X.509 client certificate is public material. This test does **not** extract
+the private key, and a TLS handshake signature is bound to that session; do not claim
+that a captured certificate alone enables replay or impersonation to another service.
+The demonstrated effect, if reproduced, is cross-origin disclosure of certificate
+identity plus proof of possession to the redirect target. Any larger impact needs a
+separate, concrete authorization scenario.
 The server-certificate callback accepts only the throwaway local server certificates;
 this is test scaffolding, not a production recommendation.
 

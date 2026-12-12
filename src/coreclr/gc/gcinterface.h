@@ -62,11 +62,12 @@ struct WriteBarrierParameters
     WriteBarrierOp operation;
 
     // True only when the GC caller guarantees that managed threads cannot execute
-    // write barriers for the duration of this update (for example, the caller has
-    // suspended the EE and will keep it suspended until the update completes, or
-    // runtime initialization has not started managed threads).
-    // Otherwise pass false, including for background-GC updates that can overlap
-    // with managed execution or an EE restart.
+    // write barriers for the duration of this update. Set true when the caller has
+    // suspended the EE and keeps it suspended until the update completes, or during
+    // runtime initialization before managed threads have started.
+    // Mutator-side region allocation without an EE suspension must pass false.
+    // Background-GC callers must pass false when managed execution can resume before
+    // the write-barrier update completes.
     bool is_runtime_suspended;
 
     // Whether or not the GC has moved the ephemeral generation to no longer

@@ -24,14 +24,26 @@ internal static class Program
 
         Console.WriteLine($"SOURCE_ORIGIN={result.SourceOrigin}");
         Console.WriteLine($"REDIRECT_ORIGIN={result.RedirectOrigin}");
-        Console.WriteLine($"CLIENT_CERT_CONFIGURED_FOR_SOURCE=True");
-        Console.WriteLine($"REDIRECT_TARGET_REQUESTED_CLIENT_CERT=True");
+        Console.WriteLine("CLIENT_CERT_CONFIGURED_FOR_SOURCE=True");
+        Console.WriteLine("REDIRECT_TARGET_REQUESTED_CLIENT_CERT=True");
         Console.WriteLine($"REDIRECT_TARGET_RECEIVED_CLIENT_CERT={result.ReceivedClientCertificate}");
         Console.WriteLine($"RECEIVED_THUMBPRINT={result.ReceivedThumbprint ?? "<none>"}");
         Console.WriteLine($"EXPECTED_THUMBPRINT={clientCertificate.Thumbprint}");
-        Console.WriteLine($"RESULT={(result.ReceivedClientCertificate && result.ReceivedThumbprint == clientCertificate.Thumbprint ? "REPRODUCED" : "NOT_REPRODUCED")}");
+        if (result.ServerHandshakeError is not null)
+        {
+            Console.WriteLine($"TARGET_TLS_ERROR={result.ServerHandshakeError}");
+        }
+        if (result.ClientRequestError is not null)
+        {
+            Console.WriteLine($"CLIENT_REQUEST_ERROR={result.ClientRequestError}");
+        }
 
-        return result.ReceivedClientCertificate && result.ReceivedThumbprint == clientCertificate.Thumbprint ? 0 : 1;
+        bool reproduced =
+            result.ReceivedClientCertificate &&
+            string.Equals(result.ReceivedThumbprint, clientCertificate.Thumbprint, StringComparison.OrdinalIgnoreCase);
+
+        Console.WriteLine(reproduced ? "RESULT=REPRODUCED" : "RESULT=NOT_REPRODUCED");
+        return reproduced ? 0 : 1;
     }
 
     private static async Task<ScenarioResult> RunRedirectScenarioAsync(
@@ -65,11 +77,13 @@ internal static class Program
         //   clientHandler.ClientCertificates.AddRange(packageSource.ClientCertificates.ToArray());
         //   new HttpSourceAuthenticationHandler(packageSource, clientHandler, credentialService)
         //
-        // The callback only trusts the throwaway local server certificate used by this test.
-        // The production default remains normal HTTPS server-certificate validation.
+        // The callback accepts only the throwaway local server certificate used by this test.
+        // Production server-certificate validation remains unchanged.
         using var clientHandler = new HttpClientHandler
         {
             UseProxy = false,
+            AllowAutoRedirect = true,
+            ClientCertificateOptions = ClientCertificateOption.Manual,
             ServerCertificateCustomValidationCallback = (_, _, _, _) => true
         };
 
@@ -85,17 +99,35 @@ internal static class Program
             Timeout = TimeSpan.FromSeconds(10)
         };
 
-        using HttpResponseMessage response = await client.GetAsync(sourceUri, timeout.Token);
+        HttpResponseMessage? response = null;
+        string? clientRequestError = null;
+
+        try
+        {
+            response = await client.GetAsync(sourceUri, timeout.Token);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or AuthenticationException or OperationCanceledException)
+        {
+            clientRequestError = $"{ex.GetType().Name}: {ex.Message}";
+        }
+
         await sourceServerTask;
         ServerCapture capture = await redirectServerTask;
 
-        Console.WriteLine($"FINAL_STATUS={(int)response.StatusCode} {response.StatusCode}");
+        using (response)
+        {
+            Console.WriteLine(response is null
+                ? "FINAL_STATUS=<request failed during TLS/HTTP>"
+                : $"FINAL_STATUS={(int)response.StatusCode} {response.StatusCode}");
+        }
 
         return new ScenarioResult(
             sourceUri.GetLeftPart(UriPartial.Authority),
             redirectUri.GetLeftPart(UriPartial.Authority),
             capture.ReceivedClientCertificate,
-            capture.Thumbprint);
+            capture.Thumbprint,
+            capture.HandshakeError,
+            clientRequestError);
     }
 
     private static async Task ServeRedirectAsync(
@@ -135,15 +167,22 @@ internal static class Program
         using TcpClient tcpClient = await listener.AcceptTcpClientAsync(cancellationToken);
         using var ssl = new SslStream(tcpClient.GetStream(), leaveInnerStreamOpen: false);
 
-        await ssl.AuthenticateAsServerAsync(
-            new SslServerAuthenticationOptions
-            {
-                ServerCertificate = serverCertificate,
-                ClientCertificateRequired = true,
-                EnabledSslProtocols = SslProtocols.Tls12,
-                RemoteCertificateValidationCallback = (_, _, _, _) => true
-            },
-            cancellationToken);
+        try
+        {
+            await ssl.AuthenticateAsServerAsync(
+                new SslServerAuthenticationOptions
+                {
+                    ServerCertificate = serverCertificate,
+                    ClientCertificateRequired = true,
+                    EnabledSslProtocols = SslProtocols.Tls12,
+                    RemoteCertificateValidationCallback = (_, _, _, _) => true
+                },
+                cancellationToken);
+        }
+        catch (AuthenticationException ex)
+        {
+            return new ServerCapture(false, null, $"{ex.GetType().Name}: {ex.Message}");
+        }
 
         X509Certificate? receivedCertificate = ssl.RemoteCertificate;
         string? thumbprint = receivedCertificate?.GetCertHashString();
@@ -154,7 +193,7 @@ internal static class Program
             "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
             cancellationToken);
 
-        return new ServerCapture(receivedCertificate is not null, thumbprint);
+        return new ServerCapture(receivedCertificate is not null, thumbprint, null);
     }
 
     private static X509Certificate2 CreateCertificate(string subject, bool serverAuthentication)
@@ -232,11 +271,16 @@ internal static class Program
         await stream.FlushAsync(cancellationToken);
     }
 
-    private sealed record ServerCapture(bool ReceivedClientCertificate, string? Thumbprint);
+    private sealed record ServerCapture(
+        bool ReceivedClientCertificate,
+        string? Thumbprint,
+        string? HandshakeError);
 
     private sealed record ScenarioResult(
         string SourceOrigin,
         string RedirectOrigin,
         bool ReceivedClientCertificate,
-        string? ReceivedThumbprint);
+        string? ReceivedThumbprint,
+        string? ServerHandshakeError,
+        string? ClientRequestError);
 }

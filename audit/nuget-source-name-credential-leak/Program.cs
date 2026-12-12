@@ -118,7 +118,7 @@ internal static class Program
             using var authHandler = new HttpSourceAuthenticationHandler(
                 effectiveSource,
                 clientHandler,
-                credentialService: null);
+                credentialService: new NoDefaultCredentialService());
 
             using var client = new HttpClient(authHandler)
             {
@@ -271,6 +271,31 @@ internal static class Program
           </packageSourceCredentials>
         </configuration>
         """;
+
+
+    private sealed class NoDefaultCredentialService : ICredentialService
+    {
+        public bool HandlesDefaultCredentials => true;
+
+        public Task<ICredentials?> GetCredentialsAsync(
+            Uri uri,
+            IWebProxy? proxy,
+            CredentialRequestType type,
+            string message,
+            CancellationToken cancellationToken)
+        {
+            return Task.FromResult<ICredentials?>(null);
+        }
+
+        public bool TryGetLastKnownGoodCredentialsFromCache(
+            Uri uri,
+            bool isProxy,
+            out ICredentials? credentials)
+        {
+            credentials = null;
+            return false;
+        }
+    }
 
     private sealed record ScenarioResult(
         bool EffectiveUrlIsLocal,

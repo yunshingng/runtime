@@ -65,7 +65,8 @@ struct WriteBarrierParameters
     // write barriers for the duration of this update. Set true when the caller has
     // suspended the EE and keeps it suspended until the update completes, or during
     // runtime initialization before managed threads have started.
-    // Mutator-side region allocation without an EE suspension must pass false.
+    // Mutator-side region allocation without an EE suspension must pass false. If a
+    // mutator suspends the EE for the entire update, it must pass true.
     // Background-GC callers must pass false when managed execution can resume before
     // the write-barrier update completes.
     bool is_runtime_suspended;

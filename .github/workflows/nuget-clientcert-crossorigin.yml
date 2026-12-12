@@ -1,0 +1,24 @@
+name: NuGet client certificate redirect proof
+
+on:
+  push:
+    branches:
+      - audit/nuget-clientcert-crossorigin-redirect-20261212
+    paths:
+      - audit/nuget-clientcert-crossorigin/**
+      - .github/workflows/nuget-clientcert-crossorigin.yml
+
+permissions:
+  contents: read
+
+jobs:
+  reproduce:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Run the local-only TLS redirect proof
+        run: dotnet run --project audit/nuget-clientcert-crossorigin/NuGetClientCertRedirect.csproj --configuration Release

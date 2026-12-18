@@ -1,0 +1,27 @@
+name: Temporary IIS proof runner availability check
+
+on:
+  push:
+    branches:
+      - tmp-iis-runner-probe-20261218
+    paths:
+      - '.github/workflows/tmp-iis-runner-probe.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 5
+    steps:
+      - name: Verify public hosted Windows runner assignment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $os = Get-CimInstance Win32_OperatingSystem
+          Write-Host "RUNNER_NAME=$env:RUNNER_NAME"
+          Write-Host "OS=$($os.Caption)"
+          Write-Host "OS_BUILD=$($os.BuildNumber)"
+          Write-Host "UTC=$([DateTime]::UtcNow.ToString('o'))"

@@ -44,6 +44,7 @@ $stackAnchor = @'
             var chunks = stackalloc HTTP_DATA_CHUNK[chunkCount];
             hr = WriteSequence(_requestHandler, chunkCount, _buffer, chunks, out completionExpected);
 '@
+$stackAnchor = $stackAnchor.Replace($crlf,$lf)
 if (([regex]::Matches($base,[regex]::Escape($stackAnchor.TrimEnd()))).Count -ne 1) { throw 'Expected one stack descriptor allocation.' }
 $stackReplacement = @'
             var chunks = stackalloc HTTP_DATA_CHUNK[chunkCount];
@@ -56,6 +57,7 @@ $stackReplacement = @'
                 DiagnosticHeapArray = false;
             }
 '@
+$stackReplacement = $stackReplacement.Replace($crlf,$lf)
 $base = $base.Replace($stackAnchor.TrimEnd(),$stackReplacement.TrimEnd())
 
 $heapAnchor = @'
@@ -65,6 +67,7 @@ $heapAnchor = @'
                 hr = WriteSequence(_requestHandler, chunkCount, _buffer, pDataChunks, out completionExpected);
             }
 '@
+$heapAnchor = $heapAnchor.Replace($crlf,$lf)
 if (([regex]::Matches($base,[regex]::Escape($heapAnchor.TrimEnd()))).Count -ne 1) { throw 'Expected one heap descriptor allocation.' }
 $heapReplacement = @'
             var chunks = new HTTP_DATA_CHUNK[chunkCount];
@@ -81,6 +84,7 @@ $heapReplacement = @'
                 }
             }
 '@
+$heapReplacement = $heapReplacement.Replace($crlf,$lf)
 $base = $base.Replace($heapAnchor.TrimEnd(),$heapReplacement.TrimEnd())
 
 $resetAnchor = '        _handles.AsSpan().Clear();'
@@ -103,6 +107,7 @@ $invokeAnchor = @'
         }
         return null;
 '@
+$invokeAnchor = $invokeAnchor.Replace($crlf,$lf)
 if (([regex]::Matches($operation,[regex]::Escape($invokeAnchor.TrimEnd()))).Count -ne 1) { throw 'Expected one AsyncIOOperation.Invoke body.' }
 $invokeReplacement = @'
         if (InvokeOperation(out var hr, out var bytes))
@@ -117,6 +122,7 @@ $invokeReplacement = @'
         }
         return null;
 '@
+$invokeReplacement = $invokeReplacement.Replace($crlf,$lf)
 $operation = $operation.Replace($invokeAnchor.TrimEnd(),$invokeReplacement.TrimEnd())
 [IO.File]::WriteAllText($operationPath,$operation,[Text.UTF8Encoding]::new($false))
 

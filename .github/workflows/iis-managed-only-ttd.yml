@@ -38,8 +38,14 @@ jobs:
           Write-Host "RUNNER=$env:RUNNER_NAME OS=$($os.Caption) BUILD=$($os.BuildNumber) IDENTITY=$($identity.Name)"
           Write-Host "RUNTIME=$env:RUNTIME_VERSION SOURCE_REF=$env:SOURCE_REF TFM=$env:TARGET_FRAMEWORK"
 
-      - name: Checkout private validation lab
+      - name: Checkout isolated IIS test harness
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          sparse-checkout: |
+            iis-managed-only
+            iis-async-chunk-lifetime
+          sparse-checkout-cone-mode: true
 
       - name: Clone exact ASP.NET Core release source
         shell: pwsh

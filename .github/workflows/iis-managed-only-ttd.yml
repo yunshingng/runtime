@@ -89,7 +89,15 @@ jobs:
             $modules = @(Get-ChildItem -LiteralPath $inProcess -Filter 'aspnetcorev2_inprocess.dll' -File -Recurse -ErrorAction SilentlyContinue)
           }
           $runtimePresent = [bool](@(& dotnet --list-runtimes 2>&1) | Select-String -SimpleMatch "Microsoft.AspNetCore.App $runtime ")
-          if ($modules.Count -eq 0 -or -not $runtimePresent) {
+          $programFilesX86 = [Environment]::GetFolderPath('ProgramFilesX86')
+          $globalAncmPaths = @(
+            (Join-Path $env:ProgramFiles 'IIS\Asp.Net Core Module\V2\aspnetcorev2.dll'),
+            (Join-Path $programFilesX86 'IIS\Asp.Net Core Module\V2\aspnetcorev2.dll')
+          )
+          $globalAncmModule = @($globalAncmPaths | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1)
+          # The in-process handler under the shared framework is NOT the IIS global ANCM module.
+          # Require both before deciding the Hosting Bundle is already installed.
+          if ($modules.Count -eq 0 -or -not $runtimePresent -or $globalAncmModule.Count -eq 0) {
             $installer = Join-Path $env:RUNNER_TEMP "dotnet-hosting-$runtime-win.exe"
             $uri = "https://builds.dotnet.microsoft.com/dotnet/aspnetcore/Runtime/$runtime/dotnet-hosting-$runtime-win.exe"
             Invoke-WebRequest -Uri $uri -OutFile $installer -TimeoutSec 300
@@ -103,6 +111,12 @@ jobs:
 
           $modules = @(Get-ChildItem -LiteralPath $inProcess -Filter 'aspnetcorev2_inprocess.dll' -File -Recurse -ErrorAction SilentlyContinue)
           if ($modules.Count -eq 0) { throw "Installed in-process ANCM for $runtime was not found under $inProcess." }
+          $globalAncmModule = @($globalAncmPaths | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1)
+          if ($globalAncmModule.Count -ne 1) {
+            throw "IIS global ASP.NET Core Module V2 (aspnetcorev2.dll) is missing after Hosting Bundle install. Checked: $($globalAncmPaths -join '; ')"
+          }
+          $globalAncmModulePath = [string]$globalAncmModule[0]
+          $globalAncmModuleHash = (Get-FileHash -LiteralPath $globalAncmModulePath -Algorithm SHA256).Hash
           $preferred = @($modules | Where-Object { $_.FullName -match '\\runtimes\\win-x64\\native\\aspnetcorev2_inprocess\.dll$' })
           if ($preferred.Count -eq 1) { $modulePath = $preferred[0].FullName }
           elseif ($modules.Count -eq 1) { $modulePath = $modules[0].FullName }
@@ -113,7 +127,10 @@ jobs:
             ConvertTo-Json | Set-Content -Encoding UTF8 (Join-Path $env:RUNNER_TEMP 'stock-ancm-before.json')
           "STOCK_ANCM_PATH=$modulePath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "STOCK_ANCM_SHA256=$nativeHash" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          Write-Host "STOCK_ANCM=$modulePath SHA256=$nativeHash"
+          "STOCK_ANCM_MODULE_PATH=$globalAncmModulePath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "STOCK_ANCM_MODULE_SHA256=$globalAncmModuleHash" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "STOCK_ANCM_HANDLER=$modulePath SHA256=$nativeHash"
+          Write-Host "STOCK_ANCM_GLOBAL_MODULE=$globalAncmModulePath SHA256=$globalAncmModuleHash"
 
       - name: Build managed-instrumented IIS assembly without changing ANCM
         shell: pwsh
@@ -175,9 +192,13 @@ jobs:
           if ($envInfo.loadedAssemblySha256 -ne $manifest.assemblySha256) { throw 'The intended instrumented IIS assembly was not loaded.' }
 
           $nativeAfter = (Get-FileHash -LiteralPath $env:STOCK_ANCM_PATH -Algorithm SHA256).Hash
-          if ($nativeAfter -ne $env:STOCK_ANCM_SHA256) { throw "ANCM changed during test: before=$env:STOCK_ANCM_SHA256 after=$nativeAfter" }
-          [ordered]@{ path=$env:STOCK_ANCM_PATH; sha256Before=$env:STOCK_ANCM_SHA256; sha256After=$nativeAfter; unchanged=$true } |
-            ConvertTo-Json | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'stock-ancm-integrity.json')
+          if ($nativeAfter -ne $env:STOCK_ANCM_SHA256) { throw "ANCM in-process handler changed during test: before=$env:STOCK_ANCM_SHA256 after=$nativeAfter" }
+          $globalModuleAfter = (Get-FileHash -LiteralPath $env:STOCK_ANCM_MODULE_PATH -Algorithm SHA256).Hash
+          if ($globalModuleAfter -ne $env:STOCK_ANCM_MODULE_SHA256) { throw "IIS global ANCM module changed during test: before=$env:STOCK_ANCM_MODULE_SHA256 after=$globalModuleAfter" }
+          [ordered]@{
+            inProcessHandler = @{ path=$env:STOCK_ANCM_PATH; sha256Before=$env:STOCK_ANCM_SHA256; sha256After=$nativeAfter; unchanged=$true }
+            globalIisModule = @{ path=$env:STOCK_ANCM_MODULE_PATH; sha256Before=$env:STOCK_ANCM_MODULE_SHA256; sha256After=$globalModuleAfter; unchanged=$true }
+          } | ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'stock-ancm-integrity.json')
 
           $stdoutRoot = Join-Path $env:RUNNER_TEMP 'iis-chunk-lifetime-publish-managed-only-ttd\logs'
           $stdoutLogs = @(Get-ChildItem -LiteralPath $stdoutRoot -Filter 'stdout*.log' -File)

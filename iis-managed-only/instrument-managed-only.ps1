@@ -174,8 +174,6 @@ internal static class IisManagedTtdMarkers
 
     private static int _sequence;
 
-    static IisManagedTtdMarkers() { }
-
     internal static void EnsureInitialized() { _ = ReturnPin.IsAllocated; }
 
     private static nint SlotAddress(GCHandle pin, int sequence)

@@ -38,7 +38,8 @@ $base = $base.Replace($initAnchor, $initAnchor + $lf +
 '        DiagnosticDescriptorSize = 0;' + $lf +
 '        DiagnosticHeapArray = false;' + $lf +
 '        DiagnosticDescriptorArray = null;' + $lf +
-'        DiagnosticSequence = 0;')
+'        DiagnosticSequence = 0;' + $lf +
+'        IisManagedTtdMarkers.EnsureInitialized();')
 
 $stackAnchor = @'
             var chunks = stackalloc HTTP_DATA_CHUNK[chunkCount];
@@ -172,6 +173,10 @@ internal static class IisManagedTtdMarkers
     private static readonly GCHandle CompletionExitPin = GCHandle.Alloc(CompletionExitMarkers, GCHandleType.Pinned);
 
     private static int _sequence;
+
+    static IisManagedTtdMarkers() { }
+
+    internal static void EnsureInitialized() { _ = ReturnPin.IsAllocated; }
 
     private static nint SlotAddress(GCHandle pin, int sequence)
         => (nint)(pin.AddrOfPinnedObject().ToInt64() + (long)sequence * sizeof(int));

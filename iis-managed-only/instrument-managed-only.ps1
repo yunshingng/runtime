@@ -149,6 +149,7 @@ $engine = $engine.Replace($tailAnchor,$tailAnchor + $lf +
 $markerSource = @'
 using System.Runtime.InteropServices;
 using System.Runtime.CompilerServices;
+using Windows.Win32.Networking.HttpServer;
 
 namespace Microsoft.AspNetCore.Server.IIS.Core.IO;
 

@@ -147,7 +147,10 @@ try {
     }
 
     $project = Join-Path $LabRoot 'src\IisAsyncChunkLifetimeLab.csproj'
-    & dotnet publish $project -c Release -f $TargetFramework "-p:TargetFramework=$TargetFramework" -o $publish 2>&1 |
+    $repoDotNet = Join-Path $AspNetCoreRoot 'eng\common\dotnet.cmd'
+    if (-not (Test-Path -LiteralPath $repoDotNet)) { throw "ASP.NET Core repo SDK bootstrapper missing: $repoDotNet" }
+    Say "Publishing test app with repository-pinned SDK bootstrapper: $repoDotNet"
+    & $repoDotNet publish $project -c Release -f $TargetFramework "-p:TargetFramework=$TargetFramework" -o $publish 2>&1 |
         Tee-Object -FilePath (Join-Path $evidenceRoot 'dotnet-publish.log')
     if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
 

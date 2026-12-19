@@ -114,8 +114,8 @@ if (([regex]::Matches($base,[regex]::Escape($returnAnchor))).Count -ne 1) { thro
 $returnReplacement = @'
         bytes = bufferLength;
         DiagnosticBufferLength = bufferLength;
-        // Record that the test wants a stale-stack overwrite, but do not touch
-        // descriptor memory here: this method's stackalloc lifetime has not ended yet.
+        // Arm a test-only stale-stack overwrite. The write itself is scheduled only
+        // after AsyncWriteOperationBase.InvokeOperation has returned to its caller.
         DiagnosticPoisonMarkerExists = completionExpected && !DiagnosticHeapArray &&
             System.IO.File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors");
         return !completionExpected;
@@ -146,6 +146,7 @@ $invokeReplacement = @'
         if (this is AsyncWriteOperationBase writeOperation)
         {
             IisManagedTtdMarkers.MarkPendingReturn(writeOperation);
+            IisManagedTtdMarkers.SchedulePostReturnStackPoison(writeOperation);
         }
         return null;
 '@
@@ -245,58 +246,62 @@ internal static class IisManagedTtdMarkers
         internal readonly nint Address;
         internal readonly int ByteCount;
         internal readonly int Sequence;
-        internal readonly ManualResetEventSlim Completed = new(false);
-        internal Exception? Error;
-        internal int WorkerThreadId;
+        internal readonly AsyncWriteOperationBase Operation;
 
-        internal StackPoisonRequest(nint address, int byteCount, int sequence)
+        internal StackPoisonRequest(nint address, int byteCount, int sequence, AsyncWriteOperationBase operation)
         {
             Address = address;
             ByteCount = byteCount;
             Sequence = sequence;
+            Operation = operation;
         }
     }
 
-    private static void PoisonExpiredStackWorker(StackPoisonRequest request)
+    internal static void SchedulePostReturnStackPoison(AsyncWriteOperationBase operation)
     {
-        try
+        if (operation.DiagnosticHeapArray || !operation.DiagnosticPoisonMarkerExists ||
+            operation.DiagnosticDescriptorAddress == 0 || operation.DiagnosticChunkCount <= 0 ||
+            operation.DiagnosticDescriptorSize <= 0 || operation.DiagnosticSequence <= 0)
         {
-            unsafe
-            {
-                // This runs on a different worker thread, after InvokeOperation has
-                // returned and its stackalloc scope has ended.
-                new Span<byte>((void*)request.Address, request.ByteCount).Fill(0xA5);
-            }
-            request.WorkerThreadId = Environment.CurrentManagedThreadId;
+            return;
         }
-        catch (Exception ex)
-        {
-            request.Error = ex;
-        }
-        finally
-        {
-            request.Completed.Set();
-        }
-    }
 
-    private static void PoisonExpiredStackAfterReturn(nint address, int byteCount, int sequence)
-    {
-        var request = new StackPoisonRequest(address, byteCount, sequence);
+        var byteCount = checked(operation.DiagnosticChunkCount * operation.DiagnosticDescriptorSize);
+        var request = new StackPoisonRequest(
+            operation.DiagnosticDescriptorAddress,
+            byteCount,
+            operation.DiagnosticSequence,
+            operation);
         if (!ThreadPool.UnsafeQueueUserWorkItem(PoisonExpiredStackWorker, request, preferLocal: false))
         {
             throw new InvalidOperationException("Could not queue the post-return stack poison worker.");
         }
-        if (!request.Completed.Wait(TimeSpan.FromSeconds(3)))
-        {
-            throw new TimeoutException("Post-return stack poison worker did not complete.");
-        }
-        if (request.Error is not null)
-        {
-            throw new InvalidOperationException("Post-return stack poison worker failed.", request.Error);
-        }
         Console.Error.WriteLine(
-            $"IIS-POST-RETURN-STACK-DESCRIPTOR-OVERWRITE sequence={sequence} descriptors={Hex(address)} bytes={byteCount} pattern=0xA5 workerThread={request.WorkerThreadId}");
-        request.Completed.Dispose();
+            $"IIS-POST-RETURN-STACK-DESCRIPTOR-POISON-SCHEDULED sequence={request.Sequence} descriptors={Hex(request.Address)} bytes={request.ByteCount}");
+    }
+
+    private static void PoisonExpiredStackWorker(StackPoisonRequest request)
+    {
+        // Let MarkPendingReturn and AsyncIOOperation.Invoke unwind before reusing
+        // the dead InvokeOperation stack range from this independent worker thread.
+        Thread.Sleep(20);
+        var completionSlots = (int*)CompletionEntryPin.AddrOfPinnedObject().ToPointer();
+        if (Volatile.Read(ref completionSlots[request.Sequence]) == request.Sequence)
+        {
+            Console.Error.WriteLine(
+                $"IIS-POST-RETURN-STACK-DESCRIPTOR-POISON-SKIPPED sequence={request.Sequence} reason=completion-already-entered");
+            return;
+        }
+
+        unsafe
+        {
+            new Span<byte>((void*)request.Address, request.ByteCount).Fill(0xA5);
+        }
+        request.Operation.DiagnosticPoisonApplied = true;
+        Console.Error.WriteLine(
+            $"IIS-POST-RETURN-STACK-DESCRIPTOR-OVERWRITE sequence={request.Sequence} descriptors={Hex(request.Address)} bytes={request.ByteCount} pattern=0xA5 workerThread={Environment.CurrentManagedThreadId}");
+        Console.Error.WriteLine(
+            $"IIS-PENDING-STACK-DESCRIPTOR-POISON sequence={request.Sequence} descriptors={Hex(request.Address)} bytes={request.ByteCount} stage=after-invokeoperation-return-before-completion-callback");
     }
 
     private static nint SlotAddress(GCHandle pin, int sequence)
@@ -345,15 +350,6 @@ internal static class IisManagedTtdMarkers
             Console.Error.WriteLine(
                 $"IIS-PENDING-STACK-PROBE sequence={sequence} chunks={chunks} bufferBytes={operation.DiagnosticBufferLength} markerExists={operation.DiagnosticPoisonMarkerExists.ToString().ToLowerInvariant()} poisonApplied=false descriptors={Hex(address)}");
         }
-        if (operation.DiagnosticPoisonMarkerExists && !operation.DiagnosticHeapArray)
-        {
-            var descriptorByteCount = checked(chunks * elementSize);
-            PoisonExpiredStackAfterReturn(address, descriptorByteCount, sequence);
-            operation.DiagnosticPoisonApplied = true;
-            Console.Error.WriteLine(
-                $"IIS-PENDING-STACK-DESCRIPTOR-POISON sequence={sequence} descriptors={Hex(address)} bytes={descriptorByteCount} stage=after-invokeoperation-return-before-completion-callback");
-        }
-
         Console.Error.WriteLine(
             $"IIS-NATIVE-PENDING-TRACE event=PENDING sequence={sequence} operationType={operation.GetType().FullName} handler=0x0 descriptors={Hex(address)} chunks={chunks} descriptorSize={elementSize} returnMarker={Hex(returnMarker)} postGcMarker={Hex(postGcMarker)} completionEntryMarker={Hex(completionEntryMarker)} completionExitMarker={Hex(completionExitMarker)} tick={Environment.TickCount64} hr=0x00000000");
 

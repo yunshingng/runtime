@@ -275,7 +275,8 @@ jobs:
           $baselineOutput = Get-Content -Raw $baselinePath
           $poisonOutput = Get-Content -Raw $poisonPath
           if ($baselineOutput -notmatch '(?m)^RESULT=PASS\b') { throw "Unpoisoned stack baseline did not pass: $baselineOutput" }
-          if ($postReturnPoisonLines.Count -eq 0) { throw 'The managed post-return descriptor poison hook did not execute.' }
+          if ($postReturnPoisonLines.Count -eq 0 -and $env:RECORD_TTD -ne 'true') { throw 'The managed post-return descriptor poison hook did not execute.' }
+          if ($postReturnPoisonLines.Count -eq 0) { Write-Warning 'No snapshot-matched stack overwrite occurred; continuing with native TTD read-access analysis.' }
           $poisonOutcome = if ($poisonOutput -match '(?m)^RESULT=FAIL\b') { 'RESPONSE_CORRUPTED' } elseif ($poisonOutput -match '(?m)^RESULT=PASS\b') { 'NO_CORRUPTION' } else { 'INCONCLUSIVE' }
           [ordered]@{ outcome=$poisonOutcome; baseline='PASS'; poisonOutput=$poisonOutput.Trim(); poisonEvents=$postReturnPoisonLines.Count; events=@($postReturnPoisonLines) } |
             ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'post-return-poison-result.json')

@@ -808,11 +808,9 @@ finally {
     if (Test-Path $forceGcMarkerPath) { Remove-Item $forceGcMarkerPath -Force -ErrorAction SilentlyContinue }
     $postReturnStackPoisonMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors'
     if (Test-Path $postReturnStackPoisonMarkerPath) { Remove-Item $postReturnStackPoisonMarkerPath -Force -ErrorAction SilentlyContinue }
-    if ($siteCreated) { Stop-Website -Name $siteName -ErrorAction SilentlyContinue; Remove-Website -Name $siteName -ErrorAction SilentlyContinue }
-    if ($poolCreated) { Stop-WebAppPool -Name $poolName -ErrorAction SilentlyContinue }
-
-    # IIS can keep the managed assembly mapped after the site stops. Terminate only
-    # the worker PID returned by this private loopback test app, then wait for file unlock.
+    # Terminate only the worker PID returned by this private loopback test app
+    # before asking IIS to stop the pool; a stale-pointer regression may leave it
+    # blocked, and Stop-WebAppPool can otherwise wait indefinitely for that worker.
     if ($workerPid) {
         $worker = Get-Process -Id $workerPid -ErrorAction SilentlyContinue
         if ($worker) {
@@ -820,6 +818,8 @@ finally {
             try { Wait-Process -Id $workerPid -Timeout 20 -ErrorAction SilentlyContinue } catch {}
         }
     }
+    if ($siteCreated) { Stop-Website -Name $siteName -ErrorAction SilentlyContinue; Remove-Website -Name $siteName -ErrorAction SilentlyContinue }
+    if ($poolCreated) { Stop-WebAppPool -Name $poolName -ErrorAction SilentlyContinue }
     if ($ttdProcess) {
         if (-not $ttdProcess.WaitForExit(180000)) {
             Stop-Process -Id $ttdProcess.Id -Force -ErrorAction SilentlyContinue

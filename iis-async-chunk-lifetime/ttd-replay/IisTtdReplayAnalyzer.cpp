@@ -8,6 +8,8 @@
 #include <array>
 #include <cctype>
 #include <cstdint>
+#include <cstring>
+#include <TTD/IReplayEngineRegisters.h>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -411,18 +413,23 @@ int main(int argc, char** argv)
                 // after replay, using an independent cursor positioned at this event.
                 pcCursor->SetPosition(event.position);
                 const uint64_t pc = static_cast<uint64_t>(pcCursor->GetProgramCounter());
-                const auto crossPlatformContext = pcCursor->GetCrossPlatformContext();
-                const auto& amd64 = crossPlatformContext.Amd64Context;
-                const uint64_t regRax = amd64.Rax;
-                const uint64_t regRbx = amd64.Rbx;
-                const uint64_t regRcx = amd64.Rcx;
-                const uint64_t regRdx = amd64.Rdx;
-                const uint64_t regRsi = amd64.Rsi;
-                const uint64_t regRdi = amd64.Rdi;
-                const uint64_t regR8 = amd64.R8;
-                const uint64_t regR9 = amd64.R9;
-                const uint64_t regRsp = amd64.Rsp;
-                const uint64_t regRbp = amd64.Rbp;
+                const auto registerContext = pcCursor->GetCrossPlatformContext();
+                const auto* registerBytes = reinterpret_cast<uint8_t const*>(&registerContext);
+                auto readRegister = [registerBytes](size_t offset) {
+                    uint64_t value = 0;
+                    std::memcpy(&value, registerBytes + offset, sizeof(value));
+                    return value;
+                };
+                const uint64_t regRax = readRegister(offsetof(AMD64_CONTEXT, Rax));
+                const uint64_t regRbx = readRegister(offsetof(AMD64_CONTEXT, Rbx));
+                const uint64_t regRcx = readRegister(offsetof(AMD64_CONTEXT, Rcx));
+                const uint64_t regRdx = readRegister(offsetof(AMD64_CONTEXT, Rdx));
+                const uint64_t regRsi = readRegister(offsetof(AMD64_CONTEXT, Rsi));
+                const uint64_t regRdi = readRegister(offsetof(AMD64_CONTEXT, Rdi));
+                const uint64_t regR8 = readRegister(offsetof(AMD64_CONTEXT, R8));
+                const uint64_t regR9 = readRegister(offsetof(AMD64_CONTEXT, R9));
+                const uint64_t regRsp = readRegister(offsetof(AMD64_CONTEXT, Rsp));
+                const uint64_t regRbp = readRegister(offsetof(AMD64_CONTEXT, Rbp));
                 // Capture instruction bytes from the TTD trace using a caller-owned buffer.
                 // QueryMemoryBuffer fills this host buffer with target-process bytes at the
                 // exact watchpoint PC; Memory.Size reports the valid byte count.

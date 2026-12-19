@@ -11,12 +11,17 @@ on:
         type: boolean
         required: false
         default: false
+      controlled_pointer_probe:
+        description: 'Run the benign post-return descriptor-pointer marker test'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: iis-managed-only-ttd-proof-v11-bounded-${{ github.ref }}
+  group: iis-managed-only-controlled-pointer-v1-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -28,7 +33,8 @@ jobs:
       RUNTIME_VERSION: '11.0.1'
       SOURCE_REF: 'v11.0.1'
       TARGET_FRAMEWORK: 'net11.0'
-      RECORD_TTD: ${{ inputs.record_ttd == true || github.event_name == 'push' }}
+      RECORD_TTD: ${{ inputs.record_ttd == true }}
+      CONTROLLED_POINTER_PROBE: ${{ inputs.controlled_pointer_probe == true || github.event_name == 'push' }}
 
     steps:
       - name: Verify isolated elevated Windows runner
@@ -196,7 +202,9 @@ jobs:
             ClientSeconds = 30
             EvidenceName = 'managed-only-ttd'
           }
-          if ($env:RECORD_TTD -eq 'true') {
+          if ($env:CONTROLLED_POINTER_PROBE -eq 'true') {
+            $runParams.ControlledDescriptorPointerProbe = $true
+          } elseif ($env:RECORD_TTD -eq 'true') {
             $runParams.TtdExecutablePath = $env:TTD_PATH
             $runParams.TtdTracePath = $trace
           } else {

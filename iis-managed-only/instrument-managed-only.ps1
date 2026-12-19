@@ -114,23 +114,10 @@ if (([regex]::Matches($base,[regex]::Escape($returnAnchor))).Count -ne 1) { thro
 $returnReplacement = @'
         bytes = bufferLength;
         DiagnosticBufferLength = bufferLength;
-        // Test-only negative control: the native async call has returned with
-        // completionExpected=true, but this method's descriptor stack frame is
-        // still live. Clear the descriptors at the last point before the frame exits.
-        if (completionExpected && !DiagnosticHeapArray)
-        {
-            DiagnosticPoisonMarkerExists = System.IO.File.Exists(
-                @"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors");
-            if (DiagnosticPoisonMarkerExists)
-            {
-                unsafe
-                {
-                    var descriptorByteCount = checked(DiagnosticChunkCount * DiagnosticDescriptorSize);
-                    new Span<byte>((void*)DiagnosticDescriptorAddress, descriptorByteCount).Clear();
-                    DiagnosticPoisonApplied = true;
-                }
-            }
-        }
+        // Record that the test wants a stale-stack overwrite, but do not touch
+        // descriptor memory here: this method's stackalloc lifetime has not ended yet.
+        DiagnosticPoisonMarkerExists = completionExpected && !DiagnosticHeapArray &&
+            System.IO.File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors");
         return !completionExpected;
 '@
 $returnReplacement = & $normalize $returnReplacement
@@ -220,6 +207,7 @@ $markerSource = @'
 
 using System.Runtime.InteropServices;
 using System.Runtime.CompilerServices;
+using System.Threading;
 using Windows.Win32.Networking.HttpServer;
 
 namespace Microsoft.AspNetCore.Server.IIS.Core.IO;
@@ -251,6 +239,65 @@ internal static class IisManagedTtdMarkers
         Console.Error.WriteLine($"IIS-MANAGED-TTD markerArrays return=0x{unchecked((ulong)ReturnPin.AddrOfPinnedObject().ToInt64()):X} postGc=0x{unchecked((ulong)PostGcPin.AddrOfPinnedObject().ToInt64()):X} completionEntry=0x{unchecked((ulong)CompletionEntryPin.AddrOfPinnedObject().ToInt64()):X} completionExit=0x{unchecked((ulong)CompletionExitPin.AddrOfPinnedObject().ToInt64()):X}");
     }
 #pragma warning restore CA2255
+
+    private sealed class StackPoisonRequest
+    {
+        internal readonly nint Address;
+        internal readonly int ByteCount;
+        internal readonly int Sequence;
+        internal readonly ManualResetEventSlim Completed = new(false);
+        internal Exception? Error;
+        internal int WorkerThreadId;
+
+        internal StackPoisonRequest(nint address, int byteCount, int sequence)
+        {
+            Address = address;
+            ByteCount = byteCount;
+            Sequence = sequence;
+        }
+    }
+
+    private static void PoisonExpiredStackWorker(StackPoisonRequest request)
+    {
+        try
+        {
+            unsafe
+            {
+                // This runs on a different worker thread, after InvokeOperation has
+                // returned and its stackalloc scope has ended.
+                new Span<byte>((void*)request.Address, request.ByteCount).Fill(0xA5);
+            }
+            request.WorkerThreadId = Environment.CurrentManagedThreadId;
+        }
+        catch (Exception ex)
+        {
+            request.Error = ex;
+        }
+        finally
+        {
+            request.Completed.Set();
+        }
+    }
+
+    private static void PoisonExpiredStackAfterReturn(nint address, int byteCount, int sequence)
+    {
+        var request = new StackPoisonRequest(address, byteCount, sequence);
+        if (!ThreadPool.UnsafeQueueUserWorkItem(PoisonExpiredStackWorker, request, preferLocal: false))
+        {
+            throw new InvalidOperationException("Could not queue the post-return stack poison worker.");
+        }
+        if (!request.Completed.Wait(TimeSpan.FromSeconds(3)))
+        {
+            throw new TimeoutException("Post-return stack poison worker did not complete.");
+        }
+        if (request.Error is not null)
+        {
+            throw new InvalidOperationException("Post-return stack poison worker failed.", request.Error);
+        }
+        Console.Error.WriteLine(
+            $"IIS-POST-RETURN-STACK-DESCRIPTOR-OVERWRITE sequence={sequence} descriptors={Hex(address)} bytes={byteCount} pattern=0xA5 workerThread={request.WorkerThreadId}");
+        request.Completed.Dispose();
+    }
 
     private static nint SlotAddress(GCHandle pin, int sequence)
         => (nint)(pin.AddrOfPinnedObject().ToInt64() + (long)sequence * sizeof(int));
@@ -290,19 +337,21 @@ internal static class IisManagedTtdMarkers
         // First observable instruction boundary after InvokeOperation returned false.
         Store(ReturnPin, sequence);
 
-        // The stack descriptor bytes, when requested, were cleared at the final
-        // statement inside AsyncWriteOperationBase.InvokeOperation: after the native
-        // API returned pending, but before its stack frame exited.
-        var poisonStackRequested = !operation.DiagnosticHeapArray && operation.DiagnosticPoisonApplied;
+        // InvokeOperation has now returned false; its stackalloc lifetime has ended.
+        // Overwrite the expired stack storage from another thread so the test does not
+        // reuse the current caller's active stack frame for the write itself.
         if (!operation.DiagnosticHeapArray)
         {
             Console.Error.WriteLine(
-                $"IIS-PENDING-STACK-PROBE sequence={sequence} chunks={chunks} bufferBytes={operation.DiagnosticBufferLength} markerExists={operation.DiagnosticPoisonMarkerExists.ToString().ToLowerInvariant()} poisonApplied={poisonStackRequested.ToString().ToLowerInvariant()} descriptors={Hex(address)}");
+                $"IIS-PENDING-STACK-PROBE sequence={sequence} chunks={chunks} bufferBytes={operation.DiagnosticBufferLength} markerExists={operation.DiagnosticPoisonMarkerExists.ToString().ToLowerInvariant()} poisonApplied=false descriptors={Hex(address)}");
         }
-        if (poisonStackRequested)
+        if (operation.DiagnosticPoisonMarkerExists && !operation.DiagnosticHeapArray)
         {
+            var descriptorByteCount = checked(chunks * elementSize);
+            PoisonExpiredStackAfterReturn(address, descriptorByteCount, sequence);
+            operation.DiagnosticPoisonApplied = true;
             Console.Error.WriteLine(
-                $"IIS-PENDING-STACK-DESCRIPTOR-POISON sequence={sequence} descriptors={Hex(address)} bytes={checked(chunks * elementSize)} stage=after-native-pending-before-managed-return");
+                $"IIS-PENDING-STACK-DESCRIPTOR-POISON sequence={sequence} descriptors={Hex(address)} bytes={descriptorByteCount} stage=after-invokeoperation-return-before-completion-callback");
         }
 
         Console.Error.WriteLine(

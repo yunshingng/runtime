@@ -16,7 +16,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: iis-managed-only-behavior-proof-v4-${{ github.ref }}
+  group: iis-managed-only-behavior-proof-v5-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -28,7 +28,7 @@ jobs:
       RUNTIME_VERSION: '11.0.1'
       SOURCE_REF: 'v11.0.1'
       TARGET_FRAMEWORK: 'net11.0'
-      RECORD_TTD: ${{ inputs.record_ttd == true || github.event_name == 'push' }}
+      RECORD_TTD: ${{ inputs.record_ttd == true }}
 
     steps:
       - name: Verify isolated elevated Windows runner

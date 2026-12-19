@@ -735,8 +735,9 @@ try {
 }
 catch {
     $caught = $_
-    [ordered]@{ stage=$stage; message=$caught.Exception.Message; exceptionType=$caught.Exception.GetType().FullName; hresult=('0x{0:X8}' -f ($caught.Exception.HResult -band 0xffffffffL)); scriptStackTrace=$caught.ScriptStackTrace; position=$caught.InvocationInfo.PositionMessage; exception=$caught.Exception.ToString() } | ConvertTo-Json -Depth 6 | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'harness-exception-details.json')
-    Say "FAIL_STAGE=$stage TYPE=$($caught.Exception.GetType().FullName) HRESULT=0x$('{0:X8}' -f ($caught.Exception.HResult -band 0xffffffffL)) MESSAGE=$($caught.Exception.Message)"
+    $hresultUnsigned = ([long]$caught.Exception.HResult -band 4294967295)
+    [ordered]@{ stage=$stage; message=$caught.Exception.Message; exceptionType=$caught.Exception.GetType().FullName; hresult=('0x{0:X8}' -f $hresultUnsigned); scriptStackTrace=$caught.ScriptStackTrace; position=$caught.InvocationInfo.PositionMessage; exception=$caught.Exception.ToString() } | ConvertTo-Json -Depth 6 | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'harness-exception-details.json')
+    Say "FAIL_STAGE=$stage TYPE=$($caught.Exception.GetType().FullName) HRESULT=0x$('{0:X8}' -f $hresultUnsigned) MESSAGE=$($caught.Exception.Message)"
     if (Test-Path -LiteralPath $logs) { Get-ChildItem -LiteralPath $logs -Filter 'stdout*.log' -File -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $evidenceRoot ('failure-' + $_.Name)) -Force } }
     throw
 }

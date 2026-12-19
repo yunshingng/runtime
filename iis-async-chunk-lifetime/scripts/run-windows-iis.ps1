@@ -56,6 +56,7 @@ $forceGcMarkerPath = Join-Path $nativeTraceDirectory 'enable-force-descriptor-gc
 $workerPid = $null
 $ttdProcess = $null
 $caseFailures = [System.Collections.Generic.List[string]]::new()
+$stage = 'initialization'
 $poisonCaseResults = [System.Collections.Generic.List[string]]::new()
 
 if ($PoisonPendingDescriptors -and (-not $UseStockAssembly -or -not $NativeBridgeDiagnosticPath)) {
@@ -69,6 +70,8 @@ if ($PoisonPendingDescriptors -and $DelayedPoisonPendingDescriptors) {
 }
 
 try {
+    $stage = 'collect-os-and-runtime'
+    Say "STAGE=$stage"
     $os = Get-CimInstance Win32_OperatingSystem
     $manifest = $null
     if (-not $UseStockAssembly) {
@@ -123,6 +126,8 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'iisreset /start failed after native bridge replacement.' }
     }
 
+    $stage = 'select-runtime-assembly'
+    Say "STAGE=$stage"
     $runtimeAssemblyPath = Join-Path $shared 'Microsoft.AspNetCore.Server.IIS.dll'
     $runtimePdbPath = Join-Path $shared 'Microsoft.AspNetCore.Server.IIS.pdb'
     if (-not (Test-Path $runtimeAssemblyPath)) { throw "IIS shared assembly not found: $runtimeAssemblyPath" }
@@ -146,6 +151,8 @@ try {
         if ($installedHash -ne $instrumentedHash) { throw 'Instrumented assembly SHA-256 mismatch after installation.' }
     }
 
+    $stage = 'publish-test-app'
+    Say "STAGE=$stage"
     $project = Join-Path $LabRoot 'src\IisAsyncChunkLifetimeLab.csproj'
     $publishExitCode = -1
     # Use the exact ASP.NET Core checkout's pinned SDK. The runtime/runtime root
@@ -162,6 +169,8 @@ try {
     if ($publishExitCode -ne 0) { throw "dotnet publish failed with exit code $publishExitCode" }
 
     New-Item -ItemType Directory -Force -Path $logs | Out-Null
+    $stage = 'configure-web-config'
+    Say "STAGE=$stage"
     $webConfigPath = Join-Path $publish 'web.config'
     $webConfig = Get-Content -Raw $webConfigPath
     $webConfig = $webConfig -replace 'stdoutLogEnabled="false"','stdoutLogEnabled="true"'
@@ -175,6 +184,8 @@ try {
         Where-Object { $_.protocol -eq 'http' -and $_.bindingInformation -match ":$($Port):" }
     if ($portUsed) { throw "IIS port $Port is already bound." }
 
+    $stage = 'create-app-pool'
+    Say "STAGE=$stage"
     New-WebAppPool -Name $poolName | Out-Null
     $poolCreated = $true
     if ($NativeBridgeDiagnosticPath) {
@@ -195,6 +206,8 @@ try {
     }
     Set-ItemProperty "IIS:\AppPools\$poolName" -Name managedRuntimeVersion -Value ''
     Set-ItemProperty "IIS:\AppPools\$poolName" -Name enable32BitAppOnWin64 -Value $false
+    $stage = 'create-loopback-site'
+    Say "STAGE=$stage"
     New-Website -Name $siteName -PhysicalPath $publish -IPAddress '127.0.0.1' -Port $Port -ApplicationPool $poolName | Out-Null
     $siteCreated = $true
     $readGrant = 'IIS AppPool\' + $poolName + ':(OI)(CI)RX'
@@ -204,6 +217,8 @@ try {
     & icacls.exe $logs /grant $logGrant /T | Out-File (Join-Path $evidenceRoot 'logs-acl.txt')
     if ($LASTEXITCODE -ne 0) { throw 'Failed to set IIS stdout-log ACL.' }
 
+    $stage = 'configure-windows-error-reporting'
+    Say "STAGE=$stage"
     if (Test-Path $werKey) {
         reg.exe export 'HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\w3wp.exe' $werBackup /y |
             Out-File (Join-Path $evidenceRoot 'wer-export.txt')
@@ -242,9 +257,15 @@ try {
         hostingModel = 'InProcess'
     } | ConvertTo-Json -Depth 5 | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'environment.json')
 
+    $stage = 'start-app-pool'
+    Say "STAGE=$stage"
     Start-WebAppPool -Name $poolName
+    $stage = 'start-iis-site'
+    Say "STAGE=$stage"
     Start-Website -Name $siteName
     $baseUrl = "http://127.0.0.1:$Port"
+    $stage = 'loopback-health-check'
+    Say "STAGE=$stage"
     $health = Invoke-RestMethod "$baseUrl/healthz" -TimeoutSec 30
     $workerPid = [int]$health.pid
     $health | ConvertTo-Json -Depth 5 | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'health.json')
@@ -253,6 +274,8 @@ try {
     }
     Say "IIS In-Process health check passed; mode=$(if ($UseStockAssembly) {'stock-unmodified'} else {'instrumented-diagnostic'}); PID=$($health.pid); runtime=$($health.framework); TFM=$TargetFramework"
     if ($TtdTracePath) {
+        $stage = 'attach-ttd-to-w3wp'
+        Say "STAGE=$stage"
         if (-not $TtdExecutablePath -or -not (Test-Path $TtdExecutablePath)) { throw 'TTD executable path is missing or invalid.' }
         $ttdDirectory = Split-Path -Parent $TtdTracePath
         New-Item -ItemType Directory -Force -Path $ttdDirectory | Out-Null
@@ -451,16 +474,22 @@ try {
         Run-IntegrityCase 'delayed-structure-poison-heap-descriptor' '/stream-segments?segments=243&segmentSize=65536' 'structure-poison-segments' 1 65536 128 243 65536
     } elseif ($TtdTracePath) {
         # Establish a clean response baseline against the stock ANCM before poisoning.
+        $stage = 'run-stack-baseline'
+        Say "STAGE=$stage"
         Run-IntegrityCase 'ttd-stack-baseline' '/stream-segments?segments=19&segmentSize=1048576' 'segments' 1 65536 128 19 1048576
         # Clear only expired stack descriptor bytes after InvokeOperation has returned.
         $postReturnStackPoisonMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors'
         'Clear expired stack descriptor bytes after managed return.' | Set-Content -Encoding UTF8 $postReturnStackPoisonMarkerPath
         try {
+            $stage = 'run-post-return-stack-poison'
+            Say "STAGE=$stage"
             Run-IntegrityCase 'ttd-stack-post-return-descriptor-poison' '/stream-segments?segments=19&segmentSize=1048576' 'segments' 1 65536 128 19 1048576
         } finally {
             Remove-Item $postReturnStackPoisonMarkerPath -Force -ErrorAction SilentlyContinue
         }
         # Compare the heap descriptor path without intentional mutation.
+        $stage = 'run-heap-natural-control'
+        Say "STAGE=$stage"
         Run-IntegrityCase 'ttd-heap-natural-request' '/stream-segments?segments=243&segmentSize=65536' 'segments' 1 65536 128 243 65536
     } else {
         try { Run-PressureCase 'stackalloc' '/stream-segments?segments=19&segmentSize=1048576' 8 }
@@ -681,6 +710,29 @@ try {
     if ($pending.Count -eq 0 -and -not $UseStockAssembly) { Say 'INCONCLUSIVE: no completionExpected=true writes were observed.' }
     if ($heapCollected.Count -gt 0) { Say 'OBSERVED: heap descriptor array WeakReference was dead after forced GC in the pending diagnostic window.' }
     if ($stackReturned.Count -gt 0) { Say 'OBSERVED: stack descriptor lifetime ended when InvokeOperation returned while completion was still pending; no stale pointer read was performed.' }
+}
+catch {
+    $caught = $_
+    [ordered]@{
+        stage = $stage
+        message = $caught.Exception.Message
+        exceptionType = $caught.Exception.GetType().FullName
+        hresult = ('0x{0:X8}' -f ($caught.Exception.HResult -band 0xffffffffL))
+        scriptStackTrace = $caught.ScriptStackTrace
+        position = $caught.InvocationInfo.PositionMessage
+        exception = $caught.Exception.ToString()
+    } | ConvertTo-Json -Depth 6 | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'harness-exception-details.json')
+    Say "FAIL_STAGE=$stage TYPE=$($caught.Exception.GetType().FullName) HRESULT=0x$('{0:X8}' -f ($caught.Exception.HResult -band 0xffffffffL)) MESSAGE=$($caught.Exception.Message)"
+    if (Test-Path -LiteralPath $logs) {
+        Get-ChildItem -LiteralPath $logs -Filter 'stdout*.log' -File -ErrorAction SilentlyContinue | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $evidenceRoot ('failure-' + $_.Name)) -Force
+        }
+    }
+    if ($ttdProcess) {
+        $ttdStdout = Join-Path $evidenceRoot 'ttd-recorder.out.txt'
+        $ttdStderr = Join-Path $evidenceRoot 'ttd-recorder.err.txt'
+    }
+    throw
 }
 finally {
     if (Test-Path $poisonMarkerPath) { Remove-Item $poisonMarkerPath -Force -ErrorAction SilentlyContinue }

@@ -67,6 +67,7 @@ $stackReplacement = @'
                 // Capture live bytes before this stackalloc scope exits.
                 var diagnosticByteCount = checked(chunkCount * sizeof(HTTP_DATA_CHUNK));
                 DiagnosticDescriptorSnapshot = new ReadOnlySpan<byte>((void*)chunks, diagnosticByteCount).ToArray();
+                DiagnosticSequence = System.Threading.Interlocked.Increment(ref IisManagedTtdMarkers.Sequence);
 
                 // Arm a caller-side probe. The caller performs the snapshot-guarded
                 // compare and clear immediately after InvokeOperation returns, before
@@ -99,6 +100,7 @@ $heapReplacement = @'
                     DiagnosticChunkCount = chunkCount;
                     DiagnosticDescriptorSize = sizeof(HTTP_DATA_CHUNK);
                     DiagnosticHeapArray = true;
+                    DiagnosticSequence = System.Threading.Interlocked.Increment(ref IisManagedTtdMarkers.Sequence);
                 }
             }
 '@
@@ -139,6 +141,15 @@ $invokeReplacement = @'
         // descriptor scope has ended. The production ANCM DLL remains unmodified.
         if (this is AsyncWriteOperationBase writeOperation)
         {
+            // Publish the managed-return marker as the first caller-side store after
+            // InvokeOperation returned. The sequence was reserved while its callee
+            // frame was still live, so no helper can reuse the expired descriptor area.
+            var diagnosticSequence = writeOperation.DiagnosticSequence;
+            if (diagnosticSequence > 0 && diagnosticSequence <= IisManagedTtdMarkers.MaxOperations)
+            {
+                IisManagedTtdMarkers.ReturnMarkers[diagnosticSequence] = diagnosticSequence;
+            }
+
             // Do the optional stale-stack probe in this caller frame, before calling
             // MarkPendingReturn. A helper call could reuse the just-expired callee
             // stack area before a snapshot comparison is made.
@@ -221,8 +232,9 @@ namespace Microsoft.AspNetCore.Server.IIS.Core.IO;
 // replacement ANCM DLL, ReadProcessMemory, or WriteProcessMemory is used.
 internal static class IisManagedTtdMarkers
 {
-    private const int MaxOperations = 4096;
-    private static readonly int[] ReturnMarkers = new int[MaxOperations + 1];
+    internal const int MaxOperations = 4096;
+    internal static int Sequence;
+    internal static readonly int[] ReturnMarkers = new int[MaxOperations + 1];
     private static readonly int[] PostGcMarkers = new int[MaxOperations + 1];
     private static readonly int[] CompletionEntryMarkers = new int[MaxOperations + 1];
     private static readonly int[] CompletionExitMarkers = new int[MaxOperations + 1];
@@ -266,7 +278,13 @@ internal static class IisManagedTtdMarkers
             return;
         }
 
-        var sequence = Interlocked.Increment(ref _sequence);
+        var sequence = operation.DiagnosticSequence;
+        var returnMarkerAlreadyStored = sequence > 0 && sequence <= MaxOperations;
+        if (sequence <= 0)
+        {
+            sequence = Interlocked.Increment(ref Sequence);
+            operation.DiagnosticSequence = sequence;
+        }
         if (sequence > MaxOperations)
         {
             Console.Error.WriteLine("[IIS-MANAGED-TTD] marker capacity exhausted.");
@@ -279,8 +297,13 @@ internal static class IisManagedTtdMarkers
         var completionEntryMarker = SlotAddress(CompletionEntryPin, sequence);
         var completionExitMarker = SlotAddress(CompletionExitPin, sequence);
 
-        // First observable instruction boundary after InvokeOperation returned false.
-        Store(ReturnPin, sequence);
+        // The caller writes ReturnMarkers[sequence] inline immediately after
+        // InvokeOperation returns. Retain a fallback for diagnostic paths that
+        // did not reserve a sequence in the callee.
+        if (!returnMarkerAlreadyStored)
+        {
+            Store(ReturnPin, sequence);
+        }
 
         // Loopback-only negative-control experiment: deliberately clear stack descriptor
         // bytes at the first managed instruction boundary after InvokeOperation returned.

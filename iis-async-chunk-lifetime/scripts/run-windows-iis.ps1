@@ -12,6 +12,7 @@ param(
     [switch]$PoisonPendingDescriptors,
     [switch]$DelayedPoisonPendingDescriptors,
     [switch]$PostReturnStackDescriptorPoison,
+    [switch]$WebSocketAsyncWriteProbe,
     [string]$TtdExecutablePath = '',
     [string]$TtdTracePath = '',
     [ValidatePattern('^[a-z0-9-]+$')][string]$EvidenceName = 'instrumented'
@@ -494,6 +495,55 @@ try {
         $stage = 'post-return-poison-heap-control'
         Say "STAGE=$stage"
         Run-IntegrityCase 'post-return-heap-natural-control' '/stream-segments?segments=243&segmentSize=65536' 'segments' 1 65536 128 243 65536
+    } elseif ($WebSocketAsyncWriteProbe) {
+        # Exercise the separate WebSocketsAsyncIOEngine -> HttpWebsocketsWriteBytes ->
+        # IHttpResponse2::WriteEntityChunks path with the same post-return descriptor poison.
+        $python = Get-Command python.exe -ErrorAction SilentlyContinue
+        if (-not $python) { $python = Get-Command py.exe -ErrorAction Stop }
+        $wsClient = Join-Path $LabRoot 'scripts\websocket_integrity_client.py'
+        if (-not (Test-Path -LiteralPath $wsClient)) { throw "WebSocket test client missing: $wsClient" }
+        $expectedBytes = 16777216
+        $url = "ws://127.0.0.1:$Port/ws-send?size=$expectedBytes"
+        $postReturnStackPoisonMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors'
+
+        function Run-WebSocketIntegrityCase([string]$Name, [bool]$Poison) {
+            if ($Poison) {
+                'Clear WebSocket stack descriptors after the async native write returns pending.' |
+                    Set-Content -Encoding UTF8 $postReturnStackPoisonMarkerPath
+            } else {
+                Remove-Item $postReturnStackPoisonMarkerPath -Force -ErrorAction SilentlyContinue
+            }
+
+            $out = Join-Path $evidenceRoot "$Name-integrity.txt"
+            $err = Join-Path $evidenceRoot "$Name-integrity.err.txt"
+            $args = @($wsClient,'--url',$url,'--expected-bytes',"$expectedBytes",'--expected-fill','W','--delay-before-read','3','--receive-buffer','16384')
+            if ($python.Name -eq 'py.exe') { $args = @('-3') + $args }
+            $client = Start-Process -FilePath $python.Source -ArgumentList $args -PassThru -NoNewWindow -RedirectStandardOutput $out -RedirectStandardError $err
+            $timeout = if ($TtdTracePath) { 600000 } else { 180000 }
+            if (-not $client.WaitForExit($timeout)) {
+                Stop-Process -Id $client.Id -Force -ErrorAction SilentlyContinue
+                throw "$Name WebSocket integrity client timed out."
+            }
+            $output = if (Test-Path $out) { Get-Content -Raw $out } else { '' }
+            $errorOutput = if (Test-Path $err) { Get-Content -Raw $err } else { '' }
+            if ($client.ExitCode -ne 0 -or $output -notmatch '(?m)^RESULT=PASS\b') {
+                throw "$Name WebSocket integrity test failed. stdout=$output stderr=$errorOutput"
+            }
+            [void]$poisonCaseResults.Add("$Name=PASS")
+            Say "$Name WebSocket response integrity PASS: $output"
+        }
+
+        $stage = 'websocket-async-write-baseline'
+        Say "STAGE=$stage"
+        Run-WebSocketIntegrityCase 'websocket-async-write-baseline' $false
+        try {
+            $stage = 'websocket-post-return-stack-poison'
+            Say "STAGE=$stage"
+            Run-WebSocketIntegrityCase 'websocket-post-return-stack-poison' $true
+        } finally {
+            Remove-Item $postReturnStackPoisonMarkerPath -Force -ErrorAction SilentlyContinue
+        }
+
     } elseif ($TtdTracePath) {
         # Establish a clean response baseline against the stock ANCM before poisoning.
         $stage = 'run-stack-baseline'

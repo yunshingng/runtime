@@ -4,9 +4,11 @@ using System.Diagnostics;
 using Microsoft.AspNetCore.Server.IIS;
 using System.Text;
 using Microsoft.AspNetCore.Http.Features;
+using System.Net.WebSockets;
 
 var builder = WebApplication.CreateBuilder(args);
 var app = builder.Build();
+app.UseWebSockets();
 
 // Loopback-only guard applies even if IIS is accidentally bound to another address.
 app.Use(async (context, next) =>
@@ -83,6 +85,27 @@ app.MapGet("/stream-segments", async (HttpContext context) =>
         writer.Advance(segmentSize);
     }
     await writer.FlushAsync(context.RequestAborted);
+});
+
+app.Map("/ws-send", async (HttpContext context) =>
+{
+    if (!context.WebSockets.IsWebSocketRequest)
+    {
+        context.Response.StatusCode = StatusCodes.Status400BadRequest;
+        await context.Response.WriteAsync("WebSocket upgrade required");
+        return;
+    }
+
+    var size = ParseBounded(context.Request.Query["size"].ToString(), 16777216, 1024, 67108864);
+    using var webSocket = await context.WebSockets.AcceptWebSocketAsync();
+
+    // A single large, deterministic binary message. The raw loopback client waits
+    // after the upgrade before reading, forcing IIS WebSocket writes to pend.
+    var payload = GC.AllocateUninitializedArray<byte>(size);
+    payload.AsSpan().Fill((byte)'W');
+    Console.Error.WriteLine($"WS-ASYNC-WRITE-BEGIN bytes={size}");
+    await webSocket.SendAsync(payload.AsMemory(), WebSocketMessageType.Binary, endOfMessage: true, context.RequestAborted);
+    Console.Error.WriteLine($"WS-ASYNC-WRITE-COMPLETE bytes={size}");
 });
 
 app.MapGet("/gc-pressure", async (HttpContext context) =>

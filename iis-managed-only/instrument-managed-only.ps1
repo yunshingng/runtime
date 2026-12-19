@@ -198,7 +198,7 @@ internal static class IisManagedTtdMarkers
 
     private static string Hex(nint value) => $"0x{unchecked((ulong)value):X}";
 
-    internal static void MarkPendingReturn(AsyncWriteOperationBase operation)
+    internal static unsafe void MarkPendingReturn(AsyncWriteOperationBase operation)
     {
         var address = operation.DiagnosticDescriptorAddress;
         var chunks = operation.DiagnosticChunkCount;
@@ -227,6 +227,18 @@ internal static class IisManagedTtdMarkers
 
         Console.Error.WriteLine(
             $"IIS-NATIVE-PENDING-TRACE event=PENDING sequence={sequence} handler=0x0 descriptors={Hex(address)} chunks={chunks} descriptorSize={elementSize} returnMarker={Hex(returnMarker)} postGcMarker={Hex(postGcMarker)} completionEntryMarker={Hex(completionEntryMarker)} completionExitMarker={Hex(completionExitMarker)} tick={Environment.TickCount64} hr=0x00000000");
+
+        // Loopback-only negative-control experiment: clear stack descriptor bytes only
+        // after InvokeOperation returned and while completion is still pending.
+        var poisonStackRequested = !operation.DiagnosticHeapArray &&
+            File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors");
+        if (poisonStackRequested)
+        {
+            var descriptorByteCount = checked(chunks * elementSize);
+            new Span<byte>((void*)address, descriptorByteCount).Clear();
+            Console.Error.WriteLine(
+                $"IIS-POST-RETURN-DESCRIPTOR-POISON branch=stack sequence={sequence} descriptors={Hex(address)} bytes={descriptorByteCount} stage=after-InvokeOperation-return-before-completion");
+        }
 
         var forceGcRequested = File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-force-descriptor-gc");
         var forcedGcExecuted = false;

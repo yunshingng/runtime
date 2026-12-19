@@ -29,6 +29,7 @@ using namespace TTD::Replay;
 struct PendingOperation
 {
     LONG sequence = 0;
+    std::string operationType = "unknown";
     uint64_t handler = 0;
     uint64_t descriptors = 0;
     uint64_t descriptorBytes = 0;
@@ -103,6 +104,12 @@ static std::vector<PendingOperation> LoadPending(std::string const& path)
         }
 
         op.sequence = static_cast<LONG>(sequence);
+        std::regex operationTypeExpression(R"(operationType=([^ ]+))");
+        std::smatch operationTypeMatch;
+        if (std::regex_search(line, operationTypeMatch, operationTypeExpression))
+        {
+            op.operationType = operationTypeMatch[1].str();
+        }
         op.chunkCount = chunks;
         op.descriptorBytes = chunks * elementSize;
         operations.push_back(op);
@@ -342,7 +349,7 @@ int main(int argc, char** argv)
 
         std::ofstream output(outputPath, std::ios::out | std::ios::trunc);
         if (!output) throw std::runtime_error("Cannot create output CSV: " + outputPath);
-        output << "sequence,branch,chunks,return_sequence,return_step,post_gc_sequence,post_gc_step,completion_entry_sequence,completion_entry_step,completion_exit_sequence,completion_exit_step,access_sequence,access_step,address,size,access,phase,pc,instruction_bytes,stack_pointer,frame_pointer,stack_snapshot,thread_id,module\n";
+        output << "sequence,operation_type,branch,chunks,return_sequence,return_step,post_gc_sequence,post_gc_step,completion_entry_sequence,completion_entry_step,completion_exit_sequence,completion_exit_step,access_sequence,access_step,address,size,access,phase,pc,instruction_bytes,stack_pointer,frame_pointer,stack_snapshot,thread_id,module\n";
         UniqueCursor pcCursor{ engine->NewCursor() };
         if (!pcCursor) throw std::runtime_error("Failed to create TTD cursor for instruction attribution.");
 
@@ -473,6 +480,7 @@ int main(int argc, char** argv)
                         ? "AFTER_POST_GC_BEFORE_CALLBACK"
                         : "IN_CALLBACK");
                 output << op.sequence << ","
+                       << op.operationType << ","
                        << (op.chunkCount >= 128 ? "heap" : "stack") << ","
                        << op.chunkCount << ","
                        << static_cast<uint64_t>(op.returnPosition.Sequence) << "," << static_cast<uint64_t>(op.returnPosition.Steps) << ","

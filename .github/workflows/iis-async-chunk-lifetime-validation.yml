@@ -208,6 +208,7 @@ jobs:
           if ($stdoutLogs.Count -eq 0) { throw "No IIS stdout logs found in $stdoutRoot." }
           $pending = [System.Collections.Generic.List[string]]::new()
           $observers = [System.Collections.Generic.List[string]]::new()
+          $postReturnPoisonLines = [System.Collections.Generic.List[string]]::new()
           foreach ($file in $stdoutLogs) {
             Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $evidenceRoot ("captured-" + $file.Name)) -Force
             foreach ($line in Get-Content -LiteralPath $file.FullName) {
@@ -215,8 +216,22 @@ jobs:
                 if ([int]$Matches[1] -ge 8) { $pending.Add($line) }
               }
               if ($line -match '\[IIS-CHUNK-LIFETIME-OBSERVER\] pending=true') { $observers.Add($line) }
+              if ($line -match 'IIS-POST-RETURN-DESCRIPTOR-POISON branch=stack') { $postReturnPoisonLines.Add($line) }
             }
           }
+          $baselinePath = Join-Path $evidenceRoot 'ttd-stack-baseline-integrity.txt'
+          $poisonPath = Join-Path $evidenceRoot 'ttd-stack-post-return-descriptor-poison-integrity.txt'
+          if (-not (Test-Path $baselinePath)) { throw 'Stack baseline response evidence missing.' }
+          if (-not (Test-Path $poisonPath)) { throw 'Post-return descriptor poison response evidence missing.' }
+          $baselineOutput = Get-Content -Raw $baselinePath
+          $poisonOutput = Get-Content -Raw $poisonPath
+          if ($baselineOutput -notmatch '(?m)^RESULT=PASS\b') { throw "Unpoisoned stack baseline did not pass: $baselineOutput" }
+          if ($postReturnPoisonLines.Count -eq 0) { throw 'The managed post-return descriptor poison hook did not execute.' }
+          $poisonOutcome = if ($poisonOutput -match '(?m)^RESULT=FAIL\b') { 'RESPONSE_CORRUPTED' } elseif ($poisonOutput -match '(?m)^RESULT=PASS\b') { 'NO_CORRUPTION' } else { 'INCONCLUSIVE' }
+          [ordered]@{ outcome=$poisonOutcome; baseline='PASS'; poisonOutput=$poisonOutput.Trim(); poisonEvents=$postReturnPoisonLines.Count; events=@($postReturnPoisonLines) } |
+            ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'post-return-poison-result.json')
+          Write-Host "POST_RETURN_DESCRIPTOR_POISON_OUTCOME=$poisonOutcome EVENTS=$($postReturnPoisonLines.Count)"
+          if ($poisonOutcome -eq 'INCONCLUSIVE') { throw "Post-return poison client returned no interpretable result: $poisonOutput" }
           if ($pending.Count -eq 0) { throw 'No asynchronous pending descriptor writes were recorded.' }
 
           $observerBySequence = @{}

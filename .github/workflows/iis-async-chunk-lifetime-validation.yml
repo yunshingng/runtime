@@ -16,7 +16,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: iis-managed-only-behavior-proof-v8-${{ github.ref }}
+  group: iis-managed-only-behavior-proof-v9-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:

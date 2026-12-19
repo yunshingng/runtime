@@ -3,7 +3,7 @@ name: IIS async HTTP_DATA_CHUNK lifetime validation (stock ANCM)
 on:
   push:
     branches:
-      - research/iis-async-chunk-behavior-ps51-20261219
+      - research/iis-async-chunk-behavior-native-module-20261219
   workflow_dispatch:
     inputs:
       record_ttd:
@@ -195,11 +195,7 @@ jobs:
 
           $harnessFailure = $null
           try {
-            $runScript = Join-Path $lab 'scripts\run-windows-iis.ps1'
-            $windowsPowerShell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
-            $childArgs = @('-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-File',$runScript) + $runArgs
-            & $windowsPowerShell @childArgs
-            if ($LASTEXITCODE -ne 0) { throw "Windows PowerShell IIS harness failed with exit code $LASTEXITCODE." }
+            & (Join-Path $lab 'scripts\run-windows-iis.ps1') @runArgs
           } catch {
             $harnessFailure = $_.Exception.Message
             $harnessFailure | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'iis-harness-failure.txt')

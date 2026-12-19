@@ -5,6 +5,7 @@
 #include <TTD/IReplayEngineStl.h>
 #include <ReplayHelpers.h>
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdint>
 #include <filesystem>
@@ -410,10 +411,26 @@ int main(int argc, char** argv)
                 // after replay, using an independent cursor positioned at this event.
                 pcCursor->SetPosition(event.position);
                 const uint64_t pc = static_cast<uint64_t>(pcCursor->GetProgramCounter());
-                // Instruction-byte lookup is deliberately omitted here: descriptor access
-                // provenance is established from the TTD watchpoint PC and loaded module.
-                // The replay output still records exact PC, access type, phase and address.
+                // Capture instruction bytes from the TTD trace using a caller-owned buffer.
+                // QueryMemoryBuffer fills this host buffer with target-process bytes at the
+                // exact watchpoint PC; Memory.Size reports the valid byte count.
+                std::array<uint8_t, 16> codeBytes{};
+                const auto codeMemory = pcCursor->QueryMemoryBuffer(
+                    GuestAddress{pc},
+                    BufferView{codeBytes.data(), codeBytes.size()});
                 std::string instructionBytes;
+                if (codeMemory.Memory.Size > 0)
+                {
+                    const size_t byteCount = std::min(codeBytes.size(), static_cast<size_t>(codeMemory.Memory.Size));
+                    std::ostringstream byteStream;
+                    byteStream << std::hex << std::setfill('0');
+                    for (size_t byteIndex = 0; byteIndex < byteCount; ++byteIndex)
+                    {
+                        if (byteIndex != 0) byteStream << " ";
+                        byteStream << std::setw(2) << static_cast<unsigned>(codeBytes[byteIndex]);
+                    }
+                    instructionBytes = byteStream.str();
+                }
                 const auto module = ModuleForPc(*engine, pc, event.position);
                 const std::wstring moduleName = module;
                 std::string narrowModule;

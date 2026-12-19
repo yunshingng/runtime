@@ -5,6 +5,8 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $crlf = [string][char]13 + [string][char]10
 $lf = [string][char]10
+# IIS-MANAGED-ONLY-TTD newline normalization: normalize both source and here-strings on Windows.
+$normalize = { param([string]$value) $value.Replace($crlf,$lf).Replace([string][char]13,'') }
 
 $basePath = Join-Path $AspNetCoreRoot 'src\Servers\IIS\IIS\src\Core\IO\AsyncWriteOperationBase.cs'
 $operationPath = Join-Path $AspNetCoreRoot 'src\Servers\IIS\IIS\src\Core\IO\AsyncIOOperation.cs'
@@ -28,6 +30,7 @@ $fieldBlock = @'
     internal WeakReference? DiagnosticDescriptorArray { get; private set; }
     internal int DiagnosticSequence { get; set; }
 '@
+$fieldBlock = & $normalize $fieldBlock
 $base = $base.Replace($fieldAnchor,$fieldBlock.TrimEnd())
 
 $initAnchor = '        _requestHandler = requestHandler;' + $lf + '        _buffer = buffer;'
@@ -44,6 +47,7 @@ $stackAnchor = @'
             var chunks = stackalloc HTTP_DATA_CHUNK[chunkCount];
             hr = WriteSequence(_requestHandler, chunkCount, _buffer, chunks, out completionExpected);
 '@
+$stackAnchor = & $normalize $stackAnchor
 if (([regex]::Matches($base,[regex]::Escape($stackAnchor.TrimEnd()))).Count -ne 1) { throw 'Expected one stack descriptor allocation.' }
 $stackReplacement = @'
             var chunks = stackalloc HTTP_DATA_CHUNK[chunkCount];
@@ -56,6 +60,7 @@ $stackReplacement = @'
                 DiagnosticHeapArray = false;
             }
 '@
+$stackReplacement = & $normalize $stackReplacement
 $base = $base.Replace($stackAnchor.TrimEnd(),$stackReplacement.TrimEnd())
 
 $heapAnchor = @'
@@ -65,6 +70,7 @@ $heapAnchor = @'
                 hr = WriteSequence(_requestHandler, chunkCount, _buffer, pDataChunks, out completionExpected);
             }
 '@
+$heapAnchor = & $normalize $heapAnchor
 if (([regex]::Matches($base,[regex]::Escape($heapAnchor.TrimEnd()))).Count -ne 1) { throw 'Expected one heap descriptor allocation.' }
 $heapReplacement = @'
             var chunks = new HTTP_DATA_CHUNK[chunkCount];
@@ -81,6 +87,7 @@ $heapReplacement = @'
                 }
             }
 '@
+$heapReplacement = & $normalize $heapReplacement
 $base = $base.Replace($heapAnchor.TrimEnd(),$heapReplacement.TrimEnd())
 
 $resetAnchor = '        _handles.AsSpan().Clear();'
@@ -103,6 +110,7 @@ $invokeAnchor = @'
         }
         return null;
 '@
+$invokeAnchor = & $normalize $invokeAnchor
 if (([regex]::Matches($operation,[regex]::Escape($invokeAnchor.TrimEnd()))).Count -ne 1) { throw 'Expected one AsyncIOOperation.Invoke body.' }
 $invokeReplacement = @'
         if (InvokeOperation(out var hr, out var bytes))
@@ -117,6 +125,7 @@ $invokeReplacement = @'
         }
         return null;
 '@
+$invokeReplacement = & $normalize $invokeReplacement
 $operation = $operation.Replace($invokeAnchor.TrimEnd(),$invokeReplacement.TrimEnd())
 [IO.File]::WriteAllText($operationPath,$operation,[Text.UTF8Encoding]::new($false))
 

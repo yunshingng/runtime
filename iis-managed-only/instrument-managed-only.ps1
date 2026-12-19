@@ -217,6 +217,7 @@ $markerSource = @'
 
 using System.Runtime.InteropServices;
 using System.Runtime.CompilerServices;
+using System.Collections.Concurrent;
 using System.Threading;
 using Windows.Win32.Networking.HttpServer;
 
@@ -239,6 +240,7 @@ internal static class IisManagedTtdMarkers
     private static readonly GCHandle CompletionExitPin = GCHandle.Alloc(CompletionExitMarkers, GCHandleType.Pinned);
 
     private static int _sequence;
+    private static readonly ConcurrentDictionary<int, StackPoisonRequest> PendingPoisonRequests = new();
 
 #pragma warning disable CA2255 // Test-only module initializer for diagnostic marker initialization.
     [ModuleInitializer]
@@ -257,6 +259,7 @@ internal static class IisManagedTtdMarkers
         internal readonly int Sequence;
         internal readonly AsyncWriteOperationBase Operation;
         internal readonly byte[] Snapshot;
+        internal readonly object Gate = new();
 
         internal StackPoisonRequest(nint address, int byteCount, int sequence, AsyncWriteOperationBase operation, byte[] snapshot)
         {
@@ -286,8 +289,13 @@ internal static class IisManagedTtdMarkers
             operation.DiagnosticSequence,
             operation,
             operation.DiagnosticDescriptorSnapshot!);
+        if (!PendingPoisonRequests.TryAdd(request.Sequence, request))
+        {
+            throw new InvalidOperationException("Post-return poison sequence was already queued.");
+        }
         if (!ThreadPool.UnsafeQueueUserWorkItem(PoisonExpiredStackWorker, request, preferLocal: false))
         {
+            PendingPoisonRequests.TryRemove(request.Sequence, out _);
             throw new InvalidOperationException("Could not queue the post-return stack poison worker.");
         }
         Console.Error.WriteLine(
@@ -299,30 +307,33 @@ internal static class IisManagedTtdMarkers
         // Let MarkPendingReturn and AsyncIOOperation.Invoke unwind before reusing
         // the dead InvokeOperation stack range from this independent worker thread.
         Thread.Sleep(20);
-        unsafe
+        lock (request.Gate)
         {
-            var completionSlots = (int*)CompletionEntryPin.AddrOfPinnedObject().ToPointer();
-            if (Volatile.Read(ref completionSlots[request.Sequence]) == request.Sequence)
+            unsafe
             {
-                Console.Error.WriteLine(
-                    $"IIS-POST-RETURN-STACK-DESCRIPTOR-POISON-SKIPPED sequence={request.Sequence} reason=completion-already-entered");
-                return;
-            }
+                var completionSlots = (int*)CompletionEntryPin.AddrOfPinnedObject().ToPointer();
+                if (Volatile.Read(ref completionSlots[request.Sequence]) == request.Sequence)
+                {
+                    Console.Error.WriteLine(
+                        $"IIS-POST-RETURN-STACK-DESCRIPTOR-POISON-SKIPPED sequence={request.Sequence} reason=completion-already-entered");
+                    return;
+                }
 
-            var expiredRange = new Span<byte>((void*)request.Address, request.ByteCount);
-            if (!expiredRange.SequenceEqual(request.Snapshot))
-            {
-                Console.Error.WriteLine(
-                    $"IIS-POST-RETURN-STACK-DESCRIPTOR-POISON-SKIPPED sequence={request.Sequence} reason=stack-range-reused");
-                return;
+                var expiredRange = new Span<byte>((void*)request.Address, request.ByteCount);
+                if (!expiredRange.SequenceEqual(request.Snapshot))
+                {
+                    Console.Error.WriteLine(
+                        $"IIS-POST-RETURN-STACK-DESCRIPTOR-POISON-SKIPPED sequence={request.Sequence} reason=stack-range-reused");
+                    return;
+                }
+                expiredRange.Fill(0xA5);
             }
-            expiredRange.Fill(0xA5);
+            request.Operation.DiagnosticPoisonApplied = true;
+            Console.Error.WriteLine(
+                $"IIS-POST-RETURN-STACK-DESCRIPTOR-OVERWRITE sequence={request.Sequence} descriptors={Hex(request.Address)} bytes={request.ByteCount} pattern=0xA5 workerThread={Environment.CurrentManagedThreadId}");
+            Console.Error.WriteLine(
+                $"IIS-PENDING-STACK-DESCRIPTOR-POISON sequence={request.Sequence} descriptors={Hex(request.Address)} bytes={request.ByteCount} stage=after-invokeoperation-return-before-completion-callback");
         }
-        request.Operation.DiagnosticPoisonApplied = true;
-        Console.Error.WriteLine(
-            $"IIS-POST-RETURN-STACK-DESCRIPTOR-OVERWRITE sequence={request.Sequence} descriptors={Hex(request.Address)} bytes={request.ByteCount} pattern=0xA5 workerThread={Environment.CurrentManagedThreadId}");
-        Console.Error.WriteLine(
-            $"IIS-PENDING-STACK-DESCRIPTOR-POISON sequence={request.Sequence} descriptors={Hex(request.Address)} bytes={request.ByteCount} stage=after-invokeoperation-return-before-completion-callback");
     }
 
     private static nint SlotAddress(GCHandle pin, int sequence)
@@ -413,7 +424,17 @@ internal static class IisManagedTtdMarkers
     {
         if (sequence > 0 && sequence <= MaxOperations)
         {
-            Store(CompletionEntryPin, sequence);
+            if (PendingPoisonRequests.TryGetValue(sequence, out var request))
+            {
+                lock (request.Gate)
+                {
+                    Store(CompletionEntryPin, sequence);
+                }
+            }
+            else
+            {
+                Store(CompletionEntryPin, sequence);
+            }
         }
     }
 
@@ -422,6 +443,7 @@ internal static class IisManagedTtdMarkers
         if (sequence > 0 && sequence <= MaxOperations)
         {
             Store(CompletionExitPin, sequence);
+            PendingPoisonRequests.TryRemove(sequence, out _);
         }
     }
 }

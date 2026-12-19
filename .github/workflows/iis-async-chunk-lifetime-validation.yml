@@ -94,7 +94,12 @@ jobs:
             $modules = @(Get-ChildItem -LiteralPath $inProcess -Filter 'aspnetcorev2_inprocess.dll' -File -Recurse -ErrorAction SilentlyContinue)
           }
           $runtimePresent = [bool](@(& dotnet --list-runtimes 2>&1) | Select-String -SimpleMatch "Microsoft.AspNetCore.App $runtime ")
-          if ($modules.Count -eq 0 -or -not $runtimePresent) {
+          $programFilesX86 = [Environment]::GetFolderPath('ProgramFilesX86')
+          $ancmCandidates = @(
+            "$env:ProgramFiles\IIS\Asp.Net Core Module\V2\aspnetcorev2.dll",
+            "$programFilesX86\IIS\Asp.Net Core Module\V2\aspnetcorev2.dll"
+          ) | Where-Object { Test-Path -LiteralPath $_ }
+          if ($modules.Count -eq 0 -or -not $runtimePresent -or $ancmCandidates.Count -eq 0) {
             $installer = Join-Path $env:RUNNER_TEMP "dotnet-hosting-$runtime-win.exe"
             $uri = "https://builds.dotnet.microsoft.com/dotnet/aspnetcore/Runtime/$runtime/dotnet-hosting-$runtime-win.exe"
             Invoke-WebRequest -Uri $uri -OutFile $installer -TimeoutSec 300
@@ -108,6 +113,12 @@ jobs:
 
           $modules = @(Get-ChildItem -LiteralPath $inProcess -Filter 'aspnetcorev2_inprocess.dll' -File -Recurse -ErrorAction SilentlyContinue)
           if ($modules.Count -eq 0) { throw "Installed in-process ANCM for $runtime was not found under $inProcess." }
+          $ancmCandidates = @(
+            "$env:ProgramFiles\IIS\Asp.Net Core Module\V2\aspnetcorev2.dll",
+            "$programFilesX86\IIS\Asp.Net Core Module\V2\aspnetcorev2.dll"
+          ) | Where-Object { Test-Path -LiteralPath $_ }
+          if ($ancmCandidates.Count -eq 0) { throw 'Hosting Bundle install did not provide aspnetcorev2.dll for IIS.' }
+          Write-Host "IIS_ANCM_V2=$($ancmCandidates[0])"
           $preferred = @($modules | Where-Object { $_.FullName -match '\\runtimes\\win-x64\\native\\aspnetcorev2_inprocess\.dll$' })
           if ($preferred.Count -eq 1) { $modulePath = $preferred[0].FullName }
           elseif ($modules.Count -eq 1) { $modulePath = $modules[0].FullName }

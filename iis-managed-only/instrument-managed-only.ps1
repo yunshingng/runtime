@@ -68,10 +68,10 @@ $stackReplacement = @'
                 var diagnosticByteCount = checked(chunkCount * sizeof(HTTP_DATA_CHUNK));
                 DiagnosticDescriptorSnapshot = new ReadOnlySpan<byte>((void*)chunks, diagnosticByteCount).ToArray();
 
-                // Do not mutate while the stackalloc scope is still live.
-                // MarkPendingReturn runs only after InvokeOperation has returned;
-                // it performs the snapshot-guarded poison from the expired scope.
-                DiagnosticPreReturnPoisonRequested = false;
+                // Arm a caller-side probe. The caller performs the snapshot-guarded
+                // compare and clear immediately after InvokeOperation returns, before
+                // any helper call can reuse this stack area.
+                DiagnosticPreReturnPoisonRequested = System.IO.File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors");
                 DiagnosticPreReturnPoisonApplied = false;
             }
 '@
@@ -139,6 +139,45 @@ $invokeReplacement = @'
         // descriptor scope has ended. The production ANCM DLL remains unmodified.
         if (this is AsyncWriteOperationBase writeOperation)
         {
+            // Do the optional stale-stack probe in this caller frame, before calling
+            // MarkPendingReturn. A helper call could reuse the just-expired callee
+            // stack area before a snapshot comparison is made.
+            if (writeOperation.DiagnosticPreReturnPoisonRequested &&
+                !writeOperation.DiagnosticHeapArray &&
+                !writeOperation.DiagnosticPreReturnPoisonApplied)
+            {
+                unsafe
+                {
+                    var diagnosticByteCount = checked(writeOperation.DiagnosticChunkCount * writeOperation.DiagnosticDescriptorSize);
+                    var snapshot = writeOperation.DiagnosticDescriptorSnapshot;
+                    var snapshotMatched = snapshot is not null && snapshot.Length == diagnosticByteCount;
+                    var descriptorBytes = (byte*)writeOperation.DiagnosticDescriptorAddress;
+                    if (snapshotMatched)
+                    {
+                        for (var i = 0; i < diagnosticByteCount; i++)
+                        {
+                            if (descriptorBytes[i] != snapshot![i])
+                            {
+                                snapshotMatched = false;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (snapshotMatched)
+                    {
+                        for (var i = 0; i < diagnosticByteCount; i++)
+                        {
+                            descriptorBytes[i] = 0;
+                        }
+                        writeOperation.DiagnosticPreReturnPoisonApplied = true;
+                    }
+
+                    System.Console.Error.WriteLine(
+                        $"IIS-POST-RETURN-DESCRIPTOR-POISON-INLINE sequence={writeOperation.DiagnosticSequence} descriptors=0x{unchecked((ulong)writeOperation.DiagnosticDescriptorAddress):X} bytes={diagnosticByteCount} snapshotMatch={snapshotMatched.ToString().ToLowerInvariant()} applied={writeOperation.DiagnosticPreReturnPoisonApplied.ToString().ToLowerInvariant()} stage=after-InvokeOperation-return-in-caller-before-completion");
+                }
+            }
+
             IisManagedTtdMarkers.MarkPendingReturn(writeOperation);
         }
         return null;
@@ -276,7 +315,7 @@ internal static class IisManagedTtdMarkers
         if (poisonStackRequested)
         {
             Console.Error.WriteLine(
-                $"IIS-POST-RETURN-DESCRIPTOR-POISON branch=stack sequence={sequence} descriptors={Hex(address)} bytes={chunks * elementSize} snapshotMatch={poisonSnapshotMatched.ToString().ToLowerInvariant()} applied={poisonApplied.ToString().ToLowerInvariant()} stage={(operation.DiagnosticPreReturnPoisonApplied ? "after-WriteEntityChunks-return-before-InvokeOperation-return" : "after-InvokeOperation-return-before-completion")}");
+                $"IIS-POST-RETURN-DESCRIPTOR-POISON branch=stack sequence={sequence} descriptors={Hex(address)} bytes={chunks * elementSize} snapshotMatch={poisonSnapshotMatched.ToString().ToLowerInvariant()} applied={poisonApplied.ToString().ToLowerInvariant()} stage={(operation.DiagnosticPreReturnPoisonApplied ? "after-InvokeOperation-return-in-caller-before-completion" : "after-InvokeOperation-return-before-completion")}");
         }
 
         var forceGcRequested = File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-force-descriptor-gc");

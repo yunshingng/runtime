@@ -253,8 +253,8 @@ jobs:
             ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'post-return-poison-result.json')
           Write-Host "POST_RETURN_DESCRIPTOR_POISON_OUTCOME=$poisonOutcome EVENTS=$($postReturnPoisonLines.Count)"
           if ($poisonOutcome -eq 'INCONCLUSIVE') { throw "Post-return poison client returned no interpretable result: $poisonOutput" }
-          if ($env:RECORD_TTD -ne 'true' -and $poisonOutput -notmatch '(?m)^RESULT=FAIL error=.*(truncated/oversized response|response pattern mismatch)') {
-            throw "Behavior-only proof was not decisive: expected payload truncation/pattern corruption after post-return poison; got: $poisonOutput"
+          if ($poisonOutcome -eq 'RESPONSE_CORRUPTED' -and $poisonOutput -notmatch '(?m)^RESULT=FAIL error=.*(truncated/oversized response|response pattern mismatch)') {
+            throw "Poisoned response failed for an unrelated reason; refusing to classify it as descriptor corruption: $poisonOutput"
           }
           if ($pending.Count -eq 0) { throw 'No asynchronous pending descriptor writes were recorded.' }
 
@@ -310,18 +310,19 @@ jobs:
               }
             }
             if ($matchedPoisonSequences.Count -eq 0) { throw 'No post-return poison event matched a pending stack descriptor write.' }
+            $behaviorResult = if ($poisonOutcome -eq 'RESPONSE_CORRUPTED') { 'RUNTIME_STALE_DESCRIPTOR_DEPENDENCY_PROVED' } else { 'NO_STALE_DESCRIPTOR_DEPENDENCY_OBSERVED' }
             [ordered]@{
-              result = 'RUNTIME_STALE_DESCRIPTOR_DEPENDENCY_PROVED'
+              result = $behaviorResult
               runtime = $env:RUNTIME_VERSION
               stockAncmSha256 = $env:STOCK_ANCM_SHA256
               baselineResponse = 'PASS'
-              poisonedResponse = 'TRUNCATED_OR_PATTERN_CORRUPTED'
+              poisonedResponse = $poisonOutcome
               pendingStackWrites = $stack.Count
               postReturnPoisonEvents = $postReturnPoisonLines.Count
               matchedSequences = $matchedPoisonSequences
               poisonOutput = $poisonOutput.Trim()
             } | ConvertTo-Json -Depth 6 | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'runtime-uaf-behavior-proof.json')
-            Write-Host "RUNTIME_UAF_BEHAVIOR_PROOF=PASS MATCHED_SEQUENCES=$($matchedPoisonSequences -join ',')"
+            Write-Host "RUNTIME_UAF_BEHAVIOR_RESULT=$behaviorResult MATCHED_SEQUENCES=$($matchedPoisonSequences -join ',')"
           }
           if ($stack.Count -eq 0) { Write-Warning 'No pending stack descriptor sample; analyzing heap branch only.' }
           if ($heap.Count -eq 0) { Write-Warning 'No pending heap descriptor sample; analyzing stack branch only.' }

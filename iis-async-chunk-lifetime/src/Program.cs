@@ -74,7 +74,7 @@ app.MapGet("/stream-segments", async (HttpContext context) =>
 
     // StreamPipeWriter/OutputProducer contributes one fewer non-empty sequence segment than this logical count; the Windows observer asserts the actual descriptor count.
     var segmentSize = ParseBounded(context.Request.Query["segmentSize"].ToString(), 65536, 4096, 1048576);
-    var segments = ParseBounded(context.Request.Query["segments"].ToString(), 256, 17, 512);
+    var segments = ParseBounded(context.Request.Query["segments"].ToString(), 256, 2, 512);
     var writer = context.Response.BodyWriter;
     for (var i = 0; i < segments && !context.RequestAborted.IsCancellationRequested; i++)
     {

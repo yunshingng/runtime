@@ -147,9 +147,19 @@ try {
     }
 
     $project = Join-Path $LabRoot 'src\IisAsyncChunkLifetimeLab.csproj'
-    & dotnet publish $project -c Release -f $TargetFramework "-p:TargetFramework=$TargetFramework" -o $publish 2>&1 |
-        Tee-Object -FilePath (Join-Path $evidenceRoot 'dotnet-publish.log')
-    if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
+    $publishExitCode = -1
+    # Use the exact ASP.NET Core checkout's pinned SDK. The runtime/runtime root
+    # global.json pins an unrelated preview SDK and must not govern this test app.
+    Push-Location -LiteralPath $AspNetCoreRoot
+    try {
+        & dotnet publish $project -c Release -f $TargetFramework "-p:TargetFramework=$TargetFramework" -o $publish 2>&1 |
+            Tee-Object -FilePath (Join-Path $evidenceRoot 'dotnet-publish.log')
+        $publishExitCode = $LASTEXITCODE
+    }
+    finally {
+        Pop-Location
+    }
+    if ($publishExitCode -ne 0) { throw "dotnet publish failed with exit code $publishExitCode" }
 
     New-Item -ItemType Directory -Force -Path $logs | Out-Null
     $webConfigPath = Join-Path $publish 'web.config'

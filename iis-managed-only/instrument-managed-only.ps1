@@ -29,6 +29,8 @@ $fieldBlock = @'
     internal bool DiagnosticHeapArray { get; private set; }
     internal WeakReference? DiagnosticDescriptorArray { get; private set; }
     internal byte[]? DiagnosticDescriptorSnapshot { get; private set; }
+    internal bool DiagnosticPreReturnPoisonRequested { get; private set; }
+    internal bool DiagnosticPreReturnPoisonApplied { get; private set; }
     internal int DiagnosticSequence { get; set; }
 '@
 $fieldBlock = & $normalize $fieldBlock
@@ -43,6 +45,8 @@ $base = $base.Replace($initAnchor, $initAnchor + $lf +
 '        DiagnosticHeapArray = false;' + $lf +
 '        DiagnosticDescriptorArray = null;' + $lf +
 '        DiagnosticDescriptorSnapshot = null;' + $lf +
+'        DiagnosticPreReturnPoisonRequested = false;' + $lf +
+'        DiagnosticPreReturnPoisonApplied = false;' + $lf +
 '        DiagnosticSequence = 0;')
 
 $stackAnchor = @'
@@ -60,9 +64,20 @@ $stackReplacement = @'
                 DiagnosticChunkCount = chunkCount;
                 DiagnosticDescriptorSize = sizeof(HTTP_DATA_CHUNK);
                 DiagnosticHeapArray = false;
-                // Capture the exact live stack descriptor bytes before this stackalloc scope exits.
+                // Capture live bytes before this stackalloc scope exits.
                 var diagnosticByteCount = checked(chunkCount * sizeof(HTTP_DATA_CHUNK));
                 DiagnosticDescriptorSnapshot = new ReadOnlySpan<byte>((void*)chunks, diagnosticByteCount).ToArray();
+
+                // Loopback-only causality probe: WriteEntityChunks has returned pending,
+                // but the stackalloc region is still in scope. Clearing it here tests
+                // whether IIS subsequently consumes the descriptors asynchronously.
+                DiagnosticPreReturnPoisonRequested =
+                    File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors");
+                if (DiagnosticPreReturnPoisonRequested)
+                {
+                    new Span<byte>((void*)chunks, diagnosticByteCount).Clear();
+                    DiagnosticPreReturnPoisonApplied = true;
+                }
             }
 '@
 $stackReplacement = & $normalize $stackReplacement
@@ -104,6 +119,8 @@ $base = $base.Replace($resetAnchor,$resetAnchor + $lf +
 '        DiagnosticHeapArray = false;' + $lf +
 '        DiagnosticDescriptorArray = null;' + $lf +
 '        DiagnosticDescriptorSnapshot = null;' + $lf +
+'        DiagnosticPreReturnPoisonRequested = false;' + $lf +
+'        DiagnosticPreReturnPoisonApplied = false;' + $lf +
 '        DiagnosticSequence = 0;')
 [IO.File]::WriteAllText($basePath,$base,[Text.UTF8Encoding]::new($false))
 
@@ -236,11 +253,14 @@ internal static class IisManagedTtdMarkers
         // Do this BEFORE logging or other potentially blocking operations so the pending
         // window is not extended until after IIS has already completed the write.
         var poisonStackRequested = !operation.DiagnosticHeapArray &&
-            File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors");
-        var poisonSnapshotMatched = false;
-        var poisonApplied = false;
-        if (poisonStackRequested)
+            (operation.DiagnosticPreReturnPoisonRequested ||
+             File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors"));
+        var poisonSnapshotMatched = operation.DiagnosticPreReturnPoisonApplied;
+        var poisonApplied = operation.DiagnosticPreReturnPoisonApplied;
+        if (poisonStackRequested && !poisonApplied)
         {
+            // Fallback diagnostic only; the primary probe now clears within the
+            // live stackalloc scope immediately after the async API returns.
             var descriptorByteCount = checked(chunks * elementSize);
             var snapshot = operation.DiagnosticDescriptorSnapshot;
             if (snapshot is not null && snapshot.Length == descriptorByteCount)
@@ -261,7 +281,7 @@ internal static class IisManagedTtdMarkers
         if (poisonStackRequested)
         {
             Console.Error.WriteLine(
-                $"IIS-POST-RETURN-DESCRIPTOR-POISON branch=stack sequence={sequence} descriptors={Hex(address)} bytes={chunks * elementSize} snapshotMatch={poisonSnapshotMatched.ToString().ToLowerInvariant()} applied={poisonApplied.ToString().ToLowerInvariant()} stage=after-InvokeOperation-return-before-completion");
+                $"IIS-POST-RETURN-DESCRIPTOR-POISON branch=stack sequence={sequence} descriptors={Hex(address)} bytes={chunks * elementSize} snapshotMatch={poisonSnapshotMatched.ToString().ToLowerInvariant()} applied={poisonApplied.ToString().ToLowerInvariant()} stage={(operation.DiagnosticPreReturnPoisonApplied ? "after-WriteEntityChunks-return-before-InvokeOperation-return" : "after-InvokeOperation-return-before-completion")}");
         }
 
         var forceGcRequested = File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-force-descriptor-gc");

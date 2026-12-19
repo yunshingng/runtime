@@ -225,6 +225,24 @@ namespace Microsoft.AspNetCore.Server.IIS.Core.IO;
 // replacement ANCM DLL, ReadProcessMemory, or WriteProcessMemory is used.
 internal static class IisManagedTtdMarkers
 {
+    private static readonly object DiagnosticLogGate = new();
+
+    private static void Log(string message)
+    {
+        try
+        {
+            var logPath = System.IO.Path.Combine(AppContext.BaseDirectory, "logs", "iis-lifetime-diagnostics.log");
+            lock (DiagnosticLogGate)
+            {
+                System.IO.File.AppendAllText(logPath, message + System.Environment.NewLine);
+            }
+        }
+        catch
+        {
+            // Diagnostic logging must never change the tested operation.
+        }
+    }
+
     private const int MaxOperations = 4096;
     private static readonly int[] ReturnMarkers = new int[MaxOperations + 1];
     private static readonly int[] PostGcMarkers = new int[MaxOperations + 1];
@@ -445,6 +463,9 @@ internal static class IisManagedTtdMarkers
     }
 }
 '@
+
+# Persist every marker in the app-pool-writable logs directory as well as console.
+$markerSource = $markerSource.Replace('Console.Error.WriteLine(', 'Log(')
 
 if (Test-Path $markerPath) { throw "Refusing to overwrite existing managed marker source: $markerPath" }
 [IO.File]::WriteAllText($markerPath,$markerSource,[Text.UTF8Encoding]::new($false))

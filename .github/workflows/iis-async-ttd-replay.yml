@@ -63,7 +63,11 @@ jobs:
           $pending = [System.Collections.Generic.List[string]]::new()
           foreach ($file in $captured) {
             foreach ($line in Get-Content -LiteralPath $file.FullName) {
-              if ($line -match 'IIS-NATIVE-PENDING-TRACE event=PENDING ') {
+              if ($line -match 'IIS-NATIVE-PENDING-TRACE event=PENDING ' -and
+                  $line -match 'returnMarker=0x[0-9a-fA-F]+' -and
+                  $line -match 'postGcMarker=0x[0-9a-fA-F]+' -and
+                  $line -match 'completionEntryMarker=0x[0-9a-fA-F]+' -and
+                  $line -match 'completionExitMarker=0x[0-9a-fA-F]+') {
                 if (-not $pending.Contains($line)) { $pending.Add($line) }
               }
             }

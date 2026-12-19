@@ -150,8 +150,12 @@ $engine = $engine.Replace($tailAnchor,$tailAnchor + $lf +
 [IO.File]::WriteAllText($enginePath,$engine,[Text.UTF8Encoding]::new($false))
 
 $markerSource = @'
+// Licensed to the .NET Foundation under one or more agreements.
+// The .NET Foundation licenses this file to you under the MIT license.
+
 using System.Runtime.InteropServices;
 using System.Runtime.CompilerServices;
+using Windows.Win32.Networking.HttpServer;
 
 namespace Microsoft.AspNetCore.Server.IIS.Core.IO;
 
@@ -173,6 +177,7 @@ internal static class IisManagedTtdMarkers
 
     private static int _sequence;
 
+#pragma warning disable CA2255 // Test-only module initializer for diagnostic marker initialization.
     [ModuleInitializer]
     internal static void InitializeForTtd()
     {
@@ -180,6 +185,7 @@ internal static class IisManagedTtdMarkers
         // cannot delay the post-InvokeOperation return marker.
         Console.Error.WriteLine($"IIS-MANAGED-TTD markerArrays return=0x{unchecked((ulong)ReturnPin.AddrOfPinnedObject().ToInt64()):X} postGc=0x{unchecked((ulong)PostGcPin.AddrOfPinnedObject().ToInt64()):X} completionEntry=0x{unchecked((ulong)CompletionEntryPin.AddrOfPinnedObject().ToInt64()):X} completionExit=0x{unchecked((ulong)CompletionExitPin.AddrOfPinnedObject().ToInt64()):X}");
     }
+#pragma warning restore CA2255
 
     private static nint SlotAddress(GCHandle pin, int sequence)
         => (nint)(pin.AddrOfPinnedObject().ToInt64() + (long)sequence * sizeof(int));

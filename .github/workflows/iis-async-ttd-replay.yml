@@ -1,0 +1,135 @@
+name: Replay saved IIS HTTP_DATA_CHUNK TTD trace
+
+on:
+  push:
+    branches:
+      - analysis/iis-ttd-replay-50482691963
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  replay:
+    name: Replay saved w3wp trace and attribute descriptor reads
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPOSITORY: yunshingng/runtime
+      SOURCE_RUN_ID: '50482691963'
+      RAW_TTD_ARTIFACT_ID: '17308477060'
+      SUMMARY_ARTIFACT_ID: '17308178272'
+
+    steps:
+      - name: Checkout only the IIS TTD analyzer
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            iis-async-chunk-lifetime
+          sparse-checkout-cone-mode: true
+
+      - name: Download original raw trace and evidence from completed run
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $headers = @{
+            Authorization = "Bearer $env:GH_TOKEN"
+            Accept = 'application/vnd.github+json'
+            'X-GitHub-Api-Version' = '2022-11-28'
+          }
+          $root = Join-Path $env:RUNNER_TEMP 'iis-ttd-replay'
+          $rawZip = Join-Path $root 'raw-ttd-artifact.zip'
+          $summaryZip = Join-Path $root 'summary-artifact.zip'
+          $rawDir = Join-Path $root 'raw'
+          $summaryDir = Join-Path $root 'summary'
+          New-Item -ItemType Directory -Force -Path $root,$rawDir,$summaryDir | Out-Null
+
+          $rawUrl = "https://api.github.com/repos/$env:REPOSITORY/actions/artifacts/$env:RAW_TTD_ARTIFACT_ID/zip"
+          $summaryUrl = "https://api.github.com/repos/$env:REPOSITORY/actions/artifacts/$env:SUMMARY_ARTIFACT_ID/zip"
+          Invoke-WebRequest -Uri $rawUrl -Headers $headers -OutFile $rawZip
+          Invoke-WebRequest -Uri $summaryUrl -Headers $headers -OutFile $summaryZip
+
+          Write-Host "RAW_ZIP_BYTES=$((Get-Item $rawZip).Length)"
+          Write-Host "SUMMARY_ZIP_BYTES=$((Get-Item $summaryZip).Length)"
+          Expand-Archive -LiteralPath $rawZip -DestinationPath $rawDir -Force
+          Expand-Archive -LiteralPath $summaryZip -DestinationPath $summaryDir -Force
+
+          $trace = Get-ChildItem -LiteralPath $rawDir -Recurse -File -Filter 'iis-worker.ttd.run' | Select-Object -First 1
+          if (-not $trace) { throw 'Saved IIS worker TTD trace is missing from the downloaded artifact.' }
+          $captured = Get-ChildItem -LiteralPath $summaryDir -Recurse -File -Filter 'captured-stdout*.log'
+          if ($captured.Count -eq 0) { throw 'Captured IIS stdout log is missing from the summary artifact.' }
+
+          $pending = [System.Collections.Generic.List[string]]::new()
+          foreach ($file in $captured) {
+            foreach ($line in Get-Content -LiteralPath $file.FullName) {
+              if ($line -match 'IIS-NATIVE-PENDING-TRACE event=PENDING ') {
+                if (-not $pending.Contains($line)) { $pending.Add($line) }
+              }
+            }
+          }
+          if ($pending.Count -eq 0) { throw 'No PENDING records were reconstructed from the captured stdout log.' }
+
+          $analysisDir = Join-Path $root 'analysis'
+          New-Item -ItemType Directory -Force -Path $analysisDir | Out-Null
+          $pendingLog = Join-Path $analysisDir 'managed-pending.log'
+          $pending | Set-Content -LiteralPath $pendingLog -Encoding UTF8
+          "TRACE_PATH=$($trace.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "PENDING_LOG_PATH=$pendingLog" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "ANALYSIS_OUTPUT=$analysisDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "RECONSTRUCTED_PENDING_RECORDS=$($pending.Count)"
+          $pending | ForEach-Object { Write-Host $_ }
+
+      - name: Replay TTD and record exact descriptor-range memory accesses
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $lab = Join-Path $env:GITHUB_WORKSPACE 'iis-async-chunk-lifetime'
+          $replayScript = Join-Path $lab 'scripts\run-ttd-replay-analysis.ps1'
+          & $replayScript -LabRoot $lab -TracePath $env:TRACE_PATH -NativeLogPath $env:PENDING_LOG_PATH -OutputDirectory $env:ANALYSIS_OUTPUT
+
+      - name: Summarize native reads after managed return
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $csv = Join-Path $env:ANALYSIS_OUTPUT 'descriptor-accesses.csv'
+          if (-not (Test-Path -LiteralPath $csv)) {
+            Write-Warning 'No replay CSV was produced; inspect replay stdout/stderr.'
+            exit 0
+          }
+          $rows = @(Import-Csv -LiteralPath $csv)
+          $beforeCallback = @($rows | Where-Object {
+            $_.phase -in @('AFTER_RETURN_BEFORE_POST_GC','AFTER_POST_GC_BEFORE_CALLBACK') -and $_.access -eq 'READ'
+          })
+          $nativeReads = @($beforeCallback | Where-Object {
+            $_.module -match '(aspnetcorev2_inprocess|aspnetcorev2|iiscore|w3core|webengine4|webengine|httpapi)'
+          })
+          $summary = [ordered]@{
+            sourceRunId = $env:SOURCE_RUN_ID
+            trace = [IO.Path]::GetFileName($env:TRACE_PATH)
+            pendingOperations = @(Get-Content -LiteralPath $env:PENDING_LOG_PATH | Where-Object { $_ -match 'event=PENDING ' }).Count
+            descriptorAccessRows = $rows.Count
+            readsAfterManagedReturnBeforeCompletionCallback = $beforeCallback.Count
+            nativeModuleReadsAfterManagedReturnBeforeCompletionCallback = $nativeReads.Count
+            nativeReadSamples = @($nativeReads | Select-Object -First 200 | ForEach-Object {
+              [ordered]@{
+                sequence=$_.sequence; branch=$_.branch; chunks=$_.chunks
+                phase=$_.phase; access=$_.access; address=$_.address; size=$_.size
+                pc=$_.pc; instructionBytes=$_.instruction_bytes
+                module=$_.module; threadId=$_.thread_id
+              }
+            })
+            classification = $(if ($nativeReads.Count -gt 0) { 'NATIVE_POST_RETURN_DESCRIPTOR_READS_FOUND_REQUIRES_INSTRUCTION_REVIEW' } else { 'NO_NATIVE_POST_RETURN_DESCRIPTOR_READ_OBSERVED_IN_TRACE' })
+          }
+          $summary | ConvertTo-Json -Depth 8 | Set-Content -Encoding UTF8 (Join-Path $env:ANALYSIS_OUTPUT 'native-read-summary.json')
+          Get-Content -Raw (Join-Path $env:ANALYSIS_OUTPUT 'native-read-summary.json')
+
+      - name: Upload replay CSV, instruction samples and native-read summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: iis-ttd-replay-results-50482691963
+          path: ${{ runner.temp }}/iis-ttd-replay/analysis/**
+          if-no-files-found: warn
+          retention-days: 7

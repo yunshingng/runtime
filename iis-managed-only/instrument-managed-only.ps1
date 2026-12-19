@@ -217,7 +217,6 @@ $markerSource = @'
 
 using System.Runtime.InteropServices;
 using System.Runtime.CompilerServices;
-using Windows.Win32.Networking.HttpServer;
 
 namespace Microsoft.AspNetCore.Server.IIS.Core.IO;
 
@@ -396,7 +395,7 @@ internal static class IisManagedTtdMarkers
         // Resolve the weak target only after the forced compacting collections.
         // Temporarily pin it to obtain its post-GC address, then immediately unpin.
         // This tells us whether the original fixed() address was relocated or reclaimed.
-        var weakTarget = operation.DiagnosticDescriptorArray?.Target as HTTP_DATA_CHUNK[];
+        var weakTarget = operation.DiagnosticDescriptorArray?.Target as Windows.Win32.Networking.HttpServer.HTTP_DATA_CHUNK[];
         var weakAlive = weakTarget is not null;
         nint currentAddress = 0;
         if (weakTarget is not null)

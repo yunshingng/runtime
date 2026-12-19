@@ -16,7 +16,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: iis-managed-only-ttd-proof-v10-${{ github.ref }}
+  group: iis-managed-only-ttd-proof-v11-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:

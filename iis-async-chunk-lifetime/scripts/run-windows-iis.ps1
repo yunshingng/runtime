@@ -572,7 +572,10 @@ try {
             }
             $stdout = if (Test-Path $out) { Get-Content -Raw $out } else { '' }
             $stderr = if (Test-Path $err) { Get-Content -Raw $err } else { '' }
-            if ($proc.ExitCode -ne 0 -and $stdout -notmatch '(?m)^RESULT=TRANSPORT_ERROR\b') { throw "$Name exited $($proc.ExitCode): $stdout $stderr" }
+            $proc.Refresh()
+            if ($stdout -notmatch '(?m)^RESULT=OBSERVED\b' -and $stdout -notmatch '(?m)^RESULT=TRANSPORT_ERROR\b') {
+                throw "$Name produced no machine-readable result (exit=$($proc.ExitCode)): $stdout $stderr"
+            }
             return $stdout
         }
 

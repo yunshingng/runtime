@@ -30,6 +30,7 @@ $fieldBlock = @'
     internal WeakReference? DiagnosticDescriptorArray { get; private set; }
     internal byte[]? DiagnosticDescriptorSnapshot { get; private set; }
     internal bool DiagnosticPreReturnPoisonRequested { get; private set; }
+    internal bool DiagnosticControlledPointerProbeRequested { get; private set; }
     internal bool DiagnosticPreReturnPoisonApplied { get; set; }
     internal int DiagnosticSequence { get; set; }
 '@
@@ -46,6 +47,7 @@ $base = $base.Replace($initAnchor, $initAnchor + $lf +
 '        DiagnosticDescriptorArray = null;' + $lf +
 '        DiagnosticDescriptorSnapshot = null;' + $lf +
 '        DiagnosticPreReturnPoisonRequested = false;' + $lf +
+'        DiagnosticControlledPointerProbeRequested = false;' + $lf +
 '        DiagnosticPreReturnPoisonApplied = false;' + $lf +
 '        DiagnosticSequence = 0;')
 
@@ -73,6 +75,7 @@ $stackReplacement = @'
                 // compare and clear immediately after InvokeOperation returns, before
                 // any helper call can reuse this stack area.
                 DiagnosticPreReturnPoisonRequested = System.IO.File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors");
+                DiagnosticControlledPointerProbeRequested = System.IO.File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-controlled-descriptor-pointer-probe");
                 DiagnosticPreReturnPoisonApplied = false;
             }
 '@
@@ -117,6 +120,7 @@ $base = $base.Replace($resetAnchor,$resetAnchor + $lf +
 '        DiagnosticDescriptorArray = null;' + $lf +
 '        DiagnosticDescriptorSnapshot = null;' + $lf +
 '        DiagnosticPreReturnPoisonRequested = false;' + $lf +
+'        DiagnosticControlledPointerProbeRequested = false;' + $lf +
 '        DiagnosticPreReturnPoisonApplied = false;' + $lf +
 '        DiagnosticSequence = 0;')
 [IO.File]::WriteAllText($basePath,$base,[Text.UTF8Encoding]::new($false))
@@ -189,6 +193,36 @@ $invokeReplacement = @'
                 }
             }
 
+            // Safe controlled-pointer probe: after InvokeOperation has returned,
+            // repoint the expired descriptors at a pinned benign marker buffer.
+            // If IIS consumes pDataChunks after return, the marker appears in the
+            // loopback response. This is diagnostic only; it is not an RCE payload.
+            if (writeOperation.DiagnosticControlledPointerProbeRequested &&
+                !writeOperation.DiagnosticHeapArray)
+            {
+                unsafe
+                {
+                    if (!Environment.Is64BitProcess || writeOperation.DiagnosticDescriptorSize != 32)
+                    {
+                        throw new InvalidOperationException("Controlled pointer probe requires the x64 HTTP_DATA_CHUNK layout.");
+                    }
+
+                    var descriptorBytes = (byte*)writeOperation.DiagnosticDescriptorAddress;
+                    var markerAddress = IisManagedTtdMarkers.ControlledPayloadAddress;
+                    var markerLength = IisManagedTtdMarkers.ControlledPayloadLength;
+                    for (var index = 0; index < writeOperation.DiagnosticChunkCount; index++)
+                    {
+                        var chunk = descriptorBytes + index * writeOperation.DiagnosticDescriptorSize;
+                        *(int*)chunk = 0; // HttpDataChunkFromMemory
+                        *(nint*)(chunk + 8) = markerAddress;
+                        *(uint*)(chunk + 16) = markerLength;
+                    }
+
+                    System.Console.Error.WriteLine(
+                        $"IIS-CONTROLLED-POINTER-PROBE sequence={writeOperation.DiagnosticSequence} descriptors=0x{unchecked((ulong)writeOperation.DiagnosticDescriptorAddress):X} chunks={writeOperation.DiagnosticChunkCount} descriptorSize={writeOperation.DiagnosticDescriptorSize} marker=0x{unchecked((ulong)markerAddress):X} markerBytes={markerLength} stage=after-InvokeOperation-return-in-caller-before-completion");
+                }
+            }
+
             IisManagedTtdMarkers.MarkPendingReturn(writeOperation);
         }
         return null;
@@ -223,6 +257,7 @@ $markerSource = @'
 
 using System.Runtime.InteropServices;
 using System.Runtime.CompilerServices;
+using System.Text;
 using Windows.Win32.Networking.HttpServer;
 
 namespace Microsoft.AspNetCore.Server.IIS.Core.IO;
@@ -243,6 +278,10 @@ internal static class IisManagedTtdMarkers
     private static readonly GCHandle PostGcPin = GCHandle.Alloc(PostGcMarkers, GCHandleType.Pinned);
     private static readonly GCHandle CompletionEntryPin = GCHandle.Alloc(CompletionEntryMarkers, GCHandleType.Pinned);
     private static readonly GCHandle CompletionExitPin = GCHandle.Alloc(CompletionExitMarkers, GCHandleType.Pinned);
+    private static readonly byte[] ControlledPayload = Encoding.ASCII.GetBytes("IIS_HTTP_DATA_CHUNK_STALE_POINTER_PROBE_7F31D9");
+    private static readonly GCHandle ControlledPayloadPin = GCHandle.Alloc(ControlledPayload, GCHandleType.Pinned);
+    internal static nint ControlledPayloadAddress => (nint)ControlledPayloadPin.AddrOfPinnedObject();
+    internal static uint ControlledPayloadLength => (uint)ControlledPayload.Length;
 
 #pragma warning disable CA2255 // Test-only module initializer for diagnostic marker initialization.
     [ModuleInitializer]

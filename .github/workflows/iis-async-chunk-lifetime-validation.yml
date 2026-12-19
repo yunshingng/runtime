@@ -5,6 +5,12 @@ on:
     branches:
       - research/iis-async-chunk-lifetime-20261219
   workflow_dispatch:
+    inputs:
+      record_ttd:
+        description: 'Also capture a Time Travel Debugging trace (slower, optional)'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -22,6 +28,7 @@ jobs:
       RUNTIME_VERSION: '11.0.1'
       SOURCE_REF: 'v11.0.1'
       TARGET_FRAMEWORK: 'net11.0'
+      RECORD_TTD: ${{ inputs.record_ttd == true }}
 
     steps:
       - name: Verify isolated elevated Windows runner
@@ -138,6 +145,7 @@ jobs:
           & (Join-Path $env:GITHUB_WORKSPACE 'iis-managed-only\build-managed-only.ps1') -AspNetCoreRoot $env:ASPNETCORE_SOURCE -RuntimeVersion $env:RUNTIME_VERSION -TargetFramework $env:TARGET_FRAMEWORK
 
       - name: Install Microsoft TTD recorder
+        if: ${{ inputs.record_ttd == true }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -178,10 +186,16 @@ jobs:
           New-Item -ItemType Directory -Force -Path $evidenceRoot,$markerRoot | Out-Null
           Set-Content -LiteralPath (Join-Path $markerRoot 'enable-force-descriptor-gc') -Value 'Force compacting GC after every captured pending write.'
           $trace = Join-Path $env:RUNNER_TEMP 'iis-stock-ancm-managed-only.run'
+          $runArgs = @('-LabRoot',$lab,'-AspNetCoreRoot',$env:ASPNETCORE_SOURCE,'-RuntimeVersion',$env:RUNTIME_VERSION,'-TargetFramework',$env:TARGET_FRAMEWORK,'-Port','8086','-ClientSeconds','30','-EvidenceName','managed-only-ttd')
+          if ($env:RECORD_TTD -eq 'true') {
+            $runArgs += @('-TtdExecutablePath',$env:TTD_PATH,'-TtdTracePath',$trace)
+          } else {
+            $runArgs += '-PostReturnStackDescriptorPoison'
+          }
 
           $harnessFailure = $null
           try {
-            & (Join-Path $lab 'scripts\run-windows-iis.ps1') -LabRoot $lab -AspNetCoreRoot $env:ASPNETCORE_SOURCE -RuntimeVersion $env:RUNTIME_VERSION -TargetFramework $env:TARGET_FRAMEWORK -Port 8086 -ClientSeconds 30 -TtdExecutablePath $env:TTD_PATH -TtdTracePath $trace -EvidenceName managed-only-ttd
+            & (Join-Path $lab 'scripts\run-windows-iis.ps1') @runArgs
           } catch {
             $harnessFailure = $_.Exception.Message
             $harnessFailure | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'iis-harness-failure.txt')
@@ -190,7 +204,7 @@ jobs:
 
           $evidenceEnv = Join-Path $evidenceRoot 'environment.json'
           $tracePath = Join-Path $evidenceRoot 'iis-worker.ttd.run'
-          if (-not (Test-Path -LiteralPath $tracePath)) { throw 'TTD trace was not finalized.' }
+          if ($env:RECORD_TTD -eq 'true' -and -not (Test-Path -LiteralPath $tracePath)) { throw 'TTD trace was not finalized.' }
           if (-not (Test-Path -LiteralPath $evidenceEnv)) { throw 'IIS environment metadata missing.' }
           $envInfo = Get-Content -Raw $evidenceEnv | ConvertFrom-Json
           if ($envInfo.nativeBridgeMode -ne 'installed-ANCM-bridge') { throw "Expected unmodified installed ANCM; got $($envInfo.nativeBridgeMode)." }
@@ -232,6 +246,9 @@ jobs:
             ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'post-return-poison-result.json')
           Write-Host "POST_RETURN_DESCRIPTOR_POISON_OUTCOME=$poisonOutcome EVENTS=$($postReturnPoisonLines.Count)"
           if ($poisonOutcome -eq 'INCONCLUSIVE') { throw "Post-return poison client returned no interpretable result: $poisonOutput" }
+          if ($env:RECORD_TTD -ne 'true' -and $poisonOutput -notmatch '(?m)^RESULT=FAIL error=.*(truncated/oversized response|response pattern mismatch)') {
+            throw "Behavior-only proof was not decisive: expected payload truncation/pattern corruption after post-return poison; got: $poisonOutput"
+          }
           if ($pending.Count -eq 0) { throw 'No asynchronous pending descriptor writes were recorded.' }
 
           $observerBySequence = @{}
@@ -270,6 +287,34 @@ jobs:
             }
           }
           if ($stack.Count -eq 0 -and $heap.Count -eq 0) { throw 'Neither stack nor heap pending descriptor branch was observed.' }
+          if ($env:RECORD_TTD -ne 'true') {
+            $matchedPoisonSequences = @()
+            foreach ($poisonLine in $postReturnPoisonLines) {
+              $poisonMatch = [regex]::Match($poisonLine, 'sequence=(\d+)')
+              if (-not $poisonMatch.Success) { continue }
+              $sequence = $poisonMatch.Groups[1].Value
+              $pendingLine = @($pending | Where-Object { $_ -match "sequence=$sequence(\s|$)" } | Select-Object -First 1)
+              if ($pendingLine.Count -eq 0) { continue }
+              $observerLine = $observerBySequence[$sequence]
+              $chunksMatch = [regex]::Match($pendingLine[0], 'chunks=(\d+)')
+              if ($observerLine -match 'branch=stack' -and $chunksMatch.Success -and [int]$chunksMatch.Groups[1].Value -lt 128) {
+                $matchedPoisonSequences += $sequence
+              }
+            }
+            if ($matchedPoisonSequences.Count -eq 0) { throw 'No post-return poison event matched a pending stack descriptor write.' }
+            [ordered]@{
+              result = 'RUNTIME_STALE_DESCRIPTOR_DEPENDENCY_PROVED'
+              runtime = $env:RUNTIME_VERSION
+              stockAncmSha256 = $env:STOCK_ANCM_SHA256
+              baselineResponse = 'PASS'
+              poisonedResponse = 'TRUNCATED_OR_PATTERN_CORRUPTED'
+              pendingStackWrites = $stack.Count
+              postReturnPoisonEvents = $postReturnPoisonLines.Count
+              matchedSequences = $matchedPoisonSequences
+              poisonOutput = $poisonOutput.Trim()
+            } | ConvertTo-Json -Depth 6 | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'runtime-uaf-behavior-proof.json')
+            Write-Host "RUNTIME_UAF_BEHAVIOR_PROOF=PASS MATCHED_SEQUENCES=$($matchedPoisonSequences -join ',')"
+          }
           if ($stack.Count -eq 0) { Write-Warning 'No pending stack descriptor sample; analyzing heap branch only.' }
           if ($heap.Count -eq 0) { Write-Warning 'No pending heap descriptor sample; analyzing stack branch only.' }
           $pending | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'managed-pending.log')
@@ -280,6 +325,7 @@ jobs:
           Write-Host "PENDING=$($pending.Count) STACK=$($stack.Count) HEAP=$($heap.Count) HEAP_COLLECTED=$($heapCollected.Count) HEAP_MOVED=$($heapMoved.Count) HEAP_UNCHANGED=$($heapUnchanged.Count)"
 
       - name: Replay exact descriptor ranges
+        if: ${{ inputs.record_ttd == true }}
         id: ttd_analysis
         shell: pwsh
         run: |

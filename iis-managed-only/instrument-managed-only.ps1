@@ -28,6 +28,7 @@ $fieldBlock = @'
     internal int DiagnosticDescriptorSize { get; private set; }
     internal bool DiagnosticHeapArray { get; private set; }
     internal bool DiagnosticPoisonApplied { get; set; }
+    internal bool DiagnosticPoisonMarkerExists { get; set; }
     internal WeakReference? DiagnosticDescriptorArray { get; private set; }
     internal int DiagnosticSequence { get; set; }
 '@
@@ -42,6 +43,7 @@ $base = $base.Replace($initAnchor, $initAnchor + $lf +
 '        DiagnosticDescriptorSize = 0;' + $lf +
 '        DiagnosticHeapArray = false;' + $lf +
 '        DiagnosticPoisonApplied = false;' + $lf +
+'        DiagnosticPoisonMarkerExists = false;' + $lf +
 '        DiagnosticDescriptorArray = null;' + $lf +
 '        DiagnosticSequence = 0;')
 
@@ -100,6 +102,7 @@ $base = $base.Replace($resetAnchor,$resetAnchor + $lf +
 '        DiagnosticDescriptorSize = 0;' + $lf +
 '        DiagnosticHeapArray = false;' + $lf +
 '        DiagnosticPoisonApplied = false;' + $lf +
+'        DiagnosticPoisonMarkerExists = false;' + $lf +
 '        DiagnosticDescriptorArray = null;' + $lf +
 '        DiagnosticSequence = 0;')
 $returnAnchor = '        bytes = bufferLength;' + $lf + '        return !completionExpected;'
@@ -109,14 +112,18 @@ $returnReplacement = @'
         // Test-only negative control: the native async call has returned with
         // completionExpected=true, but this method's descriptor stack frame is
         // still live. Clear the descriptors at the last point before the frame exits.
-        if (completionExpected && !DiagnosticHeapArray &&
-            System.IO.File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors"))
+        if (completionExpected && !DiagnosticHeapArray)
         {
-            unsafe
+            DiagnosticPoisonMarkerExists = System.IO.File.Exists(
+                @"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors");
+            if (DiagnosticPoisonMarkerExists)
             {
-                var descriptorByteCount = checked(DiagnosticChunkCount * DiagnosticDescriptorSize);
-                new Span<byte>((void*)DiagnosticDescriptorAddress, descriptorByteCount).Clear();
-                DiagnosticPoisonApplied = true;
+                unsafe
+                {
+                    var descriptorByteCount = checked(DiagnosticChunkCount * DiagnosticDescriptorSize);
+                    new Span<byte>((void*)DiagnosticDescriptorAddress, descriptorByteCount).Clear();
+                    DiagnosticPoisonApplied = true;
+                }
             }
         }
         return !completionExpected;
@@ -254,6 +261,11 @@ internal static class IisManagedTtdMarkers
         // statement inside AsyncWriteOperationBase.InvokeOperation: after the native
         // API returned pending, but before its stack frame exited.
         var poisonStackRequested = !operation.DiagnosticHeapArray && operation.DiagnosticPoisonApplied;
+        if (!operation.DiagnosticHeapArray)
+        {
+            Console.Error.WriteLine(
+                $"IIS-PENDING-STACK-PROBE sequence={sequence} chunks={chunks} markerExists={operation.DiagnosticPoisonMarkerExists.ToString().ToLowerInvariant()} poisonApplied={poisonStackRequested.ToString().ToLowerInvariant()} descriptors={Hex(address)}");
+        }
         if (poisonStackRequested)
         {
             Console.Error.WriteLine(

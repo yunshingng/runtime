@@ -535,11 +535,11 @@ try {
 
         $stage = 'websocket-async-write-baseline'
         Say "STAGE=$stage"
-        Run-WebSocketIntegrityCase 'websocket-async-write-baseline' $false
+        Run-WebSocketIntegrityCase 'ttd-stack-baseline' $false
         try {
             $stage = 'websocket-post-return-stack-poison'
             Say "STAGE=$stage"
-            Run-WebSocketIntegrityCase 'websocket-post-return-stack-poison' $true
+            Run-WebSocketIntegrityCase 'ttd-stack-post-return-descriptor-poison' $true
         } finally {
             Remove-Item $postReturnStackPoisonMarkerPath -Force -ErrorAction SilentlyContinue
         }

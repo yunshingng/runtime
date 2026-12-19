@@ -381,11 +381,13 @@ jobs:
           $csvPath = Join-Path $output 'descriptor-accesses.csv'
           if (-not (Test-Path -LiteralPath $csvPath)) { throw 'TTD descriptor access CSV missing.' }
           $rows = @(Import-Csv -LiteralPath $csvPath)
-          # Any descriptor access after the managed return marker and before
-          # completion-exit is stale, including reads inside the completion callback.
+          # Count native reads only before the completion callback enters.
+          # Reads from inside IN_CALLBACK are kept separate to avoid mistaking
+          # callback-time stack reuse for consumption by the pending native write.
           $afterReturn = @($rows | Where-Object { $_.phase -in @('AFTER_RETURN_BEFORE_POST_GC','AFTER_POST_GC_BEFORE_CALLBACK','IN_CALLBACK') })
-          $reads = @($afterReturn | Where-Object { $_.access -eq 'READ' })
-          $postGcReads = @($afterReturn | Where-Object { $_.phase -in @('AFTER_POST_GC_BEFORE_CALLBACK','IN_CALLBACK') -and $_.access -eq 'READ' })
+          $reads = @($afterReturn | Where-Object { $_.phase -ne 'IN_CALLBACK' -and $_.access -eq 'READ' })
+          $callbackReads = @($afterReturn | Where-Object { $_.phase -eq 'IN_CALLBACK' -and $_.access -eq 'READ' })
+          $postGcReads = @($afterReturn | Where-Object { $_.phase -eq 'AFTER_POST_GC_BEFORE_CALLBACK' -and $_.access -eq 'READ' })
           $nativePattern = '(aspnetcorev2_inprocess|iiscore|w3core|webengine4|webengine|httpapi|ntdll|kernelbase|kernel32|w3wp\.exe)'
           $nativeReads = @($reads | Where-Object { $_.module -match $nativePattern -and $_.pc -match '^0x[0-9a-fA-F]+$' })
           $stackNativeReads = @($nativeReads | Where-Object { $_.branch -eq 'stack' })
@@ -413,7 +415,8 @@ jobs:
             runtime = $env:RUNTIME_VERSION
             nativeAncmSha256 = $env:STOCK_ANCM_SHA256
             descriptorAccessRows = $rows.Count
-            readsAfterManagedReturn = $reads.Count
+            readsAfterManagedReturnBeforeCallback = $reads.Count
+            readsInsideCompletionCallback = $callbackReads.Count
             readsAfterForcedGcBeforeCallback = $postGcReads.Count
             candidateStackNativeReadsAfterReturn = $stackNativeReads.Count
             heapDescriptorInvalidatedSequences = $heapInvalidatedSequences

@@ -412,8 +412,9 @@ int main(int argc, char** argv)
                 // Replay callbacks must not query the shared cursor. Resolve PC only
                 // after replay, using an independent cursor positioned at this event.
                 pcCursor->SetPosition(event.position);
-                const uint64_t pc = static_cast<uint64_t>(pcCursor->GetProgramCounter());
-                const auto registerContext = pcCursor->GetCrossPlatformContext();
+                const ThreadId eventThread{event.threadId};
+                const uint64_t pc = static_cast<uint64_t>(pcCursor->GetProgramCounter(eventThread));
+                const auto registerContext = pcCursor->GetCrossPlatformContext(eventThread);
                 const auto* registerBytes = reinterpret_cast<uint8_t const*>(&registerContext);
                 auto readRegister = [registerBytes](size_t offset) {
                     uint64_t value = 0;

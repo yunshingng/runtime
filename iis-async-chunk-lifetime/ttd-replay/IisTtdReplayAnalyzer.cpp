@@ -350,7 +350,7 @@ int main(int argc, char** argv)
 
         std::ofstream output(outputPath, std::ios::out | std::ios::trunc);
         if (!output) throw std::runtime_error("Cannot create output CSV: " + outputPath);
-        output << "sequence,branch,chunks,return_sequence,return_step,post_gc_sequence,post_gc_step,completion_entry_sequence,completion_entry_step,completion_exit_sequence,completion_exit_step,access_sequence,access_step,address,size,access,phase,pc,instruction_bytes,rax,rbx,rcx,rdx,rsi,rdi,r8,r9,rsp,rbp,thread_id,unique_thread_id,module\n";
+        output << "sequence,branch,chunks,return_sequence,return_step,post_gc_sequence,post_gc_step,completion_entry_sequence,completion_entry_step,completion_exit_sequence,completion_exit_step,access_sequence,access_step,address,size,access,phase,pc,instruction_bytes,memory_bytes,rax,rbx,rcx,rdx,rsi,rdi,r8,r9,rsp,rbp,thread_id,unique_thread_id,module\n";
         UniqueCursor pcCursor{ engine->NewCursor() };
         if (!pcCursor) throw std::runtime_error("Failed to create TTD cursor for instruction attribution.");
 
@@ -458,6 +458,25 @@ int main(int argc, char** argv)
                     }
                     instructionBytes = byteStream.str();
                 }
+                // Preserve target bytes at the exact access address and TTD position.
+                // This distinguishes descriptor fields from unrelated stack-frame reuse.
+                std::array<uint8_t, 32> dataBytes{};
+                const auto dataMemory = pcCursor->QueryMemoryBuffer(
+                    GuestAddress{event.address},
+                    BufferView{dataBytes.data(), dataBytes.size()});
+                std::string memoryBytes;
+                if (dataMemory.Memory.Size > 0)
+                {
+                    const size_t dataByteCount = std::min(dataBytes.size(), static_cast<size_t>(dataMemory.Memory.Size));
+                    std::ostringstream dataByteStream;
+                    dataByteStream << std::hex << std::setfill('0');
+                    for (size_t byteIndex = 0; byteIndex < dataByteCount; ++byteIndex)
+                    {
+                        if (byteIndex != 0) dataByteStream << " ";
+                        dataByteStream << std::setw(2) << static_cast<unsigned>(dataBytes[byteIndex]);
+                    }
+                    memoryBytes = dataByteStream.str();
+                }
                 const auto module = ModuleForPc(*engine, pc, event.position);
                 const std::wstring moduleName = module;
                 std::string narrowModule;
@@ -487,6 +506,7 @@ int main(int argc, char** argv)
                        << event.size << "," << AccessName(event.access) << "," << phase << ","
                        << "0x" << std::hex << pc << std::dec << ","
                        << "\"" << instructionBytes << "\","
+                       << "\"" << memoryBytes << "\","
                        << "0x" << std::hex << regRax << ",0x" << regRbx << ",0x" << regRcx << ",0x" << regRdx << ","
                        << "0x" << regRsi << ",0x" << regRdi << ",0x" << regR8 << ",0x" << regR9 << ","
                        << "0x" << regRsp << ",0x" << regRbp << std::dec << ","

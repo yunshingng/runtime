@@ -233,7 +233,7 @@ jobs:
             Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $evidenceRoot ("captured-" + $file.Name)) -Force
             foreach ($line in Get-Content -LiteralPath $file.FullName) {
               if ($line -match 'IIS-NATIVE-PENDING-TRACE event=PENDING' -and $line -match 'chunks=(\d+)') {
-                if ([int]$Matches[1] -ge 8) { $pending.Add($line) }
+                if ([int]$Matches[1] -gt 0) { $pending.Add($line) }
               }
               if ($line -match '\[IIS-CHUNK-LIFETIME-OBSERVER\] pending=true') { $observers.Add($line) }
               if ($line -match 'IIS-POST-RETURN-DESCRIPTOR-POISON branch=stack') { $postReturnPoisonLines.Add($line) }

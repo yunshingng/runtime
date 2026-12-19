@@ -192,6 +192,12 @@ try {
     Say "STAGE=$stage"
     New-WebAppPool -Name $poolName | Out-Null
     $poolCreated = $true
+    # Explicitly let the IIS worker read the managed-only poison/GC marker files.
+    if (Test-Path -LiteralPath $nativeTraceDirectory) {
+        $markerReadGrant = 'IIS AppPool\' + $poolName + ':(OI)(CI)RX'
+        & icacls.exe $nativeTraceDirectory /grant $markerReadGrant /T | Out-File (Join-Path $evidenceRoot 'marker-directory-acl.txt')
+        if ($LASTEXITCODE -ne 0) { throw 'Could not grant the application pool read access to the marker directory.' }
+    }
     if ($NativeBridgeDiagnosticPath) {
         New-Item -ItemType Directory -Force -Path $nativeTraceDirectory | Out-Null
         foreach ($marker in @($poisonMarkerPath,$delayedPoisonMarkerPath,$readProbeMarkerPath,$forceGcMarkerPath)) {

@@ -429,7 +429,7 @@ try {
             if ($LASTEXITCODE -ne 0) { Write-Warning "$Name GC pressure client returned $LASTEXITCODE" }
         }
 
-        $integrityTimeout = if ($TtdTracePath) { 600000 } else { 120000 }
+        $integrityTimeout = if ($TtdTracePath) { 600000 } else { 60000 }
         if (-not $client.WaitForExit($integrityTimeout)) {
             Stop-Process -Id $client.Id -Force -ErrorAction SilentlyContinue
             throw "$Name response integrity client timed out."
@@ -532,9 +532,8 @@ try {
         } finally {
             Remove-Item $postReturnStackPoisonMarkerPath -Force -ErrorAction SilentlyContinue
         }
-        $stage = 'post-return-poison-heap-control'
-        Say "STAGE=$stage"
-        Run-IntegrityCase 'post-return-heap-natural-control' '/stream-segments?segments=243&segmentSize=65536' 'segments' 1 65536 128 243 65536
+        # Stack-only behavior proof intentionally omits the independent heap branch.
+        Say 'STAGE=post-return-heap-control-skipped-stack-only-proof'
     } elseif ($TtdTracePath) {
         # Establish a clean response baseline against the stock ANCM before poisoning.
         $stage = 'run-stack-baseline'

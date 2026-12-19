@@ -431,10 +431,14 @@ try {
             if ($LASTEXITCODE -ne 0) { Write-Warning "$Name GC pressure client returned $LASTEXITCODE" }
         }
 
-        $integrityTimeout = if ($TtdTracePath) { 600000 } else { 60000 }
+        $integrityTimeout = if ($TtdTracePath) { 90000 } else { 60000 }
         if (-not $client.WaitForExit($integrityTimeout)) {
             Stop-Process -Id $client.Id -Force -ErrorAction SilentlyContinue
-            throw "$Name response integrity client timed out."
+            if ($Name -eq 'ttd-stack-post-return-descriptor-poison') {
+                "RESULT=TIMEOUT_AFTER_POST_RETURN_DESCRIPTOR_POISON timeoutMs=$integrityTimeout" |
+                    Add-Content -LiteralPath $out -Encoding UTF8
+            }
+            throw "$Name response integrity client timed out after ${integrityTimeout}ms."
         }
         if ($pressureProcess) {
             if (-not $pressureProcess.WaitForExit(30000)) {
@@ -479,8 +483,30 @@ try {
                 if ($poisonOutput -match '(?m)^RESULT=FAIL\b') {
                     [void]$poisonCaseResults.Add('ttd-stack-post-return-descriptor-poison=RESPONSE_CORRUPTED')
                     Write-Warning "POST_RETURN_DESCRIPTOR_POISON_CORRUPTED_RESPONSE: $poisonOutput"
+                } elseif ($poisonOutput -match '(?m)^RESULT=TIMEOUT_AFTER_POST_RETURN_DESCRIPTOR_POISON\b') {
+                    [void]$poisonCaseResults.Add('ttd-stack-post-return-descriptor-poison=TIMEOUT_AFTER_POISON')
+                    $healthAfterPoison = [ordered]@{
+                        outcome = 'UNAVAILABLE'
+                        expectedWorkerPid = $workerPid
+                    }
+                    try {
+                        $healthResponse = Invoke-RestMethod "$baseUrl/healthz" -TimeoutSec 5
+                        $healthAfterPoison = [ordered]@{
+                            outcome = 'RESPONSIVE'
+                            expectedWorkerPid = $workerPid
+                            actualWorkerPid = [int]$healthResponse.pid
+                            sameWorker = ([int]$healthResponse.pid -eq [int]$workerPid)
+                            runtime = $healthResponse.framework
+                        }
+                    } catch {
+                        $healthAfterPoison.error = $_.Exception.Message
+                    }
+                    $healthAfterPoison | ConvertTo-Json -Depth 4 |
+                        Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'post-return-poison-health.json')
+                    [void]$caseFailures.Add("Post-return descriptor poison timed out after $integrityTimeout ms; health=$($healthAfterPoison | ConvertTo-Json -Compress)")
+                    Write-Warning $caseFailures[$caseFailures.Count - 1]
                 } else {
-                    [void]$caseFailures.Add("Post-return descriptor poison had no interpretable response corruption: $poisonOutput $($_.Exception.Message)")
+                    [void]$caseFailures.Add("Post-return descriptor poison had no interpretable response corruption or timeout: $poisonOutput $($_.Exception.Message)")
                     Write-Warning $caseFailures[$caseFailures.Count - 1]
                 }
             } elseif ($Mode -in @('poison-segments','structure-poison-segments')) {

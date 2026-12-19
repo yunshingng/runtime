@@ -343,7 +343,7 @@ int main(int argc, char** argv)
 
         std::ofstream output(outputPath, std::ios::out | std::ios::trunc);
         if (!output) throw std::runtime_error("Cannot create output CSV: " + outputPath);
-        output << "sequence,branch,chunks,return_sequence,return_step,post_gc_sequence,post_gc_step,completion_entry_sequence,completion_entry_step,completion_exit_sequence,completion_exit_step,access_sequence,access_step,address,size,access,phase,pc,instruction_bytes,thread_id,module\n";
+        output << "sequence,branch,chunks,return_sequence,return_step,post_gc_sequence,post_gc_step,completion_entry_sequence,completion_entry_step,completion_exit_sequence,completion_exit_step,access_sequence,access_step,address,size,access,phase,pc,instruction_bytes,rax,rbx,rcx,rdx,rsi,rdi,r8,r9,rsp,rbp,thread_id,module\n";
         UniqueCursor pcCursor{ engine->NewCursor() };
         if (!pcCursor) throw std::runtime_error("Failed to create TTD cursor for instruction attribution.");
 
@@ -411,6 +411,18 @@ int main(int argc, char** argv)
                 // after replay, using an independent cursor positioned at this event.
                 pcCursor->SetPosition(event.position);
                 const uint64_t pc = static_cast<uint64_t>(pcCursor->GetProgramCounter());
+                const auto crossPlatformContext = pcCursor->GetCrossPlatformContext();
+                const auto& amd64 = crossPlatformContext.Amd64Context;
+                const uint64_t regRax = amd64.Rax;
+                const uint64_t regRbx = amd64.Rbx;
+                const uint64_t regRcx = amd64.Rcx;
+                const uint64_t regRdx = amd64.Rdx;
+                const uint64_t regRsi = amd64.Rsi;
+                const uint64_t regRdi = amd64.Rdi;
+                const uint64_t regR8 = amd64.R8;
+                const uint64_t regR9 = amd64.R9;
+                const uint64_t regRsp = amd64.Rsp;
+                const uint64_t regRbp = amd64.Rbp;
                 // Capture instruction bytes from the TTD trace using a caller-owned buffer.
                 // QueryMemoryBuffer fills this host buffer with target-process bytes at the
                 // exact watchpoint PC; Memory.Size reports the valid byte count.
@@ -460,6 +472,9 @@ int main(int argc, char** argv)
                        << event.size << "," << AccessName(event.access) << "," << phase << ","
                        << "0x" << std::hex << pc << std::dec << ","
                        << "\"" << instructionBytes << "\","
+                       << "0x" << std::hex << regRax << ",0x" << regRbx << ",0x" << regRcx << ",0x" << regRdx << ","
+                       << "0x" << regRsi << ",0x" << regRdi << ",0x" << regR8 << ",0x" << regR9 << ","
+                       << "0x" << regRsp << ",0x" << regRbp << std::dec << ","
                        << event.threadId << "," << narrowModule << "\n";
 
                 ++totalDescriptorAccesses;

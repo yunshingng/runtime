@@ -204,10 +204,34 @@ jobs:
           }
 
           $harnessFailure = $null
-          try {
-            & (Join-Path $lab 'scripts\run-windows-iis.ps1') @runParams
-          } catch {
-            $harnessFailure = $_.Exception.Message
+          # WebAdministration is a Windows PowerShell 5.1 module. Launch the IIS
+          # harness in the inbox Desktop edition instead of importing it in pwsh 7.
+          $windowsPowerShell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+          if (-not (Test-Path -LiteralPath $windowsPowerShell)) { throw 'Windows PowerShell 5.1 executable is missing.' }
+          $runnerScriptPath = Join-Path $env:RUNNER_TEMP 'run-iis-windows-powershell.ps1'
+          $paramsJson = (ConvertTo-Json -InputObject $runParams -Depth 5 -Compress).Replace("'", "''")
+          $targetScript = (Join-Path $lab 'scripts\run-windows-iis.ps1').Replace("'", "''")
+          $runnerScript = @"
+$ErrorActionPreference = 'Stop'
+$parameterObject = ConvertFrom-Json '$paramsJson'
+$namedParameters = @{}
+foreach ($property in $parameterObject.PSObject.Properties) { $namedParameters[$property.Name] = $property.Value }
+try {
+    & '$targetScript' @namedParameters
+    exit 0
+} catch {
+    [Console]::Error.WriteLine($_.Exception.ToString())
+    exit 1
+}
+"@
+          [IO.File]::WriteAllText($runnerScriptPath, $runnerScript, [Text.Encoding]::Unicode)
+          $runnerStdout = Join-Path $env:RUNNER_TEMP 'run-iis-windows-powershell.stdout.txt'
+          $runnerStderr = Join-Path $env:RUNNER_TEMP 'run-iis-windows-powershell.stderr.txt'
+          $runnerProcess = Start-Process -FilePath $windowsPowerShell -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',$runnerScriptPath) -PassThru -Wait -NoNewWindow -RedirectStandardOutput $runnerStdout -RedirectStandardError $runnerStderr
+          if (Test-Path -LiteralPath $runnerStdout) { Get-Content -LiteralPath $runnerStdout | ForEach-Object { Write-Host $_ } }
+          if ($runnerProcess.ExitCode -ne 0) {
+            $stderrText = if (Test-Path -LiteralPath $runnerStderr) { Get-Content -Raw -LiteralPath $runnerStderr } else { '' }
+            $harnessFailure = "Windows PowerShell 5.1 harness exited $($runnerProcess.ExitCode): $stderrText"
             $harnessFailure | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'iis-harness-failure.txt')
             Write-Warning "IIS harness reported a test failure after cleanup; preserving and analyzing TTD evidence: $harnessFailure"
           }

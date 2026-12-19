@@ -481,13 +481,13 @@ try {
         # whose stack descriptors are cleared after InvokeOperation returns.
         $stage = 'post-return-poison-baseline'
         Say "STAGE=$stage"
-        Run-IntegrityCase 'post-return-stack-baseline' '/stream-segments?segments=7&segmentSize=262144' 'segments' 1 65536 128 7 262144
+        Run-IntegrityCase 'post-return-stack-baseline' '/stream-segments?segments=7&segmentSize=458752' 'segments' 1 65536 128 7 458752
         $postReturnStackPoisonMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors'
         'Clear expired stack descriptor bytes after managed return.' | Set-Content -Encoding UTF8 $postReturnStackPoisonMarkerPath
         try {
             $stage = 'post-return-poison-stack-request'
             Say "STAGE=$stage"
-            Run-IntegrityCase 'ttd-stack-post-return-descriptor-poison' '/stream-segments?segments=7&segmentSize=262144' 'segments' 1 65536 128 7 262144
+            Run-IntegrityCase 'ttd-stack-post-return-descriptor-poison' '/stream-segments?segments=7&segmentSize=458752' 'segments' 1 65536 128 7 458752
         } finally {
             Remove-Item $postReturnStackPoisonMarkerPath -Force -ErrorAction SilentlyContinue
         }
@@ -498,14 +498,14 @@ try {
         # Establish a clean response baseline against the stock ANCM before poisoning.
         $stage = 'run-stack-baseline'
         Say "STAGE=$stage"
-        Run-IntegrityCase 'ttd-stack-baseline' '/stream-segments?segments=7&segmentSize=262144' 'segments' 1 65536 128 7 262144
+        Run-IntegrityCase 'ttd-stack-baseline' '/stream-segments?segments=7&segmentSize=458752' 'segments' 1 65536 128 7 458752
         # Clear only expired stack descriptor bytes after InvokeOperation has returned.
         $postReturnStackPoisonMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors'
         'Clear expired stack descriptor bytes after managed return.' | Set-Content -Encoding UTF8 $postReturnStackPoisonMarkerPath
         try {
             $stage = 'run-post-return-stack-poison'
             Say "STAGE=$stage"
-            Run-IntegrityCase 'ttd-stack-post-return-descriptor-poison' '/stream-segments?segments=7&segmentSize=262144' 'segments' 1 65536 128 7 262144
+            Run-IntegrityCase 'ttd-stack-post-return-descriptor-poison' '/stream-segments?segments=7&segmentSize=458752' 'segments' 1 65536 128 7 458752
         } finally {
             Remove-Item $postReturnStackPoisonMarkerPath -Force -ErrorAction SilentlyContinue
         }

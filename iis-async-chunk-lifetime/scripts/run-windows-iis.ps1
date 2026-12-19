@@ -405,7 +405,7 @@ try {
 
         if (-not $DelayedPoisonPendingDescriptors) {
             # Run a GC pressure window during the in-flight response for non-delayed tests.
-            $gcSeconds = if ($PoisonPendingDescriptors -or $TtdTracePath) { 3 } else { 20 }
+            $gcSeconds = if ($PoisonPendingDescriptors -or $DelayedPoisonPendingDescriptors -or $PostReturnStackDescriptorPoison -or $TtdTracePath) { 3 } else { 20 }
             $gcArgs = @()
             if ($python.Name -eq 'py.exe') { $gcArgs += '-3' }
             $gcArgs += @($gc,'--url',"$baseUrl/gc-pressure?seconds=$gcSeconds")

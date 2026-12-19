@@ -195,7 +195,11 @@ jobs:
 
           $harnessFailure = $null
           try {
-            & (Join-Path $lab 'scripts\run-windows-iis.ps1') @runArgs
+            $runScript = Join-Path $lab 'scripts\run-windows-iis.ps1'
+            $windowsPowerShell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+            $childArgs = @('-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-File',$runScript) + $runArgs
+            & $windowsPowerShell @childArgs
+            if ($LASTEXITCODE -ne 0) { throw "Windows PowerShell IIS harness failed with exit code $LASTEXITCODE." }
           } catch {
             $harnessFailure = $_.Exception.Message
             $harnessFailure | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'iis-harness-failure.txt')

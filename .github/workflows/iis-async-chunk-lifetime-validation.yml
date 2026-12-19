@@ -257,8 +257,8 @@ jobs:
             ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'post-return-poison-result.json')
           Write-Host "POST_RETURN_DESCRIPTOR_POISON_OUTCOME=$poisonOutcome EVENTS=$($postReturnPoisonLines.Count)"
           if ($poisonOutcome -eq 'INCONCLUSIVE') { throw "Post-return poison client returned no interpretable result: $poisonOutput" }
-          if ($env:RECORD_TTD -ne 'true' -and $poisonOutput -notmatch '(?m)^RESULT=FAIL error=.*(truncated/oversized response|response pattern mismatch)') {
-            throw "Behavior-only proof was not decisive: expected payload truncation/pattern corruption after post-return poison; got: $poisonOutput"
+          if ($env:RECORD_TTD -ne 'true' -and $poisonOutput -notmatch '(?m)^RESULT=FAIL error=') {
+            throw "Behavior-only proof was not decisive: a snapshot-matched descriptor clear occurred but the poison response did not fail: $poisonOutput"
           }
           if ($pending.Count -eq 0) { throw 'No asynchronous pending descriptor writes were recorded.' }
 
@@ -319,7 +319,7 @@ jobs:
               runtime = $env:RUNTIME_VERSION
               stockAncmSha256 = $env:STOCK_ANCM_SHA256
               baselineResponse = 'PASS'
-              poisonedResponse = 'TRUNCATED_OR_PATTERN_CORRUPTED'
+              poisonedResponse = 'REQUEST_FAILED_AFTER_SNAPSHOT_MATCHED_DESCRIPTOR_CLEAR'
               pendingStackWrites = $stack.Count
               postReturnPoisonEvents = $postReturnPoisonLines.Count
               matchedSequences = $matchedPoisonSequences

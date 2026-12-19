@@ -3,7 +3,7 @@ name: IIS async HTTP_DATA_CHUNK lifetime validation (stock ANCM)
 on:
   push:
     branches:
-      - research/iis-async-chunk-lifetime-20261219
+      - research/iis-async-chunk-lifetime-net10-20261219
   workflow_dispatch:
 
 permissions:
@@ -16,12 +16,12 @@ concurrency:
 jobs:
   managed-only-ttd:
     name: Original ANCM descriptor lifetime test
-    runs-on: windows-2025-vs2026
+    runs-on: windows-2025
     timeout-minutes: 120
     env:
-      RUNTIME_VERSION: '11.0.1'
-      SOURCE_REF: 'v11.0.1'
-      TARGET_FRAMEWORK: 'net11.0'
+      RUNTIME_VERSION: '10.0.16'
+      SOURCE_REF: 'v10.0.16'
+      TARGET_FRAMEWORK: 'net10.0'
 
     steps:
       - name: Verify isolated elevated Windows runner
@@ -67,7 +67,7 @@ jobs:
       - name: Set up exact SDK
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '11.0.100'
+          dotnet-version: '10.0.115'
 
       - name: Enable IIS and install matching Hosting Bundle
         shell: pwsh

@@ -225,19 +225,24 @@ internal static class IisManagedTtdMarkers
         // First observable instruction boundary after InvokeOperation returned false.
         Store(ReturnPin, sequence);
 
-        Console.Error.WriteLine(
-            $"IIS-NATIVE-PENDING-TRACE event=PENDING sequence={sequence} handler=0x0 descriptors={Hex(address)} chunks={chunks} descriptorSize={elementSize} returnMarker={Hex(returnMarker)} postGcMarker={Hex(postGcMarker)} completionEntryMarker={Hex(completionEntryMarker)} completionExitMarker={Hex(completionExitMarker)} tick={Environment.TickCount64} hr=0x00000000");
-
-        // Loopback-only negative-control experiment: deliberately clear the stack
-        // descriptor storage only after InvokeOperation returned and while IIS has
-        // reported asynchronous completion pending. This tests whether the real
-        // IIS consumer still depends on the original descriptor bytes.
+        // Loopback-only negative-control experiment: deliberately clear stack descriptor
+        // bytes at the first managed instruction boundary after InvokeOperation returned.
+        // Do this BEFORE logging or other potentially blocking operations so the pending
+        // window is not extended until after IIS has already completed the write.
         var poisonStackRequested = !operation.DiagnosticHeapArray &&
             File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors");
         if (poisonStackRequested)
         {
             var descriptorByteCount = checked(chunks * elementSize);
             new Span<byte>((void*)address, descriptorByteCount).Clear();
+        }
+
+        Console.Error.WriteLine(
+            $"IIS-NATIVE-PENDING-TRACE event=PENDING sequence={sequence} handler=0x0 descriptors={Hex(address)} chunks={chunks} descriptorSize={elementSize} returnMarker={Hex(returnMarker)} postGcMarker={Hex(postGcMarker)} completionEntryMarker={Hex(completionEntryMarker)} completionExitMarker={Hex(completionExitMarker)} tick={Environment.TickCount64} hr=0x00000000");
+
+        if (poisonStackRequested)
+        {
+            var descriptorByteCount = checked(chunks * elementSize);
             Console.Error.WriteLine(
                 $"IIS-POST-RETURN-DESCRIPTOR-POISON branch=stack sequence={sequence} descriptors={Hex(address)} bytes={descriptorByteCount} stage=after-InvokeOperation-return-before-completion");
         }

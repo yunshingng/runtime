@@ -489,15 +489,15 @@ try {
         # threshold classes rather than brittle exact counts.
         if ($PoisonPendingDescriptors) {
             Run-IntegrityCase 'structure-poison-stack-descriptor-control' '/stream-segments?segments=120&segmentSize=4096' 'structure-poison-segments' 1 65536 128 120 4096
-            Run-IntegrityCase 'structure-poison-heap-descriptor-control' '/stream-segments?segments=140&segmentSize=4096' 'structure-poison-segments' 1 65536 128 140 4096
+            Run-IntegrityCase 'structure-poison-heap-descriptor-control' '/stream-segments?segments=243&segmentSize=65536' 'structure-poison-segments' 1 65536 128 243 65536
         } else {
             Run-IntegrityCase 'stock-stack-integrity' '/stream-segments?segments=120&segmentSize=4096' 'segments' 4 65536 128 120 4096
-            Run-IntegrityCase 'stock-heap-integrity' '/stream-segments?segments=140&segmentSize=4096' 'segments' 4 65536 128 140 4096
+            Run-IntegrityCase 'stock-heap-integrity' '/stream-segments?segments=243&segmentSize=65536' 'segments' 4 65536 128 243 65536
             if (-not $NativeBridgeDiagnosticPath) {
                 # Buffered controls belong only to the uninstrumented baseline. Including
                 # them in the native trace run could contaminate pending-write counts.
                 Run-IntegrityCase 'stock-buffered-stack-control' '/stream-segments?buffered=1&segments=120&segmentSize=4096' 'segments' 4 65536 128 120 4096
-                Run-IntegrityCase 'stock-buffered-heap-control' '/stream-segments?buffered=1&segments=140&segmentSize=4096' 'segments' 4 65536 128 140 4096
+                Run-IntegrityCase 'stock-buffered-heap-control' '/stream-segments?buffered=1&segments=243&segmentSize=65536' 'segments' 4 65536 128 243 65536
             }
         }
     } elseif ($DelayedPoisonPendingDescriptors) {
@@ -505,7 +505,7 @@ try {
         # The native worker mutates only if the post-return descriptor bytes still match
         # the captured snapshot, avoiding writes into unrelated reused stack/heap objects.
         Run-IntegrityCase 'delayed-structure-poison-stack-descriptor' '/stream-segments?segments=120&segmentSize=4096' 'structure-poison-segments' 1 65536 128 120 4096
-        Run-IntegrityCase 'delayed-structure-poison-heap-descriptor' '/stream-segments?segments=140&segmentSize=4096' 'structure-poison-segments' 1 65536 128 140 4096
+        Run-IntegrityCase 'delayed-structure-poison-heap-descriptor' '/stream-segments?segments=243&segmentSize=65536' 'structure-poison-segments' 1 65536 128 243 65536
     } elseif ($PostReturnStackDescriptorPoison) {
         # Runtime behavior proof independent of TTD: compare a clean response to one
         # whose stack descriptors are cleared after InvokeOperation returns.
@@ -527,7 +527,7 @@ try {
         }
         $stage = 'post-return-poison-heap-control'
         Say "STAGE=$stage"
-        Run-IntegrityCase 'post-return-heap-natural-control' '/stream-segments?segments=140&segmentSize=4096' 'segments' 1 65536 128 140 4096
+        Run-IntegrityCase 'post-return-heap-natural-control' '/stream-segments?segments=243&segmentSize=65536' 'segments' 1 65536 128 243 65536
     } elseif ($TtdTracePath) {
         # Establish a clean response baseline against the stock ANCM before poisoning.
         $stage = 'run-stack-baseline'
@@ -550,14 +550,14 @@ try {
         # Compare the heap descriptor path without intentional mutation.
         $stage = 'run-heap-natural-control'
         Say "STAGE=$stage"
-        Run-IntegrityCase 'ttd-heap-natural-request' '/stream-segments?segments=140&segmentSize=4096' 'segments' 1 65536 128 140 4096
+        Run-IntegrityCase 'ttd-heap-natural-request' '/stream-segments?segments=243&segmentSize=65536' 'segments' 1 65536 128 243 65536
     } else {
         try { Run-PressureCase 'stackalloc' '/stream-segments?segments=120&segmentSize=4096' 8 }
         catch { [void]$caseFailures.Add("instrumented-stack-pressure: $($_.Exception.Message)"); Write-Warning $caseFailures[$caseFailures.Count - 1] }
-        try { Run-PressureCase 'heap-array' '/stream-segments?segments=140&segmentSize=4096' 2 }
+        try { Run-PressureCase 'heap-array' '/stream-segments?segments=243&segmentSize=65536' 2 }
         catch { [void]$caseFailures.Add("instrumented-heap-pressure: $($_.Exception.Message)"); Write-Warning $caseFailures[$caseFailures.Count - 1] }
         Run-IntegrityCase 'instrumented-stack-integrity' '/stream-segments?segments=120&segmentSize=4096' 'segments' 4 65536 128 120 4096
-        Run-IntegrityCase 'instrumented-heap-integrity' '/stream-segments?segments=140&segmentSize=4096' 'segments' 4 65536 128 140 4096
+        Run-IntegrityCase 'instrumented-heap-integrity' '/stream-segments?segments=243&segmentSize=65536' 'segments' 4 65536 128 243 65536
     }
     Say 'Buffered-control path is intentionally excluded from this diagnostic build to avoid perturbing a path outside the documented no-buffering lifetime contract.'
     # The instrumented stale-pointer diagnostic is only applied to explicitly unbuffered paths.

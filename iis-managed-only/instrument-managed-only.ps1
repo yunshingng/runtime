@@ -68,16 +68,11 @@ $stackReplacement = @'
                 var diagnosticByteCount = checked(chunkCount * sizeof(HTTP_DATA_CHUNK));
                 DiagnosticDescriptorSnapshot = new ReadOnlySpan<byte>((void*)chunks, diagnosticByteCount).ToArray();
 
-                // Loopback-only causality probe: WriteEntityChunks has returned pending,
-                // but the stackalloc region is still in scope. Clearing it here tests
-                // whether IIS subsequently consumes the descriptors asynchronously.
-                DiagnosticPreReturnPoisonRequested =
-                    File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors");
-                if (DiagnosticPreReturnPoisonRequested)
-                {
-                    new Span<byte>((void*)chunks, diagnosticByteCount).Clear();
-                    DiagnosticPreReturnPoisonApplied = true;
-                }
+                // Do not mutate while the stackalloc scope is still live.
+                // MarkPendingReturn runs only after InvokeOperation has returned;
+                // it performs the snapshot-guarded poison from the expired scope.
+                DiagnosticPreReturnPoisonRequested = false;
+                DiagnosticPreReturnPoisonApplied = false;
             }
 '@
 $stackReplacement = & $normalize $stackReplacement

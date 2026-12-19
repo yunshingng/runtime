@@ -550,6 +550,12 @@ try {
         # HTTP_DATA_CHUNK entries are redirected to a benign pinned test string.
         # Only a loopback client can trigger this diagnostic.
         $controlledMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-controlled-descriptor-pointer-probe'
+        $controlledMarkerDirectory = Split-Path -Parent $controlledMarkerPath
+        New-Item -ItemType Directory -Force -Path $controlledMarkerDirectory | Out-Null
+        $controlledMarkerDirectoryGrant = 'IIS AppPool\' + $poolName + ':(OI)(CI)RX'
+        & icacls.exe $controlledMarkerDirectory /grant $controlledMarkerDirectoryGrant |
+            Out-File (Join-Path $evidenceRoot 'controlled-pointer-directory-acl.txt')
+        if ($LASTEXITCODE -ne 0) { throw 'Could not grant the application pool access to the controlled-pointer marker directory.' }
         $controlledClient = Join-Path $LabRoot 'scripts\controlled-pointer-client.py'
         if (-not (Test-Path -LiteralPath $controlledClient)) { throw "Controlled pointer client missing: $controlledClient" }
 

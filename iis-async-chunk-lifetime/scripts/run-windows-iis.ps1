@@ -384,6 +384,9 @@ try {
         if ($integrityOutput -notmatch '(?m)^RESULT=PASS\b' -or $integrityOutput -match '(?m)^RESULT=FAIL') {
             throw "Response integrity test failed: $Name. $integrityOutput $integrityError"
         }
+        if ($Name -eq 'ttd-stack-post-return-descriptor-poison') {
+            [void]$poisonCaseResults.Add('ttd-stack-post-return-descriptor-poison=NO_CORRUPTION')
+        }
         if ($Mode -eq 'poison-segments') {
             $poisonEffectMatch = [regex]::Match($integrityOutput,'(?m)^DESCRIPTOR_POISON_EFFECT=(ALL_Z|PARTIAL_Z|NONE_ORIGINAL_S)\b')
             if (-not $poisonEffectMatch.Success) {
@@ -405,7 +408,16 @@ try {
                 Stop-Process -Id $pressureProcess.Id -Force -ErrorAction SilentlyContinue
             }
             $failure = "${Name}: $($_.Exception.Message)"
-            if ($Mode -in @('poison-segments','structure-poison-segments')) {
+            if ($Name -eq 'ttd-stack-post-return-descriptor-poison') {
+                $poisonOutput = if (Test-Path $out) { Get-Content -Raw $out } else { '' }
+                if ($poisonOutput -match '(?m)^RESULT=FAIL\b') {
+                    [void]$poisonCaseResults.Add('ttd-stack-post-return-descriptor-poison=RESPONSE_CORRUPTED')
+                    Write-Warning "POST_RETURN_DESCRIPTOR_POISON_CORRUPTED_RESPONSE: $poisonOutput"
+                } else {
+                    [void]$caseFailures.Add("Post-return descriptor poison had no interpretable response corruption: $poisonOutput $($_.Exception.Message)")
+                    Write-Warning $caseFailures[$caseFailures.Count - 1]
+                }
+            } elseif ($Mode -in @('poison-segments','structure-poison-segments')) {
                 [void]$poisonCaseResults.Add("$Name=NO_POISON_EFFECT ($($_.Exception.Message))")
                 Write-Warning "Controlled poison did not produce the marker pattern: $failure"
             } else {
@@ -438,9 +450,17 @@ try {
         Run-IntegrityCase 'delayed-structure-poison-stack-descriptor' '/stream-segments?segments=19&segmentSize=1048576' 'structure-poison-segments' 1 65536 128 19 1048576
         Run-IntegrityCase 'delayed-structure-poison-heap-descriptor' '/stream-segments?segments=243&segmentSize=65536' 'structure-poison-segments' 1 65536 128 243 65536
     } elseif ($TtdTracePath) {
-        # TTD records only the two chunk-threshold cases, with one slow reader each.
-        # No descriptor mutation and no forced GC: only ordinary loopback requests and allocator pressure.
-        Run-IntegrityCase 'ttd-stack-natural-request' '/stream-segments?segments=19&segmentSize=1048576' 'segments' 1 65536 128 19 1048576
+        # Establish a clean response baseline against the stock ANCM before poisoning.
+        Run-IntegrityCase 'ttd-stack-baseline' '/stream-segments?segments=19&segmentSize=1048576' 'segments' 1 65536 128 19 1048576
+        # Clear only expired stack descriptor bytes after InvokeOperation has returned.
+        $postReturnStackPoisonMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors'
+        'Clear expired stack descriptor bytes after managed return.' | Set-Content -Encoding UTF8 $postReturnStackPoisonMarkerPath
+        try {
+            Run-IntegrityCase 'ttd-stack-post-return-descriptor-poison' '/stream-segments?segments=19&segmentSize=1048576' 'segments' 1 65536 128 19 1048576
+        } finally {
+            Remove-Item $postReturnStackPoisonMarkerPath -Force -ErrorAction SilentlyContinue
+        }
+        # Compare the heap descriptor path without intentional mutation.
         Run-IntegrityCase 'ttd-heap-natural-request' '/stream-segments?segments=243&segmentSize=65536' 'segments' 1 65536 128 243 65536
     } else {
         try { Run-PressureCase 'stackalloc' '/stream-segments?segments=19&segmentSize=1048576' 8 }
@@ -667,6 +687,8 @@ finally {
     if (Test-Path $delayedPoisonMarkerPath) { Remove-Item $delayedPoisonMarkerPath -Force -ErrorAction SilentlyContinue }
     if (Test-Path $readProbeMarkerPath) { Remove-Item $readProbeMarkerPath -Force -ErrorAction SilentlyContinue }
     if (Test-Path $forceGcMarkerPath) { Remove-Item $forceGcMarkerPath -Force -ErrorAction SilentlyContinue }
+    $postReturnStackPoisonMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors'
+    if (Test-Path $postReturnStackPoisonMarkerPath) { Remove-Item $postReturnStackPoisonMarkerPath -Force -ErrorAction SilentlyContinue }
     if ($siteCreated) { Stop-Website -Name $siteName -ErrorAction SilentlyContinue; Remove-Website -Name $siteName -ErrorAction SilentlyContinue }
     if ($poolCreated) { Stop-WebAppPool -Name $poolName -ErrorAction SilentlyContinue }
 

@@ -28,6 +28,7 @@ $fieldBlock = @'
     internal int DiagnosticDescriptorSize { get; private set; }
     internal bool DiagnosticHeapArray { get; private set; }
     internal WeakReference? DiagnosticDescriptorArray { get; private set; }
+    internal byte[]? DiagnosticDescriptorSnapshot { get; private set; }
     internal int DiagnosticSequence { get; set; }
 '@
 $fieldBlock = & $normalize $fieldBlock
@@ -41,6 +42,7 @@ $base = $base.Replace($initAnchor, $initAnchor + $lf +
 '        DiagnosticDescriptorSize = 0;' + $lf +
 '        DiagnosticHeapArray = false;' + $lf +
 '        DiagnosticDescriptorArray = null;' + $lf +
+'        DiagnosticDescriptorSnapshot = null;' + $lf +
 '        DiagnosticSequence = 0;')
 
 $stackAnchor = @'
@@ -58,6 +60,9 @@ $stackReplacement = @'
                 DiagnosticChunkCount = chunkCount;
                 DiagnosticDescriptorSize = sizeof(HTTP_DATA_CHUNK);
                 DiagnosticHeapArray = false;
+                // Capture the exact live stack descriptor bytes before this stackalloc scope exits.
+                var diagnosticByteCount = checked(chunkCount * sizeof(HTTP_DATA_CHUNK));
+                DiagnosticDescriptorSnapshot = new ReadOnlySpan<byte>((void*)chunks, diagnosticByteCount).ToArray();
             }
 '@
 $stackReplacement = & $normalize $stackReplacement
@@ -98,6 +103,7 @@ $base = $base.Replace($resetAnchor,$resetAnchor + $lf +
 '        DiagnosticDescriptorSize = 0;' + $lf +
 '        DiagnosticHeapArray = false;' + $lf +
 '        DiagnosticDescriptorArray = null;' + $lf +
+'        DiagnosticDescriptorSnapshot = null;' + $lf +
 '        DiagnosticSequence = 0;')
 [IO.File]::WriteAllText($basePath,$base,[Text.UTF8Encoding]::new($false))
 
@@ -231,20 +237,31 @@ internal static class IisManagedTtdMarkers
         // window is not extended until after IIS has already completed the write.
         var poisonStackRequested = !operation.DiagnosticHeapArray &&
             File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors");
+        var poisonSnapshotMatched = false;
+        var poisonApplied = false;
         if (poisonStackRequested)
         {
             var descriptorByteCount = checked(chunks * elementSize);
-            new Span<byte>((void*)address, descriptorByteCount).Clear();
+            var snapshot = operation.DiagnosticDescriptorSnapshot;
+            if (snapshot is not null && snapshot.Length == descriptorByteCount)
+            {
+                var descriptorBytes = new ReadOnlySpan<byte>((void*)address, descriptorByteCount);
+                poisonSnapshotMatched = descriptorBytes.SequenceEqual(snapshot);
+                if (poisonSnapshotMatched)
+                {
+                    new Span<byte>((void*)address, descriptorByteCount).Clear();
+                    poisonApplied = true;
+                }
+            }
         }
 
         Console.Error.WriteLine(
-            $"IIS-NATIVE-PENDING-TRACE event=PENDING sequence={sequence} handler=0x0 descriptors={Hex(address)} chunks={chunks} descriptorSize={elementSize} poisonRequested={poisonStackRequested.ToString().ToLowerInvariant()} returnMarker={Hex(returnMarker)} postGcMarker={Hex(postGcMarker)} completionEntryMarker={Hex(completionEntryMarker)} completionExitMarker={Hex(completionExitMarker)} tick={Environment.TickCount64} hr=0x00000000");
+            $"IIS-NATIVE-PENDING-TRACE event=PENDING sequence={sequence} handler=0x0 descriptors={Hex(address)} chunks={chunks} descriptorSize={elementSize} poisonRequested={poisonStackRequested.ToString().ToLowerInvariant()} poisonSnapshotMatched={poisonSnapshotMatched.ToString().ToLowerInvariant()} poisonApplied={poisonApplied.ToString().ToLowerInvariant()} returnMarker={Hex(returnMarker)} postGcMarker={Hex(postGcMarker)} completionEntryMarker={Hex(completionEntryMarker)} completionExitMarker={Hex(completionExitMarker)} tick={Environment.TickCount64} hr=0x00000000");
 
         if (poisonStackRequested)
         {
-            var descriptorByteCount = checked(chunks * elementSize);
             Console.Error.WriteLine(
-                $"IIS-POST-RETURN-DESCRIPTOR-POISON branch=stack sequence={sequence} descriptors={Hex(address)} bytes={descriptorByteCount} stage=after-InvokeOperation-return-before-completion");
+                $"IIS-POST-RETURN-DESCRIPTOR-POISON branch=stack sequence={sequence} descriptors={Hex(address)} bytes={chunks * elementSize} snapshotMatch={poisonSnapshotMatched.ToString().ToLowerInvariant()} applied={poisonApplied.ToString().ToLowerInvariant()} stage=after-InvokeOperation-return-before-completion");
         }
 
         var forceGcRequested = File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-force-descriptor-gc");

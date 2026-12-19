@@ -411,7 +411,7 @@ int main(int argc, char** argv)
                 pcCursor->SetPosition(event.position);
                 const uint64_t pc = static_cast<uint64_t>(pcCursor->GetProgramCounter());
                 std::string instructionBytes;
-                const auto codeRange = pcCursor->QueryMemoryRange(GuestAddress{pc}, QueryMemoryPolicy::MostAccurate);
+                const auto codeRange = pcCursor->QueryMemoryRange(GuestAddress{pc});
                 if (codeRange.Size > 0 && codeRange.BaseAddress != nullptr)
                 {
                     auto const* bytes = static_cast<uint8_t const*>(codeRange.BaseAddress);

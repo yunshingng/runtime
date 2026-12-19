@@ -16,7 +16,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: iis-managed-only-ttd-proof-v2-${{ github.ref }}
+  group: iis-managed-only-ttd-proof-v3-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -28,7 +28,7 @@ jobs:
       RUNTIME_VERSION: '11.0.1'
       SOURCE_REF: 'v11.0.1'
       TARGET_FRAMEWORK: 'net11.0'
-      RECORD_TTD: ${{ inputs.record_ttd == true || github.event_name == 'push' }}
+      RECORD_TTD: ${{ inputs.record_ttd == true }}
 
     steps:
       - name: Verify isolated elevated Windows runner
@@ -145,7 +145,7 @@ jobs:
           & (Join-Path $env:GITHUB_WORKSPACE 'iis-managed-only\build-managed-only.ps1') -AspNetCoreRoot $env:ASPNETCORE_SOURCE -RuntimeVersion $env:RUNTIME_VERSION -TargetFramework $env:TARGET_FRAMEWORK
 
       - name: Install Microsoft TTD recorder
-        if: ${{ inputs.record_ttd == true || github.event_name == 'push' }}
+        if: ${{ inputs.record_ttd == true }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -362,7 +362,7 @@ jobs:
           Write-Host "PENDING=$($pending.Count) STACK=$($stack.Count) HEAP=$($heap.Count) HEAP_COLLECTED=$($heapCollected.Count) HEAP_MOVED=$($heapMoved.Count) HEAP_UNCHANGED=$($heapUnchanged.Count)"
 
       - name: Replay exact descriptor ranges
-        if: ${{ inputs.record_ttd == true || github.event_name == 'push' }}
+        if: ${{ inputs.record_ttd == true }}
         id: ttd_analysis
         shell: pwsh
         run: |

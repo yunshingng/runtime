@@ -577,7 +577,7 @@ try {
         }
 
         $baselineOutput = Invoke-ControlledPointerClient 'controlled-pointer-baseline'
-        if ($baselineOutput -notmatch '(?m)^RESULT=OBSERVED\b' -or $baselineOutput -match '(?m)^markerFound=true\b') {
+        if ($baselineOutput -notmatch '(?m)^RESULT=OBSERVED\b' -or $baselineOutput -match '(?m)^RESULT=TRANSPORT_ERROR\b' -or $baselineOutput -match '(?m)^markerFound=true\b') {
             throw "Controlled pointer baseline was not clean: $baselineOutput"
         }
 
@@ -596,25 +596,69 @@ try {
 
         $markerMatch = [regex]::Match($probeOutput,'(?m)^markerFound=(true|false)\b')
         $markerCountMatch = [regex]::Match($probeOutput,'(?m)^markerCount=(\d+)\b')
-        if (-not $markerMatch.Success -or -not $markerCountMatch.Success) {
+        $transportFailed = $probeOutput -match '(?m)^RESULT=TRANSPORT_ERROR\b'
+        if (-not $transportFailed -and (-not $markerMatch.Success -or -not $markerCountMatch.Success)) {
             throw "Controlled pointer client did not return machine-readable marker evidence: $probeOutput"
         }
-        $markerFound = $markerMatch.Groups[1].Value -eq 'true'
-        $markerCount = [int]$markerCountMatch.Groups[1].Value
-        $outcome = if ($markerFound) { 'CONTROLLED_STALE_DESCRIPTOR_POINTER_CONSUMED' } else { 'NO_STALE_DESCRIPTOR_CONSUMPTION_OBSERVED' }
+        $markerFound = $markerMatch.Success -and $markerMatch.Groups[1].Value -eq 'true'
+        $markerCount = if ($markerCountMatch.Success) { [int]$markerCountMatch.Groups[1].Value } else { 0 }
+
+        $stdoutFiles = @(Get-ChildItem -LiteralPath $logs -Filter 'stdout*.log' -File -ErrorAction SilentlyContinue)
+        $managedLines = @($stdoutFiles | ForEach-Object { Get-Content -LiteralPath $_.FullName })
+        $controlledEvents = @($managedLines | Where-Object { $_ -match 'IIS-CONTROLLED-POINTER-PROBE' })
+        $pendingStackEvents = @($managedLines | Where-Object {
+            $_ -match '\[IIS-CHUNK-LIFETIME-OBSERVER\]' -and
+            $_ -match 'pending=true' -and
+            $_ -match 'branch=stack'
+        })
+
+        $healthAfterProbe = [ordered]@{ outcome = 'NOT_CHECKED'; expectedWorkerPid = $workerPid }
+        if ($transportFailed) {
+            try {
+                $healthResponse = Invoke-RestMethod "$baseUrl/healthz" -TimeoutSec 5
+                $healthAfterProbe = [ordered]@{
+                    outcome = 'RESPONSIVE'
+                    expectedWorkerPid = $workerPid
+                    actualWorkerPid = [int]$healthResponse.pid
+                    sameWorker = ([int]$healthResponse.pid -eq [int]$workerPid)
+                }
+            } catch {
+                $healthAfterProbe = [ordered]@{
+                    outcome = 'UNRESPONSIVE'
+                    expectedWorkerPid = $workerPid
+                    error = $_.Exception.Message
+                }
+            }
+        }
+
+        if ($pendingStackEvents.Count -eq 0 -or $controlledEvents.Count -eq 0) {
+            $outcome = 'INCONCLUSIVE_NO_PENDING_STACK_REWRITE'
+        } elseif ($transportFailed -and $healthAfterProbe.outcome -eq 'UNRESPONSIVE') {
+            $outcome = 'WORKER_UNRESPONSIVE_AFTER_PROBE'
+        } elseif ($transportFailed) {
+            $outcome = 'REQUEST_TRANSPORT_ERROR_WORKER_RESPONSIVE'
+        } elseif ($markerFound) {
+            $outcome = 'CONTROLLED_STALE_DESCRIPTOR_POINTER_CONSUMED'
+        } else {
+            $outcome = 'NO_STALE_DESCRIPTOR_CONSUMPTION_OBSERVED'
+        }
+
         [ordered]@{
             outcome = $outcome
             baseline = $baselineOutput.Trim()
             probe = $probeOutput.Trim()
             markerFound = $markerFound
             markerCount = $markerCount
+            controlledPointerRewriteEvents = $controlledEvents.Count
+            pendingStackWritesObserved = $pendingStackEvents.Count
+            workerHealthAfterTransportError = $healthAfterProbe
             descriptorBranch = 'stackalloc'
             descriptorThreshold = 128
             marker = 'IIS_HTTP_DATA_CHUNK_STALE_POINTER_PROBE_7F31D9'
             target = 'loopback-only IIS In-Process worker'
-            interpretation = $(if ($markerFound) { 'The response contains the marker targeted by the post-return descriptor rewrite; inspect TTD instruction attribution before classifying the exact native consumer.' } else { 'No marker surfaced in the response in this run; the controlled test did not demonstrate delayed descriptor consumption.' })
+            interpretation = $(if ($markerFound) { 'The response contains the marker targeted by the post-return descriptor rewrite; this demonstrates a stale descriptor was consumed on this path. Review native instruction attribution before final impact classification.' } elseif ($transportFailed -and $healthAfterProbe.outcome -eq 'UNRESPONSIVE') { 'The request failed and the IIS worker health endpoint became unavailable; inspect the crash dump and Windows event evidence before attributing the failure.' } elseif ($pendingStackEvents.Count -eq 0 -or $controlledEvents.Count -eq 0) { 'No pending stack descriptor rewrite was logged; this workload did not establish the targeted lifetime window.' } elseif ($transportFailed) { 'The test request failed, but the worker health endpoint remained responsive; this is not by itself proof of UAF.' } else { 'The response did not contain the marker; this run did not demonstrate delayed consumption of the rewritten descriptor.' })
         } | ConvertTo-Json -Depth 6 | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'controlled-pointer-probe-result.json')
-        Say "CONTROLLED_POINTER_PROBE=$outcome MARKER_COUNT=$markerCount"
+        Say "CONTROLLED_POINTER_PROBE=$outcome MARKER_COUNT=$markerCount REWRITES=$($controlledEvents.Count) PENDING_STACK=$($pendingStackEvents.Count)"
     } elseif ($PostReturnStackDescriptorPoison) {
         # Runtime behavior proof independent of TTD: compare a clean response to one
         # whose stack descriptors are cleared after InvokeOperation returns.

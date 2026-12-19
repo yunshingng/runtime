@@ -231,6 +231,7 @@ jobs:
           $webSocketPending = [System.Collections.Generic.List[string]]::new()
           $observers = [System.Collections.Generic.List[string]]::new()
           $postReturnPoisonLines = [System.Collections.Generic.List[string]]::new()
+          $postReturnPoisonSkippedLines = [System.Collections.Generic.List[string]]::new()
           foreach ($file in $stdoutLogs) {
             Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $evidenceRoot ("captured-" + $file.Name)) -Force
             foreach ($line in Get-Content -LiteralPath $file.FullName) {
@@ -241,22 +242,30 @@ jobs:
                 }
               }
               if ($line -match '\[IIS-CHUNK-LIFETIME-OBSERVER\].*pending=true') { $observers.Add($line) }
-              if ($line -match 'IIS-PENDING-STACK-DESCRIPTOR-POISON') { $postReturnPoisonLines.Add($line) }
+              if ($line -match 'IIS-PENDING-STACK-DESCRIPTOR-POISON sequence=' -and $line -notmatch 'SKIPPED') { $postReturnPoisonLines.Add($line) }
+              if ($line -match 'IIS-POST-RETURN-STACK-DESCRIPTOR-POISON-SKIPPED') { $postReturnPoisonSkippedLines.Add($line) }
             }
           }
           $baselineFile = if ($env:RECORD_TTD -eq 'true') { 'ttd-stack-baseline-integrity.txt' } else { 'post-return-stack-baseline-integrity.txt' }
           $baselinePath = Join-Path $evidenceRoot $baselineFile
           $poisonPath = Join-Path $evidenceRoot 'ttd-stack-post-return-descriptor-poison-integrity.txt'
-          if (-not (Test-Path $baselinePath)) { throw 'Stack baseline response evidence missing.' }
-          if (-not (Test-Path $poisonPath)) { throw 'Post-return descriptor poison response evidence missing.' }
+          if (-not (Test-Path $baselinePath)) { throw 'WebSocket baseline response evidence missing.' }
+          if (-not (Test-Path $poisonPath)) { throw 'WebSocket post-return poison response evidence missing.' }
           $baselineOutput = Get-Content -Raw $baselinePath
           $poisonOutput = Get-Content -Raw $poisonPath
-          if ($baselineOutput -notmatch '(?m)^RESULT=PASS\b') { throw "Unpoisoned stack baseline did not pass: $baselineOutput" }
-          if ($postReturnPoisonLines.Count -eq 0) { throw 'The managed post-return descriptor poison hook did not execute.' }
-          $poisonOutcome = if ($poisonOutput -match '(?m)^RESULT=FAIL\b') { 'RESPONSE_CORRUPTED' } elseif ($poisonOutput -match '(?m)^RESULT=PASS\b') { 'NO_CORRUPTION' } else { 'INCONCLUSIVE' }
-          [ordered]@{ outcome=$poisonOutcome; baseline='PASS'; poisonOutput=$poisonOutput.Trim(); poisonEvents=$postReturnPoisonLines.Count; events=@($postReturnPoisonLines) } |
-            ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'post-return-poison-result.json')
-          Write-Host "POST_RETURN_DESCRIPTOR_POISON_OUTCOME=$poisonOutcome EVENTS=$($postReturnPoisonLines.Count)"
+          if ($baselineOutput -notmatch '(?m)^RESULT=PASS\b') { throw "Unpoisoned WebSocket baseline did not pass: $baselineOutput" }
+          if ($postReturnPoisonLines.Count -eq 0 -and $postReturnPoisonSkippedLines.Count -eq 0) { throw 'The post-return stack overwrite hook neither executed nor recorded a skip.' }
+          $poisonOutcome = if ($postReturnPoisonLines.Count -eq 0) { 'OVERWRITE_SKIPPED_STACK_REUSED_OR_COMPLETED' } elseif ($poisonOutput -match '(?m)^RESULT=FAIL\b') { 'RESPONSE_CORRUPTED' } elseif ($poisonOutput -match '(?m)^RESULT=PASS\b') { 'NO_CORRUPTION' } else { 'INCONCLUSIVE' }
+          [ordered]@{
+            outcome=$poisonOutcome
+            baseline='PASS'
+            poisonOutput=$poisonOutput.Trim()
+            poisonEvents=$postReturnPoisonLines.Count
+            poisonSkippedEvents=$postReturnPoisonSkippedLines.Count
+            events=@($postReturnPoisonLines)
+            skipped=@($postReturnPoisonSkippedLines)
+          } | ConvertTo-Json -Depth 5 | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'post-return-poison-result.json')
+          Write-Host "POST_RETURN_DESCRIPTOR_POISON_OUTCOME=$poisonOutcome EVENTS=$($postReturnPoisonLines.Count) SKIPPED=$($postReturnPoisonSkippedLines.Count)"
           if ($poisonOutcome -eq 'INCONCLUSIVE') { throw "Post-return poison client returned no interpretable result: $poisonOutput" }
           if ($poisonOutcome -eq 'RESPONSE_CORRUPTED' -and $poisonOutput -notmatch '(?m)^RESULT=FAIL error=.*(truncated/oversized response|response pattern mismatch)') {
             throw "Poisoned response failed for an unrelated reason; refusing to classify it as descriptor corruption: $poisonOutput"

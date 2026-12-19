@@ -198,11 +198,11 @@ if (([regex]::Matches($webSocketWrite,[regex]::Escape($webSocketCallbackAnchor.T
     throw 'Expected one WebSocketWriteOperation.WriteCallback completion body.'
 }
 $webSocketCallbackReplacement = @'
-            NativeMethods.HttpGetCompletionInfo(completionInfo, out var cbBytes, out var hr);
-
-            // IIS-MANAGED-ONLY-TTD: bracket the separate WebSocket native completion callback.
+            // IIS-MANAGED-ONLY-TTD: mark completion as the first managed callback action.
             var diagnosticSequence = context.DiagnosticSequence;
             IisManagedTtdMarkers.MarkCompletionEntry(diagnosticSequence);
+            NativeMethods.HttpGetCompletionInfo(completionInfo, out var cbBytes, out var hr);
+
             var continuation = context.Complete(hr, cbBytes);
             continuation.Invoke();
             IisManagedTtdMarkers.MarkCompletionExit(diagnosticSequence);

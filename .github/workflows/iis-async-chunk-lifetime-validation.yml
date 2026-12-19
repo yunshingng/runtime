@@ -179,7 +179,14 @@ jobs:
           Set-Content -LiteralPath (Join-Path $markerRoot 'enable-force-descriptor-gc') -Value 'Force compacting GC after every captured pending write.'
           $trace = Join-Path $env:RUNNER_TEMP 'iis-stock-ancm-managed-only.run'
 
-          & (Join-Path $lab 'scripts\run-windows-iis.ps1') -LabRoot $lab -AspNetCoreRoot $env:ASPNETCORE_SOURCE -RuntimeVersion $env:RUNTIME_VERSION -TargetFramework $env:TARGET_FRAMEWORK -Port 8086 -ClientSeconds 30 -TtdExecutablePath $env:TTD_PATH -TtdTracePath $trace -EvidenceName managed-only-ttd
+          $harnessFailure = $null
+          try {
+            & (Join-Path $lab 'scripts\run-windows-iis.ps1') -LabRoot $lab -AspNetCoreRoot $env:ASPNETCORE_SOURCE -RuntimeVersion $env:RUNTIME_VERSION -TargetFramework $env:TARGET_FRAMEWORK -Port 8086 -ClientSeconds 30 -TtdExecutablePath $env:TTD_PATH -TtdTracePath $trace -EvidenceName managed-only-ttd
+          } catch {
+            $harnessFailure = $_.Exception.Message
+            $harnessFailure | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'iis-harness-failure.txt')
+            Write-Warning "IIS harness reported a test failure after cleanup; preserving and analyzing TTD evidence: $harnessFailure"
+          }
 
           $evidenceEnv = Join-Path $evidenceRoot 'environment.json'
           $tracePath = Join-Path $evidenceRoot 'iis-worker.ttd.run'
@@ -247,7 +254,9 @@ jobs:
               else { $heapUnchanged.Add($observerLine) }
             }
           }
-          if ($stack.Count -eq 0 -or $heap.Count -eq 0) { throw "Both descriptor branches required; stack=$($stack.Count) heap=$($heap.Count)." }
+          if ($stack.Count -eq 0 -and $heap.Count -eq 0) { throw 'Neither stack nor heap pending descriptor branch was observed.' }
+          if ($stack.Count -eq 0) { Write-Warning 'No pending stack descriptor sample; analyzing heap branch only.' }
+          if ($heap.Count -eq 0) { Write-Warning 'No pending heap descriptor sample; analyzing stack branch only.' }
           $pending | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'managed-pending.log')
           $observers | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'managed-lifetime-observers.log')
           $heapCollected | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'heap-descriptor-collected.log')

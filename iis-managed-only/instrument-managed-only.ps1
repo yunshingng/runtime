@@ -26,6 +26,7 @@ $fieldBlock = @'
     internal nint DiagnosticDescriptorAddress { get; private set; }
     internal int DiagnosticChunkCount { get; private set; }
     internal int DiagnosticDescriptorSize { get; private set; }
+    internal int DiagnosticBufferLength { get; set; }
     internal bool DiagnosticHeapArray { get; private set; }
     internal bool DiagnosticPoisonApplied { get; set; }
     internal bool DiagnosticPoisonMarkerExists { get; set; }
@@ -41,6 +42,7 @@ $base = $base.Replace($initAnchor, $initAnchor + $lf +
 '        DiagnosticDescriptorAddress = 0;' + $lf +
 '        DiagnosticChunkCount = 0;' + $lf +
 '        DiagnosticDescriptorSize = 0;' + $lf +
+'        DiagnosticBufferLength = 0;' + $lf +
 '        DiagnosticHeapArray = false;' + $lf +
 '        DiagnosticPoisonApplied = false;' + $lf +
 '        DiagnosticPoisonMarkerExists = false;' + $lf +
@@ -100,6 +102,7 @@ $base = $base.Replace($resetAnchor,$resetAnchor + $lf +
 '        DiagnosticDescriptorAddress = 0;' + $lf +
 '        DiagnosticChunkCount = 0;' + $lf +
 '        DiagnosticDescriptorSize = 0;' + $lf +
+'        DiagnosticBufferLength = 0;' + $lf +
 '        DiagnosticHeapArray = false;' + $lf +
 '        DiagnosticPoisonApplied = false;' + $lf +
 '        DiagnosticPoisonMarkerExists = false;' + $lf +
@@ -109,6 +112,7 @@ $returnAnchor = '        bytes = bufferLength;' + $lf + '        return !complet
 if (([regex]::Matches($base,[regex]::Escape($returnAnchor))).Count -ne 1) { throw 'Expected one AsyncWriteOperationBase return boundary.' }
 $returnReplacement = @'
         bytes = bufferLength;
+        DiagnosticBufferLength = bufferLength;
         // Test-only negative control: the native async call has returned with
         // completionExpected=true, but this method's descriptor stack frame is
         // still live. Clear the descriptors at the last point before the frame exits.
@@ -264,7 +268,7 @@ internal static class IisManagedTtdMarkers
         if (!operation.DiagnosticHeapArray)
         {
             Console.Error.WriteLine(
-                $"IIS-PENDING-STACK-PROBE sequence={sequence} chunks={chunks} markerExists={operation.DiagnosticPoisonMarkerExists.ToString().ToLowerInvariant()} poisonApplied={poisonStackRequested.ToString().ToLowerInvariant()} descriptors={Hex(address)}");
+                $"IIS-PENDING-STACK-PROBE sequence={sequence} chunks={chunks} bufferBytes={operation.DiagnosticBufferLength} markerExists={operation.DiagnosticPoisonMarkerExists.ToString().ToLowerInvariant()} poisonApplied={poisonStackRequested.ToString().ToLowerInvariant()} descriptors={Hex(address)}");
         }
         if (poisonStackRequested)
         {
@@ -307,7 +311,7 @@ internal static class IisManagedTtdMarkers
         Store(PostGcPin, sequence);
 
         Console.Error.WriteLine(
-            $"[IIS-CHUNK-LIFETIME-OBSERVER] sequence={sequence} pending=true branch={(operation.DiagnosticHeapArray ? "heap" : "stack")} chunks={chunks} descriptorSize={elementSize} descriptorAddress={Hex(address)} methodReturned=True forcedGcExecuted={forcedGcExecuted.ToString().ToLowerInvariant()} weakAliveAfterGC={weakAlive.ToString().ToLowerInvariant()} currentDescriptorAddressAfterGC={Hex(currentAddress)} descriptorMovedAfterGC={descriptorMoved.ToString().ToLowerInvariant()} pointerReadAfterReturn=False");
+            $"[IIS-CHUNK-LIFETIME-OBSERVER] sequence={sequence} pending=true branch={(operation.DiagnosticHeapArray ? "heap" : "stack")} chunks={chunks} bufferBytes={operation.DiagnosticBufferLength} descriptorSize={elementSize} descriptorAddress={Hex(address)} methodReturned=True forcedGcExecuted={forcedGcExecuted.ToString().ToLowerInvariant()} weakAliveAfterGC={weakAlive.ToString().ToLowerInvariant()} currentDescriptorAddressAfterGC={Hex(currentAddress)} descriptorMovedAfterGC={descriptorMoved.ToString().ToLowerInvariant()} pointerReadAfterReturn=False");
     }
 
     internal static void MarkCompletionEntry(int sequence)

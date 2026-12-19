@@ -302,9 +302,9 @@ internal static class IisManagedTtdMarkers
 
     private static void PoisonExpiredStackWorker(StackPoisonRequest request)
     {
-        // Let MarkPendingReturn and AsyncIOOperation.Invoke unwind before reusing
-        // the dead InvokeOperation stack range from this independent worker thread.
-        System.Threading.Thread.Sleep(20);
+        // This worker is queued only after InvokeOperation returned and MarkPendingReturn
+        // ran on its caller. Do not delay: maximize the chance to overwrite the expired
+        // stack range before that caller reuses it. The byte snapshot guards reuse.
         lock (request.Gate)
         {
             unsafe

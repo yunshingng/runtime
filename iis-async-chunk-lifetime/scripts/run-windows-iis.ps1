@@ -25,6 +25,21 @@ Import-Module WebAdministration -ErrorAction Stop
 
 function Say([string]$Message) { Write-Host "[IIS-LIFETIME-RUNNER] $Message" }
 
+# Use .NET Framework directly: the IIS harness runs under Windows PowerShell 5.1,
+# whose PSModulePath may be inherited from the PowerShell 7 workflow parent.
+function Get-FileSha256([string]$Path) {
+    $stream = [System.IO.File]::OpenRead($Path)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $digest = $sha.ComputeHash($stream)
+        return ([System.BitConverter]::ToString($digest)).Replace('-', '')
+    }
+    finally {
+        $sha.Dispose()
+        $stream.Dispose()
+    }
+}
+
 $siteName = 'IisAsyncChunkLifetimeLab'
 $poolName = 'IisAsyncChunkLifetimeLab'
 $publish = Join-Path $env:RUNNER_TEMP "iis-chunk-lifetime-publish-$EvidenceName"
@@ -118,13 +133,13 @@ try {
         if (-not (Test-Path $nativeBridgeDestination)) { throw "Installed in-process native bridge not found: $nativeBridgeDestination" }
         Copy-Item $nativeBridgeDestination $nativeBridgeBackup -Force
         $nativeBridgeReplaced = $true
-        $originalNativeHash = (Get-FileHash $nativeBridgeDestination -Algorithm SHA256).Hash
+        $originalNativeHash = (Get-FileSha256 $nativeBridgeDestination)
         Remove-Item $nativePendingLog -Force -ErrorAction SilentlyContinue
         & iisreset.exe /stop | Out-File (Join-Path $evidenceRoot 'iisreset-native-stop.txt')
         if ($LASTEXITCODE -ne 0) { throw 'iisreset /stop failed before native bridge replacement.' }
         Copy-Item $NativeBridgeDiagnosticPath $nativeBridgeDestination -Force
-        $nativeBridgeHash = (Get-FileHash $nativeBridgeDestination -Algorithm SHA256).Hash
-        if ($nativeBridgeHash -ne (Get-FileHash $NativeBridgeDiagnosticPath -Algorithm SHA256).Hash) { throw 'Diagnostic native bridge copy hash mismatch.' }
+        $nativeBridgeHash = (Get-FileSha256 $nativeBridgeDestination)
+        if ($nativeBridgeHash -ne (Get-FileSha256 $NativeBridgeDiagnosticPath)) { throw 'Diagnostic native bridge copy hash mismatch.' }
         [ordered]@{ originalSha256 = $originalNativeHash; diagnosticSha256 = $nativeBridgeHash; path = $nativeBridgeDestination } | ConvertTo-Json | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'native-bridge-install.json')
         & iisreset.exe /start | Out-File (Join-Path $evidenceRoot 'iisreset-native-start.txt')
         if ($LASTEXITCODE -ne 0) { throw 'iisreset /start failed after native bridge replacement.' }
@@ -136,13 +151,13 @@ try {
     $runtimePdbPath = Join-Path $shared 'Microsoft.AspNetCore.Server.IIS.pdb'
     if (-not (Test-Path $runtimeAssemblyPath)) { throw "IIS shared assembly not found: $runtimeAssemblyPath" }
 
-    $originalAssemblyHash = (Get-FileHash $runtimeAssemblyPath -Algorithm SHA256).Hash
+    $originalAssemblyHash = (Get-FileSha256 $runtimeAssemblyPath)
     $expectedLoadedHash = $originalAssemblyHash
     $instrumentedHash = $null
     if (-not $UseStockAssembly) {
         $instrumented = [string]$manifest.assemblySource
         if (-not (Test-Path $instrumented)) { throw "Instrumented assembly not found: $instrumented" }
-        $instrumentedHash = (Get-FileHash $instrumented -Algorithm SHA256).Hash
+        $instrumentedHash = (Get-FileSha256 $instrumented)
         if ($instrumentedHash -ne $manifest.assemblySha256) { throw 'Instrumented assembly SHA-256 does not match build manifest.' }
 
         Copy-Item $runtimeAssemblyPath $runtimeAssemblyBackup -Force
@@ -151,7 +166,7 @@ try {
         Copy-Item $instrumented $runtimeAssemblyPath -Force
         if ($manifest.pdbSource -and (Test-Path $manifest.pdbSource)) { Copy-Item $manifest.pdbSource $runtimePdbPath -Force }
         $expectedLoadedHash = $instrumentedHash
-        $installedHash = (Get-FileHash $runtimeAssemblyPath -Algorithm SHA256).Hash
+        $installedHash = (Get-FileSha256 $runtimeAssemblyPath)
         if ($installedHash -ne $instrumentedHash) { throw 'Instrumented assembly SHA-256 mismatch after installation.' }
     }
 
@@ -801,8 +816,8 @@ finally {
         & iisreset.exe /stop | Out-File (Join-Path $evidenceRoot 'iisreset-native-restore-stop.txt')
         if ($LASTEXITCODE -ne 0) { throw 'iisreset /stop failed before restoring original native bridge.' }
         Copy-Item $nativeBridgeBackup $nativeBridgeDestination -Force
-        $restoredNativeHash = (Get-FileHash $nativeBridgeDestination -Algorithm SHA256).Hash
-        $expectedNativeHash = (Get-FileHash $nativeBridgeBackup -Algorithm SHA256).Hash
+        $restoredNativeHash = (Get-FileSha256 $nativeBridgeDestination)
+        $expectedNativeHash = (Get-FileSha256 $nativeBridgeBackup)
         if ($restoredNativeHash -ne $expectedNativeHash) { throw 'Original native bridge restore hash mismatch.' }
         & iisreset.exe /start | Out-File (Join-Path $evidenceRoot 'iisreset-native-restore-start.txt')
         if ($LASTEXITCODE -ne 0) { throw 'iisreset /start failed after restoring original native bridge.' }
@@ -832,8 +847,8 @@ finally {
         } elseif ($runtimePdbPath -and (Test-Path $runtimePdbPath)) {
             Remove-Item $runtimePdbPath -Force
         }
-        $restored = (Get-FileHash $runtimeAssemblyPath -Algorithm SHA256).Hash
-        $expected = (Get-FileHash $runtimeAssemblyBackup -Algorithm SHA256).Hash
+        $restored = (Get-FileSha256 $runtimeAssemblyPath)
+        $expected = (Get-FileSha256 $runtimeAssemblyBackup)
         if ($restored -ne $expected) { throw 'Original IIS server assembly restore hash mismatch.' }
         Say 'Restored original Microsoft.AspNetCore.Server.IIS.dll.'
     }

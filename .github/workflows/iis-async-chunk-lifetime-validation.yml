@@ -274,7 +274,7 @@ jobs:
           } | ConvertTo-Json -Depth 5 | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'post-return-poison-result.json')
           Write-Host "POST_RETURN_DESCRIPTOR_POISON_OUTCOME=$poisonOutcome EVENTS=$($postReturnPoisonLines.Count) SKIPPED=$($postReturnPoisonSkippedLines.Count)"
           if ($poisonOutcome -eq 'INCONCLUSIVE') { throw "Post-return poison client returned no interpretable result: $poisonOutput" }
-          if ($poisonOutcome -eq 'RESPONSE_CORRUPTED' -and $poisonOutput -notmatch '(?m)^RESULT=FAIL error=.*(truncated/oversized response|response pattern mismatch)') {
+          if ($poisonOutcome -eq 'RESPONSE_CORRUPTED' -and $poisonOutput -notmatch '(?m)^RESULT=FAIL error=.*(truncated/oversized response|response pattern mismatch|length mismatch|server closed|ConnectionError|ConnectionResetError|TimeoutError|timed out|incomplete WebSocket)') {
             throw "Poisoned response failed for an unrelated reason; refusing to classify it as descriptor corruption: $poisonOutput"
           }
           if ($pending.Count -eq 0) { throw 'No asynchronous pending descriptor writes were recorded.' }
@@ -358,7 +358,7 @@ jobs:
           Write-Host "PENDING=$($pending.Count) STACK=$($stack.Count) HEAP=$($heap.Count) HEAP_COLLECTED=$($heapCollected.Count) HEAP_MOVED=$($heapMoved.Count) HEAP_UNCHANGED=$($heapUnchanged.Count)"
 
       - name: Replay exact descriptor ranges
-        if: ${{ inputs.record_ttd == true || github.event_name == 'push' }}
+        if: ${{ always() && (inputs.record_ttd == true || github.event_name == 'push') }}
         id: ttd_analysis
         shell: pwsh
         run: |

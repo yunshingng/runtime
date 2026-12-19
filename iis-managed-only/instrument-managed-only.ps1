@@ -27,6 +27,7 @@ $fieldBlock = @'
     internal int DiagnosticChunkCount { get; private set; }
     internal int DiagnosticDescriptorSize { get; private set; }
     internal bool DiagnosticHeapArray { get; private set; }
+    internal bool DiagnosticPoisonApplied { get; set; }
     internal WeakReference? DiagnosticDescriptorArray { get; private set; }
     internal int DiagnosticSequence { get; set; }
 '@
@@ -40,6 +41,7 @@ $base = $base.Replace($initAnchor, $initAnchor + $lf +
 '        DiagnosticChunkCount = 0;' + $lf +
 '        DiagnosticDescriptorSize = 0;' + $lf +
 '        DiagnosticHeapArray = false;' + $lf +
+'        DiagnosticPoisonApplied = false;' + $lf +
 '        DiagnosticDescriptorArray = null;' + $lf +
 '        DiagnosticSequence = 0;')
 
@@ -97,8 +99,31 @@ $base = $base.Replace($resetAnchor,$resetAnchor + $lf +
 '        DiagnosticChunkCount = 0;' + $lf +
 '        DiagnosticDescriptorSize = 0;' + $lf +
 '        DiagnosticHeapArray = false;' + $lf +
+'        DiagnosticPoisonApplied = false;' + $lf +
 '        DiagnosticDescriptorArray = null;' + $lf +
 '        DiagnosticSequence = 0;')
+$returnAnchor = '        bytes = bufferLength;' + $lf + '        return !completionExpected;'
+if (([regex]::Matches($base,[regex]::Escape($returnAnchor))).Count -ne 1) { throw 'Expected one AsyncWriteOperationBase return boundary.' }
+$returnReplacement = @'
+        bytes = bufferLength;
+        // Test-only negative control: the native async call has returned with
+        // completionExpected=true, but this method's descriptor stack frame is
+        // still live. Clear the descriptors at the last point before the frame exits.
+        if (completionExpected && !DiagnosticHeapArray &&
+            System.IO.File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors"))
+        {
+            unsafe
+            {
+                var descriptorByteCount = checked(DiagnosticChunkCount * DiagnosticDescriptorSize);
+                new Span<byte>((void*)DiagnosticDescriptorAddress, descriptorByteCount).Clear();
+                DiagnosticPoisonApplied = true;
+            }
+        }
+        return !completionExpected;
+'@
+$returnReplacement = & $normalize $returnReplacement
+$base = $base.Replace($returnAnchor,$returnReplacement.TrimEnd())
+
 [IO.File]::WriteAllText($basePath,$base,[Text.UTF8Encoding]::new($false))
 
 $operation = [IO.File]::ReadAllText($operationPath).Replace($crlf,$lf)
@@ -225,21 +250,14 @@ internal static class IisManagedTtdMarkers
         // First observable instruction boundary after InvokeOperation returned false.
         Store(ReturnPin, sequence);
 
-        // Loopback-only negative-control experiment: deliberately clear stack descriptor
-        // bytes at the first managed instruction boundary after InvokeOperation returned.
-        // Do this BEFORE logging or other potentially blocking operations so the pending
-        // window is not extended until after IIS has already completed the write.
-        var poisonMarkerPath = @"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors";
-        var poisonMarkerExists = File.Exists(poisonMarkerPath);
-        var poisonStackRequested = !operation.DiagnosticHeapArray && poisonMarkerExists;
-        Console.Error.WriteLine(
-            $"IIS-POST-RETURN-POISON-CHECK sequence={sequence} branch={(operation.DiagnosticHeapArray ? "heap" : "stack")} chunks={chunks} markerExists={poisonMarkerExists.ToString().ToLowerInvariant()} address={Hex(address)}");
+        // The stack descriptor bytes, when requested, were cleared at the final
+        // statement inside AsyncWriteOperationBase.InvokeOperation: after the native
+        // API returned pending, but before its stack frame exited.
+        var poisonStackRequested = !operation.DiagnosticHeapArray && operation.DiagnosticPoisonApplied;
         if (poisonStackRequested)
         {
-            var descriptorByteCount = checked(chunks * elementSize);
-            new Span<byte>((void*)address, descriptorByteCount).Clear();
             Console.Error.WriteLine(
-                $"IIS-POST-RETURN-DESCRIPTOR-POISON branch=stack sequence={sequence} descriptors={Hex(address)} bytes={descriptorByteCount} stage=after-InvokeOperation-return-before-completion");
+                $"IIS-PENDING-STACK-DESCRIPTOR-POISON sequence={sequence} descriptors={Hex(address)} bytes={checked(chunks * elementSize)} stage=after-native-pending-before-managed-return");
         }
 
         Console.Error.WriteLine(

@@ -30,7 +30,7 @@ $fieldBlock = @'
     internal WeakReference? DiagnosticDescriptorArray { get; private set; }
     internal byte[]? DiagnosticDescriptorSnapshot { get; private set; }
     internal bool DiagnosticPreReturnPoisonRequested { get; private set; }
-    internal bool DiagnosticPreReturnPoisonApplied { get; private set; }
+    internal bool DiagnosticPreReturnPoisonApplied { get; set; }
     internal int DiagnosticSequence { get; set; }
 '@
 $fieldBlock = & $normalize $fieldBlock

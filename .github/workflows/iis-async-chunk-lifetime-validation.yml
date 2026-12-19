@@ -34,7 +34,7 @@ jobs:
       - name: Verify isolated elevated Windows runner
         shell: pwsh
         run: |
-          $ErrorActionPreference = 'Stop'
+          `$ErrorActionPreference = 'Stop'
           if ($env:OS -ne 'Windows_NT') { throw 'Windows is required.' }
           $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
           $principal = [Security.Principal.WindowsPrincipal]::new($identity)
@@ -213,14 +213,14 @@ jobs:
           $targetScript = (Join-Path $lab 'scripts\run-windows-iis.ps1').Replace("'", "''")
           $runnerScript = @"
           $ErrorActionPreference = 'Stop'
-          $parameterObject = ConvertFrom-Json '$paramsJson'
-          $namedParameters = @{}
-          foreach ($property in $parameterObject.PSObject.Properties) { $namedParameters[$property.Name] = $property.Value }
+          `$parameterObject = ConvertFrom-Json '$paramsJson'
+          `$namedParameters = @{}
+          foreach (`$property in `$parameterObject.PSObject.Properties) { `$namedParameters[`$property.Name] = `$property.Value }
           try {
               & '$targetScript' @namedParameters
               exit 0
           } catch {
-              [Console]::Error.WriteLine($_.Exception.ToString())
+              [Console]::Error.WriteLine(`$_.Exception.ToString())
               exit 1
           }
           "@

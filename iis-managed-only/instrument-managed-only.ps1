@@ -31,6 +31,7 @@ $fieldBlock = @'
     internal bool DiagnosticHeapArray { get; private set; }
     internal bool DiagnosticPoisonApplied { get; set; }
     internal bool DiagnosticPoisonMarkerExists { get; set; }
+    internal byte[]? DiagnosticDescriptorSnapshot { get; private set; }
     internal WeakReference? DiagnosticDescriptorArray { get; private set; }
     internal int DiagnosticSequence { get; set; }
 '@
@@ -47,6 +48,7 @@ $base = $base.Replace($initAnchor, $initAnchor + $lf +
 '        DiagnosticHeapArray = false;' + $lf +
 '        DiagnosticPoisonApplied = false;' + $lf +
 '        DiagnosticPoisonMarkerExists = false;' + $lf +
+'        DiagnosticDescriptorSnapshot = null;' + $lf +
 '        DiagnosticDescriptorArray = null;' + $lf +
 '        DiagnosticSequence = 0;')
 
@@ -65,6 +67,11 @@ $stackReplacement = @'
                 DiagnosticChunkCount = chunkCount;
                 DiagnosticDescriptorSize = sizeof(HTTP_DATA_CHUNK);
                 DiagnosticHeapArray = false;
+                if (System.IO.File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors"))
+                {
+                    var descriptorByteCount = checked(chunkCount * sizeof(HTTP_DATA_CHUNK));
+                    DiagnosticDescriptorSnapshot = new ReadOnlySpan<byte>((void*)chunks, descriptorByteCount).ToArray();
+                }
             }
 '@
 $stackReplacement = & $normalize $stackReplacement
@@ -107,6 +114,7 @@ $base = $base.Replace($resetAnchor,$resetAnchor + $lf +
 '        DiagnosticHeapArray = false;' + $lf +
 '        DiagnosticPoisonApplied = false;' + $lf +
 '        DiagnosticPoisonMarkerExists = false;' + $lf +
+'        DiagnosticDescriptorSnapshot = null;' + $lf +
 '        DiagnosticDescriptorArray = null;' + $lf +
 '        DiagnosticSequence = 0;')
 $returnAnchor = '        bytes = bufferLength;' + $lf + '        return !completionExpected;'
@@ -247,13 +255,15 @@ internal static class IisManagedTtdMarkers
         internal readonly int ByteCount;
         internal readonly int Sequence;
         internal readonly AsyncWriteOperationBase Operation;
+        internal readonly byte[] Snapshot;
 
-        internal StackPoisonRequest(nint address, int byteCount, int sequence, AsyncWriteOperationBase operation)
+        internal StackPoisonRequest(nint address, int byteCount, int sequence, AsyncWriteOperationBase operation, byte[] snapshot)
         {
             Address = address;
             ByteCount = byteCount;
             Sequence = sequence;
             Operation = operation;
+            Snapshot = snapshot;
         }
     }
 
@@ -261,7 +271,8 @@ internal static class IisManagedTtdMarkers
     {
         if (operation.DiagnosticHeapArray || !operation.DiagnosticPoisonMarkerExists ||
             operation.DiagnosticDescriptorAddress == 0 || operation.DiagnosticChunkCount <= 0 ||
-            operation.DiagnosticDescriptorSize <= 0 || operation.DiagnosticSequence <= 0)
+            operation.DiagnosticDescriptorSize <= 0 || operation.DiagnosticSequence <= 0 ||
+            operation.DiagnosticDescriptorSnapshot is null)
         {
             return;
         }
@@ -271,7 +282,8 @@ internal static class IisManagedTtdMarkers
             operation.DiagnosticDescriptorAddress,
             byteCount,
             operation.DiagnosticSequence,
-            operation);
+            operation,
+            operation.DiagnosticDescriptorSnapshot!);
         if (!ThreadPool.UnsafeQueueUserWorkItem(PoisonExpiredStackWorker, request, preferLocal: false))
         {
             throw new InvalidOperationException("Could not queue the post-return stack poison worker.");
@@ -295,7 +307,14 @@ internal static class IisManagedTtdMarkers
                 return;
             }
 
-            new Span<byte>((void*)request.Address, request.ByteCount).Fill(0xA5);
+            var expiredRange = new Span<byte>((void*)request.Address, request.ByteCount);
+            if (!expiredRange.SequenceEqual(request.Snapshot))
+            {
+                Console.Error.WriteLine(
+                    $"IIS-POST-RETURN-STACK-DESCRIPTOR-POISON-SKIPPED sequence={request.Sequence} reason=stack-range-reused");
+                return;
+            }
+            expiredRange.Fill(0xA5);
         }
         request.Operation.DiagnosticPoisonApplied = true;
         Console.Error.WriteLine(

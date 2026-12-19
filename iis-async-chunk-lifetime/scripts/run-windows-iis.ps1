@@ -152,7 +152,7 @@ try {
     # global.json pins an unrelated preview SDK and must not govern this test app.
     Push-Location -LiteralPath $AspNetCoreRoot
     try {
-        & dotnet publish $project -c Release -f $TargetFramework "-p:TargetFramework=$TargetFramework" -o $publish 2>&1 |
+        & dotnet publish $project -c Release -f $TargetFramework "-p:TargetFramework=$TargetFramework" "-p:ImportDirectoryBuildProps=false" "-p:ImportDirectoryBuildTargets=false" -o $publish 2>&1 |
             Tee-Object -FilePath (Join-Path $evidenceRoot 'dotnet-publish.log')
         $publishExitCode = $LASTEXITCODE
     }

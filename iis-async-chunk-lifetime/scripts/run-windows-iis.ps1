@@ -372,6 +372,15 @@ try {
         $client = $null
         $pressureProcess = $null
         try {
+        if ($Path -like '/stream-segments*') {
+            $routeMatch = [regex]::Match($Path, '(?:\?|&)segments=(\d+)&segmentSize=(\d+)')
+            if (-not $routeMatch.Success) { throw "Cannot parse stream-segments parameters from $Path" }
+            $routeSegments = [int]$routeMatch.Groups[1].Value
+            $routeSegmentSize = [int]$routeMatch.Groups[2].Value
+            if ($routeSegments -ne $Segments -or $routeSegmentSize -ne $SegmentSize) {
+                throw "Response test configuration mismatch: URL has segments=$routeSegments segmentSize=$routeSegmentSize but verifier expects segments=$Segments segmentSize=$SegmentSize"
+            }
+        }
         Say "Starting response-integrity case $Name"
         $clientScript = Join-Path $LabRoot 'scripts\response-integrity.py'
         $out = Join-Path $evidenceRoot "$Name-integrity.txt"
@@ -479,15 +488,15 @@ try {
         # The Pipe sequence exposes separate stack/heap descriptor counts; assert
         # threshold classes rather than brittle exact counts.
         if ($PoisonPendingDescriptors) {
-            Run-IntegrityCase 'structure-poison-stack-descriptor-control' '/stream-segments?segments=120&segmentSize=4096' 'structure-poison-segments' 1 65536 128 19 1048576
+            Run-IntegrityCase 'structure-poison-stack-descriptor-control' '/stream-segments?segments=120&segmentSize=4096' 'structure-poison-segments' 1 65536 128 120 4096
             Run-IntegrityCase 'structure-poison-heap-descriptor-control' '/stream-segments?segments=140&segmentSize=4096' 'structure-poison-segments' 1 65536 128 140 4096
         } else {
-            Run-IntegrityCase 'stock-stack-integrity' '/stream-segments?segments=120&segmentSize=4096' 'segments' 4 65536 128 19 1048576
+            Run-IntegrityCase 'stock-stack-integrity' '/stream-segments?segments=120&segmentSize=4096' 'segments' 4 65536 128 120 4096
             Run-IntegrityCase 'stock-heap-integrity' '/stream-segments?segments=140&segmentSize=4096' 'segments' 4 65536 128 140 4096
             if (-not $NativeBridgeDiagnosticPath) {
                 # Buffered controls belong only to the uninstrumented baseline. Including
                 # them in the native trace run could contaminate pending-write counts.
-                Run-IntegrityCase 'stock-buffered-stack-control' '/stream-segments?buffered=1&segments=120&segmentSize=4096' 'segments' 4 65536 128 19 1048576
+                Run-IntegrityCase 'stock-buffered-stack-control' '/stream-segments?buffered=1&segments=120&segmentSize=4096' 'segments' 4 65536 128 120 4096
                 Run-IntegrityCase 'stock-buffered-heap-control' '/stream-segments?buffered=1&segments=140&segmentSize=4096' 'segments' 4 65536 128 140 4096
             }
         }
@@ -495,14 +504,14 @@ try {
         # Instrumented managed observer supplies an exact InvokeOperation-return marker.
         # The native worker mutates only if the post-return descriptor bytes still match
         # the captured snapshot, avoiding writes into unrelated reused stack/heap objects.
-        Run-IntegrityCase 'delayed-structure-poison-stack-descriptor' '/stream-segments?segments=120&segmentSize=4096' 'structure-poison-segments' 1 65536 128 19 1048576
+        Run-IntegrityCase 'delayed-structure-poison-stack-descriptor' '/stream-segments?segments=120&segmentSize=4096' 'structure-poison-segments' 1 65536 128 120 4096
         Run-IntegrityCase 'delayed-structure-poison-heap-descriptor' '/stream-segments?segments=140&segmentSize=4096' 'structure-poison-segments' 1 65536 128 140 4096
     } elseif ($PostReturnStackDescriptorPoison) {
         # Runtime behavior proof independent of TTD: compare a clean response to one
         # whose stack descriptors are cleared after InvokeOperation returns.
         $stage = 'post-return-poison-baseline'
         Say "STAGE=$stage"
-        Run-IntegrityCase 'post-return-stack-baseline' '/stream-segments?segments=120&segmentSize=4096' 'segments' 1 65536 128 7 1048576
+        Run-IntegrityCase 'post-return-stack-baseline' '/stream-segments?segments=120&segmentSize=4096' 'segments' 1 65536 128 120 4096
         $postReturnStackPoisonMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors'
         'Clear expired stack descriptor bytes after managed return.' | Set-Content -Encoding UTF8 $postReturnStackPoisonMarkerPath
         $poisonMarkerReadGrant = 'IIS AppPool\' + $poolName + ':R'
@@ -512,7 +521,7 @@ try {
         try {
             $stage = 'post-return-poison-stack-request'
             Say "STAGE=$stage"
-            Run-IntegrityCase 'ttd-stack-post-return-descriptor-poison' '/stream-segments?segments=120&segmentSize=4096' 'segments' 1 65536 128 7 1048576
+            Run-IntegrityCase 'ttd-stack-post-return-descriptor-poison' '/stream-segments?segments=120&segmentSize=4096' 'segments' 1 65536 128 120 4096
         } finally {
             Remove-Item $postReturnStackPoisonMarkerPath -Force -ErrorAction SilentlyContinue
         }
@@ -523,7 +532,7 @@ try {
         # Establish a clean response baseline against the stock ANCM before poisoning.
         $stage = 'run-stack-baseline'
         Say "STAGE=$stage"
-        Run-IntegrityCase 'ttd-stack-baseline' '/stream-segments?segments=120&segmentSize=4096' 'segments' 1 65536 128 7 1048576
+        Run-IntegrityCase 'ttd-stack-baseline' '/stream-segments?segments=120&segmentSize=4096' 'segments' 1 65536 128 120 4096
         # Clear only expired stack descriptor bytes after InvokeOperation has returned.
         $postReturnStackPoisonMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors'
         'Clear expired stack descriptor bytes after managed return.' | Set-Content -Encoding UTF8 $postReturnStackPoisonMarkerPath
@@ -534,7 +543,7 @@ try {
         try {
             $stage = 'run-post-return-stack-poison'
             Say "STAGE=$stage"
-            Run-IntegrityCase 'ttd-stack-post-return-descriptor-poison' '/stream-segments?segments=120&segmentSize=4096' 'segments' 1 65536 128 19 1048576
+            Run-IntegrityCase 'ttd-stack-post-return-descriptor-poison' '/stream-segments?segments=120&segmentSize=4096' 'segments' 1 65536 128 120 4096
         } finally {
             Remove-Item $postReturnStackPoisonMarkerPath -Force -ErrorAction SilentlyContinue
         }
@@ -547,7 +556,7 @@ try {
         catch { [void]$caseFailures.Add("instrumented-stack-pressure: $($_.Exception.Message)"); Write-Warning $caseFailures[$caseFailures.Count - 1] }
         try { Run-PressureCase 'heap-array' '/stream-segments?segments=140&segmentSize=4096' 2 }
         catch { [void]$caseFailures.Add("instrumented-heap-pressure: $($_.Exception.Message)"); Write-Warning $caseFailures[$caseFailures.Count - 1] }
-        Run-IntegrityCase 'instrumented-stack-integrity' '/stream-segments?segments=120&segmentSize=4096' 'segments' 4 65536 128 19 1048576
+        Run-IntegrityCase 'instrumented-stack-integrity' '/stream-segments?segments=120&segmentSize=4096' 'segments' 4 65536 128 120 4096
         Run-IntegrityCase 'instrumented-heap-integrity' '/stream-segments?segments=140&segmentSize=4096' 'segments' 4 65536 128 140 4096
     }
     Say 'Buffered-control path is intentionally excluded from this diagnostic build to avoid perturbing a path outside the documented no-buffering lifetime contract.'

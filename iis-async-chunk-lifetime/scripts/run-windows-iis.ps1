@@ -12,6 +12,7 @@ param(
     [switch]$PoisonPendingDescriptors,
     [switch]$DelayedPoisonPendingDescriptors,
     [switch]$PostReturnStackDescriptorPoison,
+    [switch]$ControlledDescriptorPointerProbe,
     [string]$TtdExecutablePath = '',
     [string]$TtdTracePath = '',
     [ValidatePattern('^[a-z0-9-]+$')][string]$EvidenceName = 'instrumented'
@@ -84,8 +85,11 @@ if ($DelayedPoisonPendingDescriptors -and ($UseStockAssembly -or -not $NativeBri
 if ($PoisonPendingDescriptors -and $DelayedPoisonPendingDescriptors) {
     throw 'Immediate and delayed descriptor poison modes are mutually exclusive.'
 }
-if ($PostReturnStackDescriptorPoison -and ($UseStockAssembly -or $DelayedPoisonPendingDescriptors -or $PoisonPendingDescriptors -or $TtdTracePath)) {
-    throw 'Post-return stack descriptor poison mode requires managed instrumentation and must run without the TTD recorder.'
+if ($PostReturnStackDescriptorPoison -and ($UseStockAssembly -or $DelayedPoisonPendingDescriptors -or $PoisonPendingDescriptors -or $TtdTracePath -or $ControlledDescriptorPointerProbe)) {
+    throw 'Post-return stack descriptor poison mode requires managed instrumentation and must run without the TTD recorder or controlled-pointer mode.'
+}
+if ($ControlledDescriptorPointerProbe -and ($UseStockAssembly -or $DelayedPoisonPendingDescriptors -or $PoisonPendingDescriptors -or $PostReturnStackDescriptorPoison -or $TtdTracePath)) {
+    throw 'Controlled descriptor pointer probe requires managed instrumentation and must run alone without TTD or other poison modes.'
 }
 
 try {
@@ -541,6 +545,70 @@ try {
         # the captured snapshot, avoiding writes into unrelated reused stack/heap objects.
         Run-IntegrityCase 'delayed-structure-poison-stack-descriptor' '/stream-segments?segments=120&segmentSize=32768' 'structure-poison-segments' 1 65536 128 120 32768
         Run-IntegrityCase 'delayed-structure-poison-heap-descriptor' '/stream-segments?segments=243&segmentSize=65536' 'structure-poison-segments' 1 65536 128 243 65536
+    } elseif ($ControlledDescriptorPointerProbe) {
+        # Compare an unmodified response with a response whose expired stack
+        # HTTP_DATA_CHUNK entries are redirected to a benign pinned test string.
+        # Only a loopback client can trigger this diagnostic.
+        $controlledMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-controlled-descriptor-pointer-probe'
+        $controlledClient = Join-Path $LabRoot 'scripts\controlled-pointer-client.py'
+        if (-not (Test-Path -LiteralPath $controlledClient)) { throw "Controlled pointer client missing: $controlledClient" }
+
+        function Invoke-ControlledPointerClient([string]$Name) {
+            $out = Join-Path $evidenceRoot "$Name.out.txt"
+            $err = Join-Path $evidenceRoot "$Name.err.txt"
+            $args = @()
+            if ($python.Name -eq 'py.exe') { $args += '-3' }
+            $args += @($controlledClient,'--url',"$baseUrl/stream-segments?segments=120&segmentSize=32768",'--read-delay-ms','1200','--timeout','35')
+            $proc = Start-Process -FilePath $python.Source -ArgumentList $args -PassThru -NoNewWindow -RedirectStandardOutput $out -RedirectStandardError $err
+            if (-not $proc.WaitForExit(45000)) {
+                Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+                throw "$Name timed out after 45 seconds."
+            }
+            $stdout = if (Test-Path $out) { Get-Content -Raw $out } else { '' }
+            $stderr = if (Test-Path $err) { Get-Content -Raw $err } else { '' }
+            if ($proc.ExitCode -ne 0) { throw "$Name exited $($proc.ExitCode): $stdout $stderr" }
+            return $stdout
+        }
+
+        $baselineOutput = Invoke-ControlledPointerClient 'controlled-pointer-baseline'
+        if ($baselineOutput -notmatch '(?m)^RESULT=OBSERVED\b' -or $baselineOutput -match '(?m)^markerFound=true\b') {
+            throw "Controlled pointer baseline was not clean: $baselineOutput"
+        }
+
+        'Redirect expired HTTP_DATA_CHUNK entries to a pinned benign marker buffer after InvokeOperation returns.' |
+            Set-Content -Encoding UTF8 $controlledMarkerPath
+        $controlledMarkerGrant = 'IIS AppPool\' + $poolName + ':R'
+        & icacls.exe $controlledMarkerPath /grant $controlledMarkerGrant |
+            Out-File (Join-Path $evidenceRoot 'controlled-pointer-marker-acl.txt')
+        if ($LASTEXITCODE -ne 0) { throw 'Could not grant the application pool read access to the controlled-pointer marker.' }
+
+        try {
+            $probeOutput = Invoke-ControlledPointerClient 'controlled-pointer-after-return'
+        } finally {
+            Remove-Item $controlledMarkerPath -Force -ErrorAction SilentlyContinue
+        }
+
+        $markerMatch = [regex]::Match($probeOutput,'(?m)^markerFound=(true|false)\b')
+        $markerCountMatch = [regex]::Match($probeOutput,'(?m)^markerCount=(\d+)\b')
+        if (-not $markerMatch.Success -or -not $markerCountMatch.Success) {
+            throw "Controlled pointer client did not return machine-readable marker evidence: $probeOutput"
+        }
+        $markerFound = $markerMatch.Groups[1].Value -eq 'true'
+        $markerCount = [int]$markerCountMatch.Groups[1].Value
+        $outcome = if ($markerFound) { 'CONTROLLED_STALE_DESCRIPTOR_POINTER_CONSUMED' } else { 'NO_STALE_DESCRIPTOR_CONSUMPTION_OBSERVED' }
+        [ordered]@{
+            outcome = $outcome
+            baseline = $baselineOutput.Trim()
+            probe = $probeOutput.Trim()
+            markerFound = $markerFound
+            markerCount = $markerCount
+            descriptorBranch = 'stackalloc'
+            descriptorThreshold = 128
+            marker = 'IIS_HTTP_DATA_CHUNK_STALE_POINTER_PROBE_7F31D9'
+            target = 'loopback-only IIS In-Process worker'
+            interpretation = $(if ($markerFound) { 'The response contains the marker targeted by the post-return descriptor rewrite; inspect TTD instruction attribution before classifying the exact native consumer.' } else { 'No marker surfaced in the response in this run; the controlled test did not demonstrate delayed descriptor consumption.' })
+        } | ConvertTo-Json -Depth 6 | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'controlled-pointer-probe-result.json')
+        Say "CONTROLLED_POINTER_PROBE=$outcome MARKER_COUNT=$markerCount"
     } elseif ($PostReturnStackDescriptorPoison) {
         # Runtime behavior proof independent of TTD: compare a clean response to one
         # whose stack descriptors are cleared after InvokeOperation returns.
@@ -831,6 +899,8 @@ catch {
 }
 finally {
     if (Test-Path $poisonMarkerPath) { Remove-Item $poisonMarkerPath -Force -ErrorAction SilentlyContinue }
+    $controlledMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-controlled-descriptor-pointer-probe'
+    if (Test-Path $controlledMarkerPath) { Remove-Item $controlledMarkerPath -Force -ErrorAction SilentlyContinue }
     if (Test-Path $delayedPoisonMarkerPath) { Remove-Item $delayedPoisonMarkerPath -Force -ErrorAction SilentlyContinue }
     if (Test-Path $readProbeMarkerPath) { Remove-Item $readProbeMarkerPath -Force -ErrorAction SilentlyContinue }
     if (Test-Path $forceGcMarkerPath) { Remove-Item $forceGcMarkerPath -Force -ErrorAction SilentlyContinue }

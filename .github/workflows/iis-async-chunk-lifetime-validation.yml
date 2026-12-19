@@ -236,7 +236,7 @@ jobs:
                 if ([int]$Matches[1] -gt 0) { $pending.Add($line) }
               }
               if ($line -match '\[IIS-CHUNK-LIFETIME-OBSERVER\] pending=true') { $observers.Add($line) }
-              if ($line -match 'IIS-POST-RETURN-DESCRIPTOR-POISON branch=stack') { $postReturnPoisonLines.Add($line) }
+              if ($line -match 'IIS-PENDING-STACK-DESCRIPTOR-POISON') { $postReturnPoisonLines.Add($line) }
             }
           }
           $baselineFile = if ($env:RECORD_TTD -eq 'true') { 'ttd-stack-baseline-integrity.txt' } else { 'post-return-stack-baseline-integrity.txt' }

@@ -11,6 +11,7 @@ $normalize = { param([string]$value) $value.Replace($crlf,$lf).Replace([string][
 $basePath = Join-Path $AspNetCoreRoot 'src\Servers\IIS\IIS\src\Core\IO\AsyncWriteOperationBase.cs'
 $operationPath = Join-Path $AspNetCoreRoot 'src\Servers\IIS\IIS\src\Core\IO\AsyncIOOperation.cs'
 $enginePath = Join-Path $AspNetCoreRoot 'src\Servers\IIS\IIS\src\Core\IO\AsyncIOEngine.cs'
+$webSocketWritePath = Join-Path $AspNetCoreRoot 'src\Servers\IIS\IIS\src\Core\IO\WebSocketsAsyncIOEngine.Write.cs'
 $markerPath = Join-Path $AspNetCoreRoot 'src\Servers\IIS\IIS\src\Core\IO\IisManagedTtdMarkers.cs'
 
 $base = [IO.File]::ReadAllText($basePath).Replace($crlf,$lf)
@@ -184,6 +185,34 @@ if (([regex]::Matches($engine,[regex]::Escape($tailAnchor))).Count -ne 1) { thro
 $engine = $engine.Replace($tailAnchor,$tailAnchor + $lf +
 '        IisManagedTtdMarkers.MarkCompletionExit(diagnosticSequence);')
 [IO.File]::WriteAllText($enginePath,$engine,[Text.UTF8Encoding]::new($false))
+
+# WebSocket writes bypass AsyncIOEngine.NotifyCompletion and complete through the
+# unmanaged WriteCallback. Mark the same callback interval there as well.
+$webSocketWrite = [IO.File]::ReadAllText($webSocketWritePath).Replace($crlf,$lf)
+if ($webSocketWrite.Contains('IIS-MANAGED-ONLY-TTD')) { throw 'WebSocket write callback already instrumented.' }
+$webSocketCallbackAnchor = @'
+            NativeMethods.HttpGetCompletionInfo(completionInfo, out var cbBytes, out var hr);
+
+            var continuation = context.Complete(hr, cbBytes);
+            continuation.Invoke();
+'@
+$webSocketCallbackAnchor = & $normalize $webSocketCallbackAnchor
+if (([regex]::Matches($webSocketWrite,[regex]::Escape($webSocketCallbackAnchor.TrimEnd()))).Count -ne 1) {
+    throw 'Expected one WebSocketWriteOperation.WriteCallback completion body.'
+}
+$webSocketCallbackReplacement = @'
+            NativeMethods.HttpGetCompletionInfo(completionInfo, out var cbBytes, out var hr);
+
+            // IIS-MANAGED-ONLY-TTD: bracket the separate WebSocket native completion callback.
+            var diagnosticSequence = context.DiagnosticSequence;
+            IisManagedTtdMarkers.MarkCompletionEntry(diagnosticSequence);
+            var continuation = context.Complete(hr, cbBytes);
+            continuation.Invoke();
+            IisManagedTtdMarkers.MarkCompletionExit(diagnosticSequence);
+'@
+$webSocketCallbackReplacement = & $normalize $webSocketCallbackReplacement
+$webSocketWrite = $webSocketWrite.Replace($webSocketCallbackAnchor.TrimEnd(),$webSocketCallbackReplacement.TrimEnd())
+[IO.File]::WriteAllText($webSocketWritePath,$webSocketWrite,[Text.UTF8Encoding]::new($false))
 
 $markerSource = @'
 // Licensed to the .NET Foundation under one or more agreements.

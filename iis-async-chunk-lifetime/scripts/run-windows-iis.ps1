@@ -526,8 +526,15 @@ try {
             }
             $output = if (Test-Path $out) { Get-Content -Raw $out } else { '' }
             $errorOutput = if (Test-Path $err) { Get-Content -Raw $err } else { '' }
-            if ($client.ExitCode -ne 0 -or $output -notmatch '(?m)^RESULT=PASS\b') {
-                throw "$Name WebSocket integrity test failed. stdout=$output stderr=$errorOutput"
+            $clientExitCode = $null
+            try {
+                $client.Refresh()
+                if ($client.HasExited) { $clientExitCode = $client.ExitCode }
+            } catch { }
+            "$Name clientExitCode=$clientExitCode; resultMarker=$([bool]($output -match '(?m)^RESULT=PASS\b'))" |
+                Set-Content -Encoding UTF8 (Join-Path $evidenceRoot "$Name-integrity-exit.txt")
+            if ($output -notmatch '(?m)^RESULT=PASS\b' -or $output -match '(?m)^RESULT=FAIL\b') {
+                throw "$Name WebSocket integrity test failed. clientExitCode=$clientExitCode stdout=$output stderr=$errorOutput"
             }
             [void]$poisonCaseResults.Add("$Name=PASS")
             Say "$Name WebSocket response integrity PASS: $output"

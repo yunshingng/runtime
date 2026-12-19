@@ -3,7 +3,7 @@ name: IIS async HTTP_DATA_CHUNK lifetime validation (stock ANCM)
 on:
   push:
     branches:
-      - research/iis-async-chunk-behavior-stacktest2-20261219
+      - research/iis-async-chunk-behavior-snapshot-20261219
   workflow_dispatch:
     inputs:
       record_ttd:
@@ -230,7 +230,7 @@ jobs:
                 if ([int]$Matches[1] -ge 8) { $pending.Add($line) }
               }
               if ($line -match '\[IIS-CHUNK-LIFETIME-OBSERVER\] pending=true') { $observers.Add($line) }
-              if ($line -match 'IIS-POST-RETURN-DESCRIPTOR-POISON branch=stack') { $postReturnPoisonLines.Add($line) }
+              if ($line -match 'IIS-POST-RETURN-DESCRIPTOR-POISON branch=stack .*snapshotMatch=true applied=true') { $postReturnPoisonLines.Add($line) }
             }
           }
           $baselineFile = if ($env:RECORD_TTD -eq 'true') { 'ttd-stack-baseline-integrity.txt' } else { 'post-return-stack-baseline-integrity.txt' }

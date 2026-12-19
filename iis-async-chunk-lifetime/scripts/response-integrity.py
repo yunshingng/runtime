@@ -112,7 +112,7 @@ def main():
         p.error("delay-ms must be 0..100")
     if args.mode in ("stream", "buffered-stream") and not (1024 <= args.size <= 1048576 and 1 <= args.iterations <= 1000):
         p.error("stream size/iterations are outside safe test bounds")
-    if args.mode in ("segments", "poison-segments", "structure-poison-segments") and not (17 <= args.segments <= 512 and 4096 <= args.segment_size <= 1048576):
+    if args.mode in ("segments", "poison-segments", "structure-poison-segments") and not (2 <= args.segments <= 512 and 4096 <= args.segment_size <= 1048576):
         p.error("segment count/size are outside safe test bounds")
 
     work = lambda _: verify_one(args.url, args.mode, args.size, args.iterations,

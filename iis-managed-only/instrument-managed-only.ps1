@@ -229,23 +229,21 @@ internal static class IisManagedTtdMarkers
         // bytes at the first managed instruction boundary after InvokeOperation returned.
         // Do this BEFORE logging or other potentially blocking operations so the pending
         // window is not extended until after IIS has already completed the write.
-        var poisonStackRequested = !operation.DiagnosticHeapArray &&
-            File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors");
+        var poisonMarkerPath = @"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors";
+        var poisonMarkerExists = File.Exists(poisonMarkerPath);
+        var poisonStackRequested = !operation.DiagnosticHeapArray && poisonMarkerExists;
+        Console.Error.WriteLine(
+            $"IIS-POST-RETURN-POISON-CHECK sequence={sequence} branch={(operation.DiagnosticHeapArray ? "heap" : "stack")} chunks={chunks} markerExists={poisonMarkerExists.ToString().ToLowerInvariant()} address={Hex(address)}");
         if (poisonStackRequested)
         {
             var descriptorByteCount = checked(chunks * elementSize);
             new Span<byte>((void*)address, descriptorByteCount).Clear();
+            Console.Error.WriteLine(
+                $"IIS-POST-RETURN-DESCRIPTOR-POISON branch=stack sequence={sequence} descriptors={Hex(address)} bytes={descriptorByteCount} stage=after-InvokeOperation-return-before-completion");
         }
 
         Console.Error.WriteLine(
             $"IIS-NATIVE-PENDING-TRACE event=PENDING sequence={sequence} handler=0x0 descriptors={Hex(address)} chunks={chunks} descriptorSize={elementSize} returnMarker={Hex(returnMarker)} postGcMarker={Hex(postGcMarker)} completionEntryMarker={Hex(completionEntryMarker)} completionExitMarker={Hex(completionExitMarker)} tick={Environment.TickCount64} hr=0x00000000");
-
-        if (poisonStackRequested)
-        {
-            var descriptorByteCount = checked(chunks * elementSize);
-            Console.Error.WriteLine(
-                $"IIS-POST-RETURN-DESCRIPTOR-POISON branch=stack sequence={sequence} descriptors={Hex(address)} bytes={descriptorByteCount} stage=after-InvokeOperation-return-before-completion");
-        }
 
         var forceGcRequested = File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-force-descriptor-gc");
         var forcedGcExecuted = false;

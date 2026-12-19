@@ -410,21 +410,11 @@ int main(int argc, char** argv)
                 // after replay, using an independent cursor positioned at this event.
                 pcCursor->SetPosition(event.position);
                 const uint64_t pc = static_cast<uint64_t>(pcCursor->GetProgramCounter());
-                std::string instructionBytes;
-                const auto codeRange = pcCursor->QueryMemoryRange(GuestAddress{pc});
-                if (codeRange.Size > 0 && codeRange.BaseAddress != nullptr)
-                {
-                    auto const* bytes = static_cast<uint8_t const*>(codeRange.BaseAddress);
-                    const size_t byteCount = static_cast<size_t>(std::min<uint64_t>(16, codeRange.Size));
-                    std::ostringstream byteStream;
-                    byteStream << std::hex << std::setfill('0');
-                    for (size_t byteIndex = 0; byteIndex < byteCount; ++byteIndex)
-                    {
-                        if (byteIndex != 0) byteStream << " ";
-                        byteStream << std::setw(2) << static_cast<unsigned>(bytes[byteIndex]);
-                    }
-                    instructionBytes = byteStream.str();
-                }
+                // TTD SDK 0.9.5 exposes a different MemoryRange layout than the
+                // current online sample documentation. Record the exact PC and module
+                // here; instruction bytes can be disassembled later in WinDbg if a
+                // native-read candidate is found.
+                const std::string instructionBytes;
                 const auto module = ModuleForPc(*engine, pc, event.position);
                 const std::wstring moduleName = module;
                 std::string narrowModule;

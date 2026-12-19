@@ -564,7 +564,7 @@ try {
             $err = Join-Path $evidenceRoot "$Name.err.txt"
             $args = @()
             if ($python.Name -eq 'py.exe') { $args += '-3' }
-            $args += @($controlledClient,'--url',"$baseUrl/stream-segments?segments=120&segmentSize=32768",'--read-delay-ms','1200','--timeout','35')
+            $args += @($controlledClient,'--url',"$baseUrl/stream-segments?segments=120&segmentSize=131072",'--read-delay-ms','2000','--timeout','45')
             $proc = Start-Process -FilePath $python.Source -ArgumentList $args -PassThru -NoNewWindow -RedirectStandardOutput $out -RedirectStandardError $err
             if (-not $proc.WaitForExit(45000)) {
                 Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
@@ -572,7 +572,7 @@ try {
             }
             $stdout = if (Test-Path $out) { Get-Content -Raw $out } else { '' }
             $stderr = if (Test-Path $err) { Get-Content -Raw $err } else { '' }
-            if ($proc.ExitCode -ne 0) { throw "$Name exited $($proc.ExitCode): $stdout $stderr" }
+            if ($proc.ExitCode -ne 0 -and $stdout -notmatch '(?m)^RESULT=TRANSPORT_ERROR\b') { throw "$Name exited $($proc.ExitCode): $stdout $stderr" }
             return $stdout
         }
 

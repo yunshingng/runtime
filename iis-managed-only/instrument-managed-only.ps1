@@ -285,16 +285,16 @@ internal static class IisManagedTtdMarkers
         // Let MarkPendingReturn and AsyncIOOperation.Invoke unwind before reusing
         // the dead InvokeOperation stack range from this independent worker thread.
         Thread.Sleep(20);
-        var completionSlots = (int*)CompletionEntryPin.AddrOfPinnedObject().ToPointer();
-        if (Volatile.Read(ref completionSlots[request.Sequence]) == request.Sequence)
-        {
-            Console.Error.WriteLine(
-                $"IIS-POST-RETURN-STACK-DESCRIPTOR-POISON-SKIPPED sequence={request.Sequence} reason=completion-already-entered");
-            return;
-        }
-
         unsafe
         {
+            var completionSlots = (int*)CompletionEntryPin.AddrOfPinnedObject().ToPointer();
+            if (Volatile.Read(ref completionSlots[request.Sequence]) == request.Sequence)
+            {
+                Console.Error.WriteLine(
+                    $"IIS-POST-RETURN-STACK-DESCRIPTOR-POISON-SKIPPED sequence={request.Sequence} reason=completion-already-entered");
+                return;
+            }
+
             new Span<byte>((void*)request.Address, request.ByteCount).Fill(0xA5);
         }
         request.Operation.DiagnosticPoisonApplied = true;

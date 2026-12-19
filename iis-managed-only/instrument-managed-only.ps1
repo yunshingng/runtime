@@ -103,6 +103,8 @@ $heapReplacement = @'
                     DiagnosticChunkCount = chunkCount;
                     DiagnosticDescriptorSize = sizeof(HTTP_DATA_CHUNK);
                     DiagnosticHeapArray = true;
+                    DiagnosticDescriptorSnapshot = new ReadOnlySpan<byte>((void*)pDataChunks, checked(chunkCount * sizeof(HTTP_DATA_CHUNK))).ToArray();
+                    DiagnosticControlledPointerProbeRequested = System.IO.File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-controlled-descriptor-pointer-probe");
                     DiagnosticSequence = System.Threading.Interlocked.Increment(ref IisManagedTtdMarkers.Sequence);
                 }
             }
@@ -197,8 +199,7 @@ $invokeReplacement = @'
             // repoint the expired descriptors at a pinned benign marker buffer.
             // If IIS consumes pDataChunks after return, the marker appears in the
             // loopback response. This is diagnostic only; it is not an RCE payload.
-            if (writeOperation.DiagnosticControlledPointerProbeRequested &&
-                !writeOperation.DiagnosticHeapArray)
+            if (writeOperation.DiagnosticControlledPointerProbeRequested)
             {
                 unsafe
                 {
@@ -208,18 +209,49 @@ $invokeReplacement = @'
                     }
 
                     var descriptorBytes = (byte*)writeOperation.DiagnosticDescriptorAddress;
+                    var descriptorByteCount = checked(writeOperation.DiagnosticChunkCount * writeOperation.DiagnosticDescriptorSize);
+                    var snapshot = writeOperation.DiagnosticDescriptorSnapshot;
+                    var snapshotMatched = snapshot is not null && snapshot.Length == descriptorByteCount;
+                    if (snapshotMatched)
+                    {
+                        for (var byteIndex = 0; byteIndex < descriptorByteCount; byteIndex++)
+                        {
+                            if (descriptorBytes[byteIndex] != snapshot![byteIndex])
+                            {
+                                snapshotMatched = false;
+                                break;
+                            }
+                        }
+                    }
+
+                    var layoutValid = snapshotMatched;
+                    if (layoutValid)
+                    {
+                        for (var index = 0; index < writeOperation.DiagnosticChunkCount; index++)
+                        {
+                            var chunk = descriptorBytes + index * writeOperation.DiagnosticDescriptorSize;
+                            if (*(int*)chunk != 0 || *(uint*)(chunk + 16) == 0)
+                            {
+                                layoutValid = false;
+                                break;
+                            }
+                        }
+                    }
+
                     var markerAddress = IisManagedTtdMarkers.ControlledPayloadAddress;
                     var markerLength = IisManagedTtdMarkers.ControlledPayloadLength;
-                    for (var index = 0; index < writeOperation.DiagnosticChunkCount; index++)
+                    if (layoutValid)
                     {
-                        var chunk = descriptorBytes + index * writeOperation.DiagnosticDescriptorSize;
-                        *(int*)chunk = 0; // HttpDataChunkFromMemory
-                        *(nint*)(chunk + 8) = markerAddress;
-                        *(uint*)(chunk + 16) = markerLength;
+                        for (var index = 0; index < writeOperation.DiagnosticChunkCount; index++)
+                        {
+                            var chunk = descriptorBytes + index * writeOperation.DiagnosticDescriptorSize;
+                            *(nint*)(chunk + 8) = markerAddress;
+                            *(uint*)(chunk + 16) = markerLength;
+                        }
                     }
 
                     System.Console.Error.WriteLine(
-                        $"IIS-CONTROLLED-POINTER-PROBE sequence={writeOperation.DiagnosticSequence} descriptors=0x{unchecked((ulong)writeOperation.DiagnosticDescriptorAddress):X} chunks={writeOperation.DiagnosticChunkCount} descriptorSize={writeOperation.DiagnosticDescriptorSize} marker=0x{unchecked((ulong)markerAddress):X} markerBytes={markerLength} stage=after-InvokeOperation-return-in-caller-before-completion");
+                        $"IIS-CONTROLLED-POINTER-PROBE branch={(writeOperation.DiagnosticHeapArray ? "heap" : "stack")} sequence={writeOperation.DiagnosticSequence} descriptors=0x{unchecked((ulong)writeOperation.DiagnosticDescriptorAddress):X} chunks={writeOperation.DiagnosticChunkCount} descriptorSize={writeOperation.DiagnosticDescriptorSize} snapshotMatch={snapshotMatched.ToString().ToLowerInvariant()} layoutValid={layoutValid.ToString().ToLowerInvariant()} applied={layoutValid.ToString().ToLowerInvariant()} marker=0x{unchecked((ulong)markerAddress):X} markerBytes={markerLength} stage=after-InvokeOperation-return-in-caller-before-completion");
                 }
             }
 

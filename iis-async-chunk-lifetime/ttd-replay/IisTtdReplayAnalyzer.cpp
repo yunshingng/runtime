@@ -132,10 +132,10 @@ static bool __fastcall MemoryWatchpointCallback(
         event.size = result.Size;
         event.access = result.AccessType;
         event.position = thread->GetPosition();
-        // ThreadId is the cursor-addressable numeric thread identifier.
-        // UniqueId is a separate stable trace identifier and must not be passed
-        // to GetProgramCounter/GetCrossPlatformContext(ThreadId).
-        event.threadId = static_cast<uint32_t>(threadInfo.ThreadId);
+        // Record the stable TTD thread identifier for evidence correlation only.
+        // The cursor is positioned at the watchpoint instruction before its default
+        // PC/register context is queried below.
+        event.threadId = static_cast<uint32_t>(threadInfo.UniqueId);
         event.uniqueThreadId = static_cast<uint64_t>(threadInfo.UniqueId);
         std::lock_guard<std::mutex> lock(context->mutex);
         context->events.push_back(event);

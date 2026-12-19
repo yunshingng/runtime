@@ -391,14 +391,19 @@ jobs:
             $_.branch -eq 'heap' -and
             $_.sequence -in $heapInvalidatedSequences -and
             $_.module -match $nativePattern -and
-            $_.pc -match '^0x[0-9a-fA-F]+
+            $_.pc -match '^0x[0-9a-fA-F]+$'
+          })
           $candidateCount = $stackNativeReads.Count + $heapNativeReads.Count
           $webSocketPendingRecords = @(Get-Content -LiteralPath (Join-Path $evidence 'websocket-pending.log'))
           $webSocketRows = @($rows | Where-Object { $_.operation_type -match 'WebSocketWriteOperation' })
           $webSocketReads = @($webSocketRows | Where-Object { $_.access -eq 'READ' })
           $webSocketReadsBeforeCallbackEntry = @($webSocketReads | Where-Object { $_.phase -in @('AFTER_RETURN_BEFORE_POST_GC','AFTER_POST_GC_BEFORE_CALLBACK') })
           $webSocketReadsInCallback = @($webSocketReads | Where-Object { $_.phase -eq 'IN_CALLBACK' })
-          $webSocketNativeReads = @($webSocketReads | Where-Object { $_.module -match $nativePattern -and $_.pc -match '^0x[0-9a-fA-F]+
+          $webSocketNativeReads = @($webSocketReads | Where-Object { $_.module -match $nativePattern -and $_.pc -match '^0x[0-9a-fA-F]+$' })
+          $webSocketAncmReads = @($webSocketReads | Where-Object { $_.module -match 'aspnetcorev2_inprocess' -and $_.pc -match '^0x[0-9a-fA-F]+$' })
+          $moduleSummary = @($rows | Group-Object operation_type,module,phase,access | ForEach-Object {
+            [ordered]@{ operationType=$_.Group[0].operation_type; module=$_.Group[0].module; phase=$_.Group[0].phase; access=$_.Group[0].access; count=$_.Count }
+          })
           $summary = [ordered]@{
             runtime = $env:RUNTIME_VERSION
             nativeAncmSha256 = $env:STOCK_ANCM_SHA256

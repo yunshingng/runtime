@@ -342,7 +342,7 @@ int main(int argc, char** argv)
 
         std::ofstream output(outputPath, std::ios::out | std::ios::trunc);
         if (!output) throw std::runtime_error("Cannot create output CSV: " + outputPath);
-        output << "sequence,branch,chunks,return_sequence,return_step,post_gc_sequence,post_gc_step,completion_entry_sequence,completion_entry_step,completion_exit_sequence,completion_exit_step,access_sequence,access_step,address,size,access,phase,pc,instruction_bytes,thread_id,module\n";
+        output << "sequence,branch,chunks,return_sequence,return_step,post_gc_sequence,post_gc_step,completion_entry_sequence,completion_entry_step,completion_exit_sequence,completion_exit_step,access_sequence,access_step,address,size,access,phase,pc,instruction_bytes,stack_pointer,frame_pointer,stack_snapshot,thread_id,module\n";
         UniqueCursor pcCursor{ engine->NewCursor() };
         if (!pcCursor) throw std::runtime_error("Failed to create TTD cursor for instruction attribution.");
 
@@ -410,11 +410,9 @@ int main(int argc, char** argv)
                 // after replay, using an independent cursor positioned at this event.
                 pcCursor->SetPosition(event.position);
                 const uint64_t pc = static_cast<uint64_t>(pcCursor->GetProgramCounter());
-                // TTD SDK 0.9.5 exposes a different MemoryRange layout than the
-                // current online sample documentation. Record the exact PC and module
-                // here; instruction bytes can be disassembled later in WinDbg if a
-                // native-read candidate is found.
-                const std::string instructionBytes;
+                // Capture instruction bytes and the current native stack around a
+                // candidate read. This lets us distinguish a native caller from later
+                // stack-address reuse by unrelated diagnostic/runtime frames.
                 const auto module = ModuleForPc(*engine, pc, event.position);
                 const std::wstring moduleName = module;
                 std::string narrowModule;
@@ -426,6 +424,48 @@ int main(int argc, char** argv)
                 }
                 std::transform(narrowModule.begin(), narrowModule.end(), narrowModule.begin(),
                     [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+
+                std::string instructionBytes;
+                std::string stackSnapshot;
+                uint64_t stackPointer = 0;
+                uint64_t framePointer = 0;
+                if (event.access == DataAccessType::Read &&
+                    (narrowModule.find("ntdll") != std::string::npos ||
+                     narrowModule.find("kernelbase") != std::string::npos ||
+                     narrowModule.find("kernel32") != std::string::npos ||
+                     narrowModule.find("aspnetcorev2") != std::string::npos ||
+                     narrowModule.find("iiscore") != std::string::npos ||
+                     narrowModule.find("w3core") != std::string::npos))
+                {
+                    uint8_t code[16]{};
+                    auto codeResult = pcCursor->QueryMemoryBuffer(GuestAddress{pc}, BufferView{code, sizeof(code)});
+                    (void)codeResult;
+                    std::ostringstream codeStream;
+                    codeStream << std::hex << std::setfill('0');
+                    for (size_t i = 0; i < sizeof(code); ++i)
+                    {
+                        if (i) codeStream << " ";
+                        codeStream << std::setw(2) << static_cast<unsigned>(code[i]);
+                    }
+                    instructionBytes = codeStream.str();
+
+                    stackPointer = static_cast<uint64_t>(pcCursor->GetStackPointer());
+                    framePointer = static_cast<uint64_t>(pcCursor->GetFramePointer());
+                    if (stackPointer != 0)
+                    {
+                        uint8_t stack[64]{};
+                        auto stackResult = pcCursor->QueryMemoryBuffer(GuestAddress{stackPointer}, BufferView{stack, sizeof(stack)});
+                        (void)stackResult;
+                        std::ostringstream stackStream;
+                        stackStream << std::hex << std::setfill('0');
+                        for (size_t i = 0; i < sizeof(stack); ++i)
+                        {
+                            if (i) stackStream << " ";
+                            stackStream << std::setw(2) << static_cast<unsigned>(stack[i]);
+                        }
+                        stackSnapshot = stackStream.str();
+                    }
+                }
 
                 const char* phase = event.position < op.postGcPosition
                     ? "AFTER_RETURN_BEFORE_POST_GC"
@@ -444,6 +484,9 @@ int main(int argc, char** argv)
                        << event.size << "," << AccessName(event.access) << "," << phase << ","
                        << "0x" << std::hex << pc << std::dec << ","
                        << "\"" << instructionBytes << "\","
+                       << "0x" << std::hex << stackPointer << std::dec << ","
+                       << "0x" << std::hex << framePointer << std::dec << ","
+                       << "\"" << stackSnapshot << "\","
                        << event.threadId << "," << narrowModule << "\n";
 
                 ++totalDescriptorAccesses;

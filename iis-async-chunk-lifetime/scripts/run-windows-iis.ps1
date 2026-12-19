@@ -11,6 +11,7 @@ param(
     [string]$NativeBridgeDiagnosticPath = '',
     [switch]$PoisonPendingDescriptors,
     [switch]$DelayedPoisonPendingDescriptors,
+    [switch]$PostReturnStackDescriptorPoison,
     [string]$TtdExecutablePath = '',
     [string]$TtdTracePath = '',
     [ValidatePattern('^[a-z0-9-]+$')][string]$EvidenceName = 'instrumented'
@@ -67,6 +68,9 @@ if ($DelayedPoisonPendingDescriptors -and ($UseStockAssembly -or -not $NativeBri
 }
 if ($PoisonPendingDescriptors -and $DelayedPoisonPendingDescriptors) {
     throw 'Immediate and delayed descriptor poison modes are mutually exclusive.'
+}
+if ($PostReturnStackDescriptorPoison -and ($UseStockAssembly -or $DelayedPoisonPendingDescriptors -or $PoisonPendingDescriptors -or $TtdTracePath)) {
+    throw 'Post-return stack descriptor poison mode requires managed instrumentation and must run without the TTD recorder.'
 }
 
 try {
@@ -472,6 +476,24 @@ try {
         # the captured snapshot, avoiding writes into unrelated reused stack/heap objects.
         Run-IntegrityCase 'delayed-structure-poison-stack-descriptor' '/stream-segments?segments=19&segmentSize=1048576' 'structure-poison-segments' 1 65536 128 19 1048576
         Run-IntegrityCase 'delayed-structure-poison-heap-descriptor' '/stream-segments?segments=243&segmentSize=65536' 'structure-poison-segments' 1 65536 128 243 65536
+    } elseif ($PostReturnStackDescriptorPoison) {
+        # Runtime behavior proof independent of TTD: compare a clean response to one
+        # whose stack descriptors are cleared after InvokeOperation returns.
+        $stage = 'post-return-poison-baseline'
+        Say "STAGE=$stage"
+        Run-IntegrityCase 'post-return-stack-baseline' '/stream-segments?segments=19&segmentSize=1048576' 'segments' 1 65536 128 19 1048576
+        $postReturnStackPoisonMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors'
+        'Clear expired stack descriptor bytes after managed return.' | Set-Content -Encoding UTF8 $postReturnStackPoisonMarkerPath
+        try {
+            $stage = 'post-return-poison-stack-request'
+            Say "STAGE=$stage"
+            Run-IntegrityCase 'ttd-stack-post-return-descriptor-poison' '/stream-segments?segments=19&segmentSize=1048576' 'segments' 1 65536 128 19 1048576
+        } finally {
+            Remove-Item $postReturnStackPoisonMarkerPath -Force -ErrorAction SilentlyContinue
+        }
+        $stage = 'post-return-poison-heap-control'
+        Say "STAGE=$stage"
+        Run-IntegrityCase 'post-return-heap-natural-control' '/stream-segments?segments=243&segmentSize=65536' 'segments' 1 65536 128 243 65536
     } elseif ($TtdTracePath) {
         # Establish a clean response baseline against the stock ANCM before poisoning.
         $stage = 'run-stack-baseline'

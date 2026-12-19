@@ -387,8 +387,9 @@ try {
         $err = Join-Path $evidenceRoot "$Name-integrity.err.txt"
         $integrityArgs = @()
         if ($python.Name -eq 'py.exe') { $integrityArgs += '-3' }
+        $integrityDelayMs = if ($TtdTracePath) { 100 } else { 10 }
         $integrityArgs += @($clientScript,'--url',"$baseUrl$Path",'--mode',$Mode,
-            '--clients',"$Clients",'--delay-ms','10','--receive-buffer','32768')
+            '--clients',"$Clients",'--delay-ms',"$integrityDelayMs",'--receive-buffer','32768')
         if ($Mode -eq 'stream' -or $Mode -eq 'buffered-stream') {
             $integrityArgs += @('--size',"$Size",'--iterations',"$Iterations")
         } else {
@@ -409,7 +410,8 @@ try {
 
         # Keep slow readers active while the app performs concurrent allocation pressure.
         $client = Start-Process -FilePath $python.Source -ArgumentList $integrityArgs -PassThru -NoNewWindow -RedirectStandardOutput $out -RedirectStandardError $err
-        Start-Sleep -Seconds 2
+        $clientStartupCheckMs = if ($TtdTracePath) { 250 } else { 2000 }
+        Start-Sleep -Milliseconds $clientStartupCheckMs
         if ($client.HasExited) {
             $client.Refresh()
             $earlyOutput = if (Test-Path $out) { Get-Content -Raw $out } else { '' }
@@ -538,7 +540,7 @@ try {
         # Establish a clean response baseline against the stock ANCM before poisoning.
         $stage = 'run-stack-baseline'
         Say "STAGE=$stage"
-        Run-IntegrityCase 'ttd-stack-baseline' '/stream-segments?segments=120&segmentSize=32768' 'segments' 1 65536 128 120 32768
+        Run-IntegrityCase 'ttd-stack-baseline' '/stream-segments?segments=120&segmentSize=4096' 'segments' 1 65536 128 120 4096
         # Clear only expired stack descriptor bytes after InvokeOperation has returned.
         $postReturnStackPoisonMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors'
         'Clear expired stack descriptor bytes after managed return.' | Set-Content -Encoding UTF8 $postReturnStackPoisonMarkerPath
@@ -549,14 +551,14 @@ try {
         try {
             $stage = 'run-post-return-stack-poison'
             Say "STAGE=$stage"
-            Run-IntegrityCase 'ttd-stack-post-return-descriptor-poison' '/stream-segments?segments=120&segmentSize=32768' 'segments' 1 65536 128 120 32768
+            Run-IntegrityCase 'ttd-stack-post-return-descriptor-poison' '/stream-segments?segments=120&segmentSize=4096' 'segments' 1 65536 128 120 4096
         } finally {
             Remove-Item $postReturnStackPoisonMarkerPath -Force -ErrorAction SilentlyContinue
         }
         # Compare the heap descriptor path without intentional mutation.
         $stage = 'run-heap-natural-control'
         Say "STAGE=$stage"
-        Run-IntegrityCase 'ttd-heap-natural-request' '/stream-segments?segments=243&segmentSize=65536' 'segments' 1 65536 128 243 65536
+        Run-IntegrityCase 'ttd-heap-natural-request' '/stream-segments?segments=243&segmentSize=4096' 'segments' 1 65536 128 243 4096
     } else {
         try { Run-PressureCase 'stackalloc' '/stream-segments?segments=120&segmentSize=32768' 8 }
         catch { [void]$caseFailures.Add("instrumented-stack-pressure: $($_.Exception.Message)"); Write-Warning $caseFailures[$caseFailures.Count - 1] }

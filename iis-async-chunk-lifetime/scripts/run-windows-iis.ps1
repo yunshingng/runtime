@@ -21,7 +21,7 @@ Set-StrictMode -Version Latest
 if ($env:OS -ne 'Windows_NT') { throw 'Windows is required.' }
 $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Administrator rights required.' }
-Import-Module WebAdministration -ErrorAction Stop
+Import-Module WebAdministration -SkipEditionCheck -ErrorAction Stop
 
 function Say([string]$Message) { Write-Host "[IIS-LIFETIME-RUNNER] $Message" }
 

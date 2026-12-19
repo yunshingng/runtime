@@ -21,7 +21,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: iis-managed-only-controlled-pointer-v2-${{ github.ref }}
+  group: iis-managed-only-controlled-pointer-v3-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:

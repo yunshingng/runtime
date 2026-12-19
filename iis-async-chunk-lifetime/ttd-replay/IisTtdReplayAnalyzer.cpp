@@ -53,6 +53,7 @@ struct MemoryEvent
     DataAccessType access = DataAccessType::Read;
     Position position = Position::Invalid;
     uint32_t threadId = 0;
+    uint64_t uniqueThreadId = 0;
 };
 
 struct ReplayContext
@@ -131,7 +132,11 @@ static bool __fastcall MemoryWatchpointCallback(
         event.size = result.Size;
         event.access = result.AccessType;
         event.position = thread->GetPosition();
-        event.threadId = static_cast<uint32_t>(threadInfo.UniqueId);
+        // ThreadId is the cursor-addressable numeric thread identifier.
+        // UniqueId is a separate stable trace identifier and must not be passed
+        // to GetProgramCounter/GetCrossPlatformContext(ThreadId).
+        event.threadId = static_cast<uint32_t>(threadInfo.ThreadId);
+        event.uniqueThreadId = static_cast<uint64_t>(threadInfo.UniqueId);
         std::lock_guard<std::mutex> lock(context->mutex);
         context->events.push_back(event);
     }
@@ -345,7 +350,7 @@ int main(int argc, char** argv)
 
         std::ofstream output(outputPath, std::ios::out | std::ios::trunc);
         if (!output) throw std::runtime_error("Cannot create output CSV: " + outputPath);
-        output << "sequence,branch,chunks,return_sequence,return_step,post_gc_sequence,post_gc_step,completion_entry_sequence,completion_entry_step,completion_exit_sequence,completion_exit_step,access_sequence,access_step,address,size,access,phase,pc,instruction_bytes,rax,rbx,rcx,rdx,rsi,rdi,r8,r9,rsp,rbp,thread_id,module\n";
+        output << "sequence,branch,chunks,return_sequence,return_step,post_gc_sequence,post_gc_step,completion_entry_sequence,completion_entry_step,completion_exit_sequence,completion_exit_step,access_sequence,access_step,address,size,access,phase,pc,instruction_bytes,rax,rbx,rcx,rdx,rsi,rdi,r8,r9,rsp,rbp,thread_id,unique_thread_id,module\n";
         UniqueCursor pcCursor{ engine->NewCursor() };
         if (!pcCursor) throw std::runtime_error("Failed to create TTD cursor for instruction attribution.");
 
@@ -483,7 +488,7 @@ int main(int argc, char** argv)
                        << "0x" << std::hex << regRax << ",0x" << regRbx << ",0x" << regRcx << ",0x" << regRdx << ","
                        << "0x" << regRsi << ",0x" << regRdi << ",0x" << regR8 << ",0x" << regR9 << ","
                        << "0x" << regRsp << ",0x" << regRbp << std::dec << ","
-                       << event.threadId << "," << narrowModule << "\n";
+                       << event.threadId << "," << event.uniqueThreadId << "," << narrowModule << "\n";
 
                 ++totalDescriptorAccesses;
                 const bool isRead = event.access == DataAccessType::Read;

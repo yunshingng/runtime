@@ -516,9 +516,9 @@ try {
 
             $out = Join-Path $evidenceRoot "$Name-integrity.txt"
             $err = Join-Path $evidenceRoot "$Name-integrity.err.txt"
-            $args = @($wsClient,'--url',$url,'--expected-bytes',"$expectedBytes",'--expected-fill','W','--delay-before-read','3','--receive-buffer','16384')
-            if ($python.Name -eq 'py.exe') { $args = @('-3') + $args }
-            $client = Start-Process -FilePath $python.Source -ArgumentList $args -PassThru -NoNewWindow -RedirectStandardOutput $out -RedirectStandardError $err
+            $clientArgs = @($wsClient,'--url',$url,'--expected-bytes',"$expectedBytes",'--expected-fill','W','--delay-before-read','3','--receive-buffer','16384')
+            if ($python.Name -eq 'py.exe') { $clientArgs = @('-3') + $clientArgs }
+            $client = Start-Process -FilePath $python.Source -ArgumentList $clientArgs -PassThru -NoNewWindow -RedirectStandardOutput $out -RedirectStandardError $err
             $timeout = if ($TtdTracePath) { 600000 } else { 180000 }
             if (-not $client.WaitForExit($timeout)) {
                 Stop-Process -Id $client.Id -Force -ErrorAction SilentlyContinue

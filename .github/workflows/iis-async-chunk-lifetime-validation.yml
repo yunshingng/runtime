@@ -233,7 +233,8 @@ jobs:
               if ($line -match 'IIS-POST-RETURN-DESCRIPTOR-POISON branch=stack') { $postReturnPoisonLines.Add($line) }
             }
           }
-          $baselinePath = Join-Path $evidenceRoot 'ttd-stack-baseline-integrity.txt'
+          $baselineFile = if ($env:RECORD_TTD -eq 'true') { 'ttd-stack-baseline-integrity.txt' } else { 'post-return-stack-baseline-integrity.txt' }
+          $baselinePath = Join-Path $evidenceRoot $baselineFile
           $poisonPath = Join-Path $evidenceRoot 'ttd-stack-post-return-descriptor-poison-integrity.txt'
           if (-not (Test-Path $baselinePath)) { throw 'Stack baseline response evidence missing.' }
           if (-not (Test-Path $poisonPath)) { throw 'Post-return descriptor poison response evidence missing.' }
@@ -295,6 +296,7 @@ jobs:
               $sequence = $poisonMatch.Groups[1].Value
               $pendingLine = @($pending | Where-Object { $_ -match "sequence=$sequence(\s|$)" } | Select-Object -First 1)
               if ($pendingLine.Count -eq 0) { continue }
+              if (-not $observerBySequence.ContainsKey($sequence)) { continue }
               $observerLine = $observerBySequence[$sequence]
               $chunksMatch = [regex]::Match($pendingLine[0], 'chunks=(\d+)')
               if ($observerLine -match 'branch=stack' -and $chunksMatch.Success -and [int]$chunksMatch.Groups[1].Value -lt 128) {

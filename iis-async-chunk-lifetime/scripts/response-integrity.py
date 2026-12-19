@@ -30,7 +30,7 @@ def verify_one(url, mode, size, iterations, segments, segment_size, delay_ms, re
         raise ValueError("target must resolve only to loopback")
 
     expected_length, expected_pattern = make_expected(mode, size, iterations, segments, segment_size)
-    conn = http.client.HTTPConnection(host, port, timeout=90)
+    conn = http.client.HTTPConnection(host, port, timeout=45)
     received = 0
     digest = hashlib.sha256()
     poison_bytes = 0

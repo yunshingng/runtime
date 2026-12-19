@@ -212,18 +212,18 @@ jobs:
           $paramsJson = (ConvertTo-Json -InputObject $runParams -Depth 5 -Compress).Replace("'", "''")
           $targetScript = (Join-Path $lab 'scripts\run-windows-iis.ps1').Replace("'", "''")
           $runnerScript = @"
-$ErrorActionPreference = 'Stop'
-$parameterObject = ConvertFrom-Json '$paramsJson'
-$namedParameters = @{}
-foreach ($property in $parameterObject.PSObject.Properties) { $namedParameters[$property.Name] = $property.Value }
-try {
-    & '$targetScript' @namedParameters
-    exit 0
-} catch {
-    [Console]::Error.WriteLine($_.Exception.ToString())
-    exit 1
-}
-"@
+          $ErrorActionPreference = 'Stop'
+          $parameterObject = ConvertFrom-Json '$paramsJson'
+          $namedParameters = @{}
+          foreach ($property in $parameterObject.PSObject.Properties) { $namedParameters[$property.Name] = $property.Value }
+          try {
+              & '$targetScript' @namedParameters
+              exit 0
+          } catch {
+              [Console]::Error.WriteLine($_.Exception.ToString())
+              exit 1
+          }
+          "@
           [IO.File]::WriteAllText($runnerScriptPath, $runnerScript, [Text.Encoding]::Unicode)
           $runnerStdout = Join-Path $env:RUNNER_TEMP 'run-iis-windows-powershell.stdout.txt'
           $runnerStderr = Join-Path $env:RUNNER_TEMP 'run-iis-windows-powershell.stderr.txt'

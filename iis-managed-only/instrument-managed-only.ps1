@@ -217,8 +217,6 @@ $markerSource = @'
 
 using System.Runtime.InteropServices;
 using System.Runtime.CompilerServices;
-using System.Collections.Concurrent;
-using System.Threading;
 using Windows.Win32.Networking.HttpServer;
 
 namespace Microsoft.AspNetCore.Server.IIS.Core.IO;
@@ -240,7 +238,7 @@ internal static class IisManagedTtdMarkers
     private static readonly GCHandle CompletionExitPin = GCHandle.Alloc(CompletionExitMarkers, GCHandleType.Pinned);
 
     private static int _sequence;
-    private static readonly ConcurrentDictionary<int, StackPoisonRequest> PendingPoisonRequests = new();
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<int, StackPoisonRequest> PendingPoisonRequests = new();
 
 #pragma warning disable CA2255 // Test-only module initializer for diagnostic marker initialization.
     [ModuleInitializer]
@@ -293,7 +291,7 @@ internal static class IisManagedTtdMarkers
         {
             throw new InvalidOperationException("Post-return poison sequence was already queued.");
         }
-        if (!ThreadPool.UnsafeQueueUserWorkItem(PoisonExpiredStackWorker, request, preferLocal: false))
+        if (!System.Threading.ThreadPool.UnsafeQueueUserWorkItem(PoisonExpiredStackWorker, request, preferLocal: false))
         {
             PendingPoisonRequests.TryRemove(request.Sequence, out _);
             throw new InvalidOperationException("Could not queue the post-return stack poison worker.");
@@ -306,13 +304,13 @@ internal static class IisManagedTtdMarkers
     {
         // Let MarkPendingReturn and AsyncIOOperation.Invoke unwind before reusing
         // the dead InvokeOperation stack range from this independent worker thread.
-        Thread.Sleep(20);
+        System.Threading.Thread.Sleep(20);
         lock (request.Gate)
         {
             unsafe
             {
                 var completionSlots = (int*)CompletionEntryPin.AddrOfPinnedObject().ToPointer();
-                if (Volatile.Read(ref completionSlots[request.Sequence]) == request.Sequence)
+                if (System.Threading.Volatile.Read(ref completionSlots[request.Sequence]) == request.Sequence)
                 {
                     Console.Error.WriteLine(
                         $"IIS-POST-RETURN-STACK-DESCRIPTOR-POISON-SKIPPED sequence={request.Sequence} reason=completion-already-entered");

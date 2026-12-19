@@ -186,16 +186,26 @@ jobs:
           New-Item -ItemType Directory -Force -Path $evidenceRoot,$markerRoot | Out-Null
           Set-Content -LiteralPath (Join-Path $markerRoot 'enable-force-descriptor-gc') -Value 'Force compacting GC after every captured pending write.'
           $trace = Join-Path $env:RUNNER_TEMP 'iis-stock-ancm-managed-only.run'
-          $runArgs = @('-LabRoot',$lab,'-AspNetCoreRoot',$env:ASPNETCORE_SOURCE,'-RuntimeVersion',$env:RUNTIME_VERSION,'-TargetFramework',$env:TARGET_FRAMEWORK,'-Port','8086','-ClientSeconds','30','-EvidenceName','managed-only-ttd')
+          # Hashtable splatting preserves named parameters; array splatting is positional in PowerShell.
+          $runParams = @{
+            LabRoot = $lab
+            AspNetCoreRoot = $env:ASPNETCORE_SOURCE
+            RuntimeVersion = $env:RUNTIME_VERSION
+            TargetFramework = $env:TARGET_FRAMEWORK
+            Port = 8086
+            ClientSeconds = 30
+            EvidenceName = 'managed-only-ttd'
+          }
           if ($env:RECORD_TTD -eq 'true') {
-            $runArgs += @('-TtdExecutablePath',$env:TTD_PATH,'-TtdTracePath',$trace)
+            $runParams.TtdExecutablePath = $env:TTD_PATH
+            $runParams.TtdTracePath = $trace
           } else {
-            $runArgs += '-PostReturnStackDescriptorPoison'
+            $runParams.PostReturnStackDescriptorPoison = $true
           }
 
           $harnessFailure = $null
           try {
-            & (Join-Path $lab 'scripts\run-windows-iis.ps1') @runArgs
+            & (Join-Path $lab 'scripts\run-windows-iis.ps1') @runParams
           } catch {
             $harnessFailure = $_.Exception.Message
             $harnessFailure | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'iis-harness-failure.txt')

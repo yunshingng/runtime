@@ -3,7 +3,7 @@ name: IIS async HTTP_DATA_CHUNK lifetime validation (stock ANCM)
 on:
   push:
     branches:
-      - research/iis-async-chunk-behavior-net10-20261219
+      - research/iis-async-chunk-behavior-ps51-net10-20261219
   workflow_dispatch:
     inputs:
       record_ttd:

@@ -16,7 +16,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: iis-managed-only-behavior-proof-v5-${{ github.ref }}
+  group: iis-managed-only-behavior-proof-v6-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -267,7 +267,7 @@ jobs:
               if ($line -match 'IIS-NATIVE-PENDING-TRACE event=PENDING' -and $line -match 'chunks=(\d+)') {
                 if ([int]$Matches[1] -ge 8) { $pending.Add($line) }
               }
-              if ($line -match '\[IIS-CHUNK-LIFETIME-OBSERVER\] pending=true') { $observers.Add($line) }
+              if ($line -match '\[IIS-CHUNK-LIFETIME-OBSERVER\]' -and $line -match 'pending=true') { $observers.Add($line) }
               if ($line -match 'IIS-POST-RETURN-DESCRIPTOR-POISON branch=stack .*snapshotMatch=true applied=true') { $postReturnPoisonLines.Add($line) }
             }
           }

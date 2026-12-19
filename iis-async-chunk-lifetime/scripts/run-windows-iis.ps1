@@ -833,6 +833,14 @@ finally {
             try { Wait-Process -Id $workerPid -Timeout 20 -ErrorAction SilentlyContinue } catch {}
         }
     }
+    $diagnosticLogPath = Join-Path $logs 'iis-lifetime-diagnostics.log'
+    if (Test-Path -LiteralPath $diagnosticLogPath -PathType Leaf) {
+        Copy-Item -LiteralPath $diagnosticLogPath -Destination (Join-Path $evidenceRoot 'iis-lifetime-diagnostics.log') -Force
+        Say "Copied managed lifetime diagnostics; bytes=$((Get-Item -LiteralPath $diagnosticLogPath).Length)"
+    } else {
+        Say 'No managed lifetime diagnostic file was produced.'
+    }
+
     if ($ttdProcess) {
         if (-not $ttdProcess.WaitForExit(180000)) {
             Stop-Process -Id $ttdProcess.Id -Force -ErrorAction SilentlyContinue

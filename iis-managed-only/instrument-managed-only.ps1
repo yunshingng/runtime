@@ -238,7 +238,7 @@ internal static class IisManagedTtdMarkers
         }
 
         Console.Error.WriteLine(
-            $"IIS-NATIVE-PENDING-TRACE event=PENDING sequence={sequence} handler=0x0 descriptors={Hex(address)} chunks={chunks} descriptorSize={elementSize} returnMarker={Hex(returnMarker)} postGcMarker={Hex(postGcMarker)} completionEntryMarker={Hex(completionEntryMarker)} completionExitMarker={Hex(completionExitMarker)} tick={Environment.TickCount64} hr=0x00000000");
+            $"IIS-NATIVE-PENDING-TRACE event=PENDING sequence={sequence} handler=0x0 descriptors={Hex(address)} chunks={chunks} descriptorSize={elementSize} poisonRequested={poisonStackRequested.ToString().ToLowerInvariant()} returnMarker={Hex(returnMarker)} postGcMarker={Hex(postGcMarker)} completionEntryMarker={Hex(completionEntryMarker)} completionExitMarker={Hex(completionExitMarker)} tick={Environment.TickCount64} hr=0x00000000");
 
         if (poisonStackRequested)
         {

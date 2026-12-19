@@ -307,7 +307,7 @@ try {
         if (Test-Path $TtdTracePath) { Remove-Item $TtdTracePath -Force }
         $ttdStdout = Join-Path $evidenceRoot 'ttd-recorder.out.txt'
         $ttdStderr = Join-Path $evidenceRoot 'ttd-recorder.err.txt'
-        $ttdArgs = @('-noUI','-accepteula','-ring','-maxFile','2048','-attach',"$workerPid",'-out',$TtdTracePath)
+        $ttdArgs = @('-noUI','-accepteula','-ring','-maxFile','1024','-attach',"$workerPid",'-out',$TtdTracePath)
         $ttdProcess = Start-Process -FilePath $TtdExecutablePath -ArgumentList $ttdArgs -PassThru -WindowStyle Hidden -RedirectStandardOutput $ttdStdout -RedirectStandardError $ttdStderr
         Start-Sleep -Seconds 5
         if ($ttdProcess.HasExited) { throw "TTD recorder exited during attach: $($ttdProcess.ExitCode); $(Get-Content $ttdStderr -Raw -ErrorAction SilentlyContinue)" }

@@ -395,8 +395,11 @@ try {
         Start-Sleep -Seconds 2
         if ($client.HasExited) { throw "$Name response client exited early: $(Get-Content $err -Raw)" }
 
-        if (-not $DelayedPoisonPendingDescriptors) {
-            # Run a GC pressure window during the in-flight response for non-delayed tests.
+        if (-not $DelayedPoisonPendingDescriptors -and $Name -notlike 'post-return-*') {
+            # For the focused post-return lifetime matrix, keep only the target HTTP request
+            # active so every captured descriptor sequence maps unambiguously to that response.
+            # The force-descriptor-GC marker still collects after each pending operation.
+            # Other diagnostic cases retain the separate allocation-pressure endpoint.
             $gcSeconds = if ($PoisonPendingDescriptors -or $TtdTracePath) { 3 } else { 20 }
             $gcArgs = @()
             if ($python.Name -eq 'py.exe') { $gcArgs += '-3' }

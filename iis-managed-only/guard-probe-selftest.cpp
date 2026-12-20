@@ -7,6 +7,7 @@ using RegisterFn = int(__stdcall*)(int, void*, SIZE_T);
 using SetPhaseFn = int(__stdcall*)(int, int);
 using GetCountFn = int(__stdcall*)(int);
 using UnregisterFn = int(__stdcall*)(int);
+using UninstallFn = int(__stdcall*)();
 
 template <typename T>
 T Resolve(HMODULE module, const char* name)
@@ -39,7 +40,8 @@ int main(int argc, char** argv)
     const auto setSelfTest = Resolve<SetPhaseFn>(module, "GuardProbeSetSelfTestActive");
     const auto getSelfTestCount = Resolve<GetCountFn>(module, "GuardProbeGetSelfTestCount");
     const auto unregisterSlot = Resolve<UnregisterFn>(module, "GuardProbeUnregister");
-    if (!install || !registerSlot || !setSelfTest || !getSelfTestCount || !unregisterSlot)
+    const auto uninstall = Resolve<UninstallFn>(module, "GuardProbeUninstall");
+    if (!install || !registerSlot || !setSelfTest || !getSelfTestCount || !unregisterSlot || !uninstall)
     {
         FreeLibrary(module);
         return 4;
@@ -89,8 +91,14 @@ int main(int argc, char** argv)
 
     VirtualProtect(page, info.dwPageSize, PAGE_READWRITE, &oldProtect);
     unregisterSlot(sequence);
+    const int uninstallResult = uninstall();
     VirtualFree(page, 0, MEM_RELEASE);
     FreeLibrary(module);
+    if (uninstallResult == 0)
+    {
+        printf("SELFTEST=FAIL GuardProbeUninstall\\n");
+        return 10;
+    }
 
     if (observed < 1)
     {

@@ -871,6 +871,8 @@ internal static class IisManagedTtdMarkers
                 return;
             }
 
+            Log($"IIS-GUARD-DESCRIPTOR-POISON-ATTEMPT sequence={sequence} chunks={operation.DiagnosticChunkCount} bytes={operation.DiagnosticBufferLength} stage=before-descriptor-validation");
+
             try
             {
                 // Before the intentional Z poison, compare the descriptor bytes with

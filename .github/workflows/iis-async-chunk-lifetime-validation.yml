@@ -22,7 +22,7 @@ concurrency:
 jobs:
   managed-only-ttd:
     name: Original ANCM descriptor lifetime test
-    runs-on: windows-2025-vs2026
+    runs-on: windows-2022
     timeout-minutes: 120
     env:
       RUNTIME_VERSION: '11.0.1'
@@ -76,19 +76,33 @@ jobs:
         with:
           dotnet-version: '11.0.100'
 
-      - name: Enable IIS and install matching Hosting Bundle
+      - name: Enable minimal IIS and install matching Hosting Bundle
         shell: pwsh
+        timeout-minutes: 20
         run: |
           $ErrorActionPreference = 'Stop'
+          Write-Host 'IIS_SETUP_STAGE=feature-detection'
           if (Get-Command Install-WindowsFeature -ErrorAction SilentlyContinue) {
-            $features = @('Web-Server','Web-WebSockets','Web-Http-Logging','Web-Mgmt-Tools','Web-Scripting-Tools')
-            $missing = @(Get-WindowsFeature -Name $features | Where-Object { -not $_.Installed })
+            $features = @('Web-Server','Web-WebSockets','Web-Mgmt-Tools','Web-Scripting-Tools')
+            $states = @(Get-WindowsFeature -Name $features)
+            $missing = @($states | Where-Object { -not $_.Installed })
+            Write-Host "IIS_FEATURES_PRESENT=$(@($states | Where-Object Installed).Name -join ',')"
+            Write-Host "IIS_FEATURES_MISSING=$($missing.Name -join ',')"
             if ($missing.Count -gt 0) {
-              Install-WindowsFeature -Name $missing.Name -IncludeManagementTools | Out-File (Join-Path $env:RUNNER_TEMP 'iis-features.txt')
+              Write-Host 'IIS_SETUP_STAGE=install-minimal-server-features'
+              $featureResult = Install-WindowsFeature -Name $missing.Name -IncludeManagementTools -Verbose
+              $featureResult | Format-List * | Out-String | Write-Host
+              if (-not $featureResult.Success) { throw "IIS feature installation failed: $($featureResult.ExitCode)" }
+              if ($featureResult.RestartNeeded -eq 'Yes') { throw 'IIS feature installation requires a reboot; refusing to continue in a stale process.' }
             }
           } elseif (Get-Command Enable-WindowsOptionalFeature -ErrorAction SilentlyContinue) {
-            foreach ($feature in @('IIS-WebServerRole','IIS-WebServer','IIS-CommonHttpFeatures','IIS-HttpErrors','IIS-HttpLogging','IIS-WebSockets','IIS-ManagementConsole','IIS-ManagementScriptingTools')) {
-              Enable-WindowsOptionalFeature -Online -FeatureName $feature -All -NoRestart | Out-Null
+            $features = @('IIS-WebServerRole','IIS-WebServer','IIS-CommonHttpFeatures','IIS-HttpErrors','IIS-WebSockets','IIS-ManagementConsole','IIS-ManagementScriptingTools')
+            foreach ($feature in $features) {
+              Write-Host "IIS_SETUP_STAGE=enable-optional-feature:$feature"
+              $state = Get-WindowsOptionalFeature -Online -FeatureName $feature -ErrorAction Stop
+              if ($state.State -ne 'Enabled') {
+                Enable-WindowsOptionalFeature -Online -FeatureName $feature -All -NoRestart -ErrorAction Stop | Out-Null
+              }
             }
           } else {
             throw 'No IIS feature-management cmdlets are available.'
@@ -107,19 +121,38 @@ jobs:
             "$programFilesX86\IIS\Asp.Net Core Module\V2\aspnetcorev2.dll"
           ) | Where-Object { Test-Path -LiteralPath $_ }
           if ($modules.Count -eq 0 -or -not $runtimePresent -or $ancmCandidates.Count -eq 0) {
+            Write-Host 'IIS_SETUP_STAGE=download-hosting-bundle'
             $installer = Join-Path $env:RUNNER_TEMP "dotnet-hosting-$runtime-win.exe"
             $uri = "https://builds.dotnet.microsoft.com/dotnet/aspnetcore/Runtime/$runtime/dotnet-hosting-$runtime-win.exe"
             Invoke-WebRequest -Uri $uri -OutFile $installer -TimeoutSec 300
             $signature = Get-AuthenticodeSignature -FilePath $installer
             if ($signature.Status -ne 'Valid') { throw "Hosting Bundle signature invalid: $($signature.Status)" }
-            $proc = Start-Process -FilePath $installer -ArgumentList @('/install','/quiet','/norestart','OPT_NO_X86=1') -PassThru -Wait
+            Write-Host 'IIS_SETUP_STAGE=install-hosting-bundle'
+            $proc = Start-Process -FilePath $installer -ArgumentList @('/install','/quiet','/norestart','OPT_NO_X86=1') -PassThru
+            if (-not $proc.WaitForExit(600000)) {
+              Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+              throw 'Hosting Bundle installer exceeded the 10-minute limit.'
+            }
+            $proc.Refresh()
             if ($proc.ExitCode -notin @(0,3010)) { throw "Hosting Bundle installer failed: $($proc.ExitCode)" }
-            $reset = Start-Process -FilePath (Join-Path $env:WINDIR 'System32\iisreset.exe') -ArgumentList '/restart' -PassThru -Wait -NoNewWindow
-            if ($reset.ExitCode -ne 0) { throw 'iisreset failed after Hosting Bundle installation.' }
+            if ($proc.ExitCode -eq 3010) { throw 'Hosting Bundle installer requires a reboot; refusing to test in an incomplete state.' }
+            Write-Host 'IIS_SETUP_STAGE=restart-iis'
+            $reset = Start-Process -FilePath (Join-Path $env:WINDIR 'System32\iisreset.exe') -ArgumentList @('/restart','/timeout:60') -PassThru -WindowStyle Hidden
+            if (-not $reset.WaitForExit(90000)) {
+              Stop-Process -Id $reset.Id -Force -ErrorAction SilentlyContinue
+              throw 'iisreset exceeded the 90-second limit.'
+            }
+            $reset.Refresh()
+            if ($reset.ExitCode -ne 0) { throw "iisreset failed: $($reset.ExitCode)" }
           }
 
+          Write-Host 'IIS_SETUP_STAGE=verify-installation'
           $modules = @(Get-ChildItem -LiteralPath $inProcess -Filter 'aspnetcorev2_inprocess.dll' -File -Recurse -ErrorAction SilentlyContinue)
           if ($modules.Count -eq 0) { throw "Installed in-process ANCM for $runtime was not found under $inProcess." }
+          if (-not $runtimePresent) {
+            $runtimePresent = [bool](@(& dotnet --list-runtimes 2>&1) | Select-String -SimpleMatch "Microsoft.AspNetCore.App $runtime ")
+          }
+          if (-not $runtimePresent) { throw "Microsoft.AspNetCore.App $runtime is not installed." }
           $ancmCandidates = @(
             "$env:ProgramFiles\IIS\Asp.Net Core Module\V2\aspnetcorev2.dll",
             "$programFilesX86\IIS\Asp.Net Core Module\V2\aspnetcorev2.dll"
@@ -137,7 +170,6 @@ jobs:
           "STOCK_ANCM_PATH=$modulePath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "STOCK_ANCM_SHA256=$nativeHash" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Write-Host "STOCK_ANCM=$modulePath SHA256=$nativeHash"
-
       - name: Build managed-instrumented IIS assembly without changing ANCM
         shell: pwsh
         run: |

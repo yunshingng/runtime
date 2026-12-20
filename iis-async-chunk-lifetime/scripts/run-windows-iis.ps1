@@ -591,7 +591,7 @@ try {
                 if ($line -match 'IIS-CHUNK-LIFETIME') { $markerLines.Add($line) }
             }
         }
-    $diagnosticLogPath = Join-Path $evidenceRoot 'iis-lifetime-diagnostics.log'
+    $diagnosticLogPath = Join-Path $logs 'iis-lifetime-diagnostics.log'
     if (Test-Path -LiteralPath $diagnosticLogPath) {
         foreach ($line in Get-Content -LiteralPath $diagnosticLogPath) {
             if ($line -match 'IIS-CHUNK-LIFETIME') { $markerLines.Add($line) }

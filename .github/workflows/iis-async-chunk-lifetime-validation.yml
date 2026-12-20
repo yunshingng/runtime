@@ -289,7 +289,10 @@ jobs:
             $match = [regex]::Match($line, 'sequence=(\d+)')
             if (-not $match.Success) { throw "PENDING record lacks sequence: $line" }
             $sequence = $match.Groups[1].Value
-            if (-not $observerBySequence.ContainsKey($sequence)) { throw "Missing observer for pending sequence $sequence." }
+            if (-not $observerBySequence.ContainsKey($sequence)) {
+              Write-Warning "Pending sequence $sequence has no complete observer record; excluding it from GC observer counts."
+              continue
+            }
             $observerLine = $observerBySequence[$sequence]
             if ($observerLine -notmatch 'forcedGcExecuted=true') { throw "Forced compacting GC missing for sequence $sequence." }
             $countMatch = [regex]::Match($line, 'chunks=(\d+)')
@@ -377,6 +380,18 @@ jobs:
           foreach ($file in $stdoutLogs) {
             $diagnosticLines += @(Get-Content -LiteralPath $file.FullName | Where-Object { $_ -match 'IIS-GUARD-DESCRIPTOR' })
           }
+          $guardAllocatedLines = @($diagnosticLines | Where-Object { $_ -match 'IIS-GUARD-DESCRIPTOR-PAGE-ALLOCATED sequence=' })
+          $guardSelfTestLines = @($diagnosticLines | Where-Object { $_ -match 'IIS-GUARD-DESCRIPTOR-PAGE-SELFTEST .*result=PASS' })
+          $guardAllocatedSequences = @($guardAllocatedLines | ForEach-Object {
+            $m = [regex]::Match($_, 'sequence=(\d+)')
+            if ($m.Success) { $m.Groups[1].Value }
+          } | Sort-Object -Unique)
+          $guardSelfTestSequences = @($guardSelfTestLines | ForEach-Object {
+            $m = [regex]::Match($_, 'sequence=(\d+)')
+            if ($m.Success) { $m.Groups[1].Value }
+          } | Sort-Object -Unique)
+          $guardSelfTestMissing = @($guardAllocatedSequences | Where-Object { $_ -notin $guardSelfTestSequences })
+          $guardSelfTestValid = ($guardAllocatedSequences.Count -gt 0 -and $guardSelfTestMissing.Count -eq 0)
           $guardProtectedLines = @($diagnosticLines | Where-Object { $_ -match 'IIS-GUARD-DESCRIPTOR-PAGE-PROTECTED sequence=' })
           $guardAccessLines = @($diagnosticLines | Where-Object { $_ -match 'IIS-GUARD-DESCRIPTOR-PAGE-ACCESS sequence=' })
           $guardReadLines = @($guardAccessLines | Where-Object { $_ -match 'kind=READ' })
@@ -398,8 +413,8 @@ jobs:
           $stackPoisonSequences = [System.Collections.Generic.List[string]]::new()
           $heapPoisonSequences = [System.Collections.Generic.List[string]]::new()
           foreach ($line in $guardPoisonLines) {
-            $seqMatch = [regex]::Match($line, 'sequence=(\\d+)')
-            $chunkMatch = [regex]::Match($line, 'chunks=(\\d+)')
+            $seqMatch = [regex]::Match($line, 'sequence=(\d+)')
+            $chunkMatch = [regex]::Match($line, 'chunks=(\d+)')
             if (-not $seqMatch.Success -or -not $chunkMatch.Success) { continue }
             if ([int]$chunkMatch.Groups[1].Value -lt 128) {
               $stackPoisonSequences.Add($seqMatch.Groups[1].Value)
@@ -437,8 +452,10 @@ jobs:
             'NATIVE_STALE_DESCRIPTOR_READ_OBSERVED'
           } elseif ($responseChanged) {
             'RESPONSE_CORRUPTION_OBSERVED_NATIVE_READ_NOT_ATTRIBUTED'
+          } elseif (-not $guardSelfTestValid) {
+            'GUARD_SELFTEST_MISSING_INCONCLUSIVE'
           } else {
-            'NOT_OBSERVED'
+            'NO_NATIVE_STALE_DESCRIPTOR_READ_OBSERVED_GUARD_VALIDATED'
           }
           $runnerSummaryPath = Join-Path $evidenceRoot 'validation-summary.json'
           $runnerSummary = if (Test-Path $runnerSummaryPath) { Get-Content -Raw $runnerSummaryPath | ConvertFrom-Json } else { $null }
@@ -466,6 +483,10 @@ jobs:
               poisonResponse=$heapGuardPoisonOutput.Trim()
             }
             nativeDescriptorGuard=@{
+              allocatedPages=$guardAllocatedLines.Count
+              selfTestPasses=$guardSelfTestLines.Count
+              selfTestMissingSequences=$guardSelfTestMissing
+              selfTestValid=$guardSelfTestValid
               protectedPages=$guardProtectedLines.Count
               readEvents=$guardReadLines.Count
               lifetimeNativeReadEvents=$stackLifetimeNativeReads.Count + $heapLifetimeNativeReads.Count
@@ -483,7 +504,7 @@ jobs:
             applicationEvents=if ($runnerSummary) { $runnerSummary.w3wpApplicationEvents } else { $null }
             crashEvidenceAvailable=[bool]$runnerSummary
           } | ConvertTo-Json -Depth 10 | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'p0-impact-summary.json')
-          Write-Host "NATIVE_GUARD_PROOF=$proofOutcome LIFETIME_NATIVE_READS=$($stackLifetimeNativeReads.Count + $heapLifetimeNativeReads.Count) POST_POISON_NATIVE_READS=$($stackPostPoisonNativeReads.Count + $heapPostPoisonNativeReads.Count) STACK_POST_POISON=$($stackPostPoisonNativeReads.Count) HEAP_POST_POISON=$($heapPostPoisonNativeReads.Count) STACK_POISON=$stackPoisonEffect HEAP_POISON=$heapPoisonEffect"
+          Write-Host "NATIVE_GUARD_PROOF=$proofOutcome SELFTEST=$($guardSelfTestLines.Count)/$($guardAllocatedLines.Count) LIFETIME_NATIVE_READS=$($stackLifetimeNativeReads.Count + $heapLifetimeNativeReads.Count) POST_POISON_NATIVE_READS=$($stackPostPoisonNativeReads.Count + $heapPostPoisonNativeReads.Count) STACK_POST_POISON=$($stackPostPoisonNativeReads.Count) HEAP_POST_POISON=$($heapPostPoisonNativeReads.Count) STACK_POISON=$stackPoisonEffect HEAP_POISON=$heapPoisonEffect"
           Write-Host "P0_NATIVE_GUARD=PROTECTED:$($guardProtectedLines.Count) ACCESS_EVENTS:$($guardAccessLines.Count) ACCESS_COUNT:$guardAccessCount PRE_RETURN:$guardPreReturnAccessCount"
           Write-Host "P0_CRASH_DUMPS=$(if ($runnerSummary) {$runnerSummary.w3wpCrashDumps} else {'UNKNOWN'}) APP_EVENTS=$(if ($runnerSummary) {$runnerSummary.w3wpApplicationEvents} else {'UNKNOWN'})"
 

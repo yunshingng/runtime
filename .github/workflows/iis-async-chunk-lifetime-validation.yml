@@ -303,15 +303,19 @@ jobs:
             }
             $observerLine = $observerBySequence[$sequence]
             if ($observerLine -notmatch 'forcedGcExecuted=true') {
-              # TTD can terminate w3wp between writes to the final observer log line.
-              # Skip only the highest-sequence observer when that line is visibly
-              # truncated; all earlier missing-GC markers remain fatal.
+              # TTD may stop w3wp while the final observer line is being written.
+              # Ignore only the highest-sequence visibly truncated observer record.
               $lastSequence = ($pending | ForEach-Object {
                 $m = [regex]::Match($_, 'sequence=(\d+)')
                 if ($m.Success) { [long]$m.Groups[1].Value }
               } | Measure-Object -Maximum).Maximum
               if ([long]$sequence -eq [long]$lastSequence -and
-                  $observerLine -notmatch 'pointerReadAfterReturn=(true|false)
+                  $observerLine -notmatch 'pointerReadAfterReturn=') {
+                Write-Warning "Skipping visibly truncated terminal observer sequence=$sequence."
+                continue
+              }
+              throw "Forced compacting GC missing for sequence $sequence."
+            }
             $countMatch = [regex]::Match($line, 'chunks=(\d+)')
             if (-not $countMatch.Success) { throw "PENDING record lacks chunk count: $line" }
             $count = [int]$countMatch.Groups[1].Value

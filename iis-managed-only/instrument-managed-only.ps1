@@ -71,8 +71,6 @@ $stackReplacement = @'
                 {
                     var descriptorByteCount = checked(chunkCount * sizeof(HTTP_DATA_CHUNK));
                     DiagnosticSequence = IisManagedTtdMarkers.AllocateSequence();
-                    DiagnosticDescriptorSnapshot = new ReadOnlySpan<byte>((void*)chunks, descriptorByteCount).ToArray();
-
                     // The native async WriteEntityChunks call has returned with
                     // completionExpected=true. Mutate the descriptor array now,
                     // while this stackalloc is still in scope, to test whether the

@@ -312,6 +312,8 @@ $markerSource = @'
 
 using System.Runtime.InteropServices;
 using System.Runtime.CompilerServices;
+using System.Text;
+using Windows.Win32.Networking.HttpServer;
 
 namespace Microsoft.AspNetCore.Server.IIS.Core.IO;
 
@@ -328,6 +330,8 @@ internal static class IisManagedTtdMarkers
     private const uint PageReadWrite = 0x04;
     private const uint PageGuard = 0x100;
     private const uint StatusGuardPageViolation = 0x80000001;
+    private const uint GetModuleHandleExFlagUnchangedRefCount = 0x2;
+    private const uint GetModuleHandleExFlagFromAddress = 0x4;
     private const int ExceptionContinueSearch = 0;
     private const int ExceptionContinueExecution = -1;
 
@@ -353,6 +357,16 @@ internal static class IisManagedTtdMarkers
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool VirtualFree(nint address, nuint size, uint freeType);
 
+    [DllImport("kernel32.dll", EntryPoint = "GetModuleHandleExW", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetModuleHandleExW(uint flags, nint address, out nint moduleHandle);
+
+    [DllImport("kernel32.dll", EntryPoint = "GetModuleFileNameW", ExactSpelling = true, SetLastError = true)]
+    private static extern uint GetModuleFileNameW(nint moduleHandle, StringBuilder fileName, uint size);
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern uint GetCurrentThreadId();
+
     private sealed class GuardPageState
     {
         internal readonly nint Address;
@@ -366,6 +380,12 @@ internal static class IisManagedTtdMarkers
         internal long GuardAccessPc;
         internal long GuardAccessAddress;
         internal int GuardAccessKind;
+        internal int GuardAccessThreadId;
+        internal int GuardAccessAfterCompletionEntry;
+        internal GCHandle ReplacementPayloadPin;
+        internal bool DescriptorPoisonApplied;
+        internal int DescriptorPoisonChunks;
+        internal int DescriptorPoisonBytes;
 
         internal GuardPageState(nint address, nuint size)
         {
@@ -421,6 +441,8 @@ internal static class IisManagedTtdMarkers
                     Interlocked.Exchange(ref state.GuardAccessPc, exceptionAddress.ToInt64());
                     Interlocked.Exchange(ref state.GuardAccessAddress, unchecked((long)faultAddress));
                     Volatile.Write(ref state.GuardAccessKind, accessKind);
+                    Volatile.Write(ref state.GuardAccessThreadId, unchecked((int)GetCurrentThreadId()));
+                    Volatile.Write(ref state.GuardAccessAfterCompletionEntry, state.CompletionEntered ? 1 : 0);
                 }
             }
             else
@@ -434,6 +456,18 @@ internal static class IisManagedTtdMarkers
         }
 
         return ExceptionContinueSearch;
+    }
+
+    private static string ModuleNameForAddress(nint address)
+    {
+        if (address == 0 || !GetModuleHandleExW(GetModuleHandleExFlagUnchangedRefCount | GetModuleHandleExFlagFromAddress, address, out var moduleHandle))
+        {
+            return "<unmapped>";
+        }
+
+        var path = new StringBuilder(1024);
+        var length = GetModuleFileNameW(moduleHandle, path, (uint)path.Capacity);
+        return length == 0 ? "<module-name-unavailable>" : System.IO.Path.GetFileName(path.ToString());
     }
 
     private static void Log(string message)
@@ -583,6 +617,82 @@ internal static class IisManagedTtdMarkers
         }
     }
 
+    internal static unsafe void PoisonGuardPageDescriptors(int sequence, AsyncWriteOperationBase operation)
+    {
+        if (!File.Exists(@"C:\\ProgramData\\IisAsyncChunkLifetimeLab\\enable-guard-page-descriptor-poison")) return;
+        if (!GuardPages.TryGetValue(sequence, out var state)) return;
+
+        lock (state.Gate)
+        {
+            if (!GuardPages.TryGetValue(sequence, out var activeState) ||
+                !System.Object.ReferenceEquals(activeState, state) || state.DescriptorPoisonApplied)
+            {
+                return;
+            }
+
+            if (!VirtualProtect(state.Address, state.Size, PageReadWrite, out _))
+            {
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "VirtualProtect before descriptor poison failed.");
+            }
+            state.Protected = false;
+
+            try
+            {
+                var chunks = (HTTP_DATA_CHUNK*)state.Address;
+                var lengths = new int[operation.DiagnosticChunkCount];
+                long totalBytes = 0;
+                for (var i = 0; i < lengths.Length; i++)
+                {
+                    if (chunks[i].DataChunkType != HTTP_DATA_CHUNK_TYPE.HttpDataChunkFromMemory)
+                    {
+                        throw new InvalidOperationException($"Unexpected descriptor type at index {i}.");
+                    }
+                    var length = checked((int)chunks[i].Anonymous.FromMemory.BufferLength);
+                    lengths[i] = length;
+                    totalBytes += length;
+                }
+
+                if (totalBytes != operation.DiagnosticBufferLength || totalBytes <= 0)
+                {
+                    throw new InvalidOperationException($"Descriptor payload length mismatch: descriptors={totalBytes}, expected={operation.DiagnosticBufferLength}.");
+                }
+
+                var replacement = new byte[checked((int)totalBytes)];
+                Array.Fill(replacement, (byte)'Z');
+                state.ReplacementPayloadPin = GCHandle.Alloc(replacement, GCHandleType.Pinned);
+                var replacementBase = (byte*)state.ReplacementPayloadPin.AddrOfPinnedObject().ToPointer();
+                var offset = 0;
+                for (var i = 0; i < lengths.Length; i++)
+                {
+                    chunks[i].DataChunkType = HTTP_DATA_CHUNK_TYPE.HttpDataChunkFromMemory;
+                    chunks[i].Anonymous.FromMemory.BufferLength = (uint)lengths[i];
+                    chunks[i].Anonymous.FromMemory.pBuffer = replacementBase + offset;
+                    offset += lengths[i];
+                }
+
+                state.DescriptorPoisonApplied = true;
+                state.DescriptorPoisonChunks = lengths.Length;
+                state.DescriptorPoisonBytes = checked((int)totalBytes);
+            }
+            catch
+            {
+                if (state.ReplacementPayloadPin.IsAllocated) state.ReplacementPayloadPin.Free();
+                throw;
+            }
+            finally
+            {
+                if (!VirtualProtect(state.Address, state.Size, PageReadWrite | PageGuard, out _))
+                {
+                    state.Protected = false;
+                    throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "VirtualProtect after descriptor poison failed.");
+                }
+                state.Protected = true;
+            }
+
+            Log($"IIS-GUARD-DESCRIPTOR-POISON sequence={sequence} chunks={state.DescriptorPoisonChunks} bytes={state.DescriptorPoisonBytes} pattern=0x5A stage=after-InvokeOperation-return");
+        }
+    }
+
     internal static void MarkGuardPageCompletionEntry(int sequence)
     {
         if (!GuardPages.TryGetValue(sequence, out var state)) return;
@@ -620,9 +730,14 @@ internal static class IisManagedTtdMarkers
             if (state.GuardAccessCount > 0)
             {
                 var kind = state.GuardAccessKind == 0 ? "READ" : state.GuardAccessKind == 1 ? "WRITE" : state.GuardAccessKind == 8 ? "EXECUTE" : "OTHER";
-                Log($"IIS-GUARD-DESCRIPTOR-PAGE-ACCESS sequence={sequence} kind={kind} address={Hex((nint)state.GuardAccessAddress)} pc={Hex((nint)state.GuardAccessPc)} stage=after-InvokeOperation-return-before-completion-exit");
+                var module = ModuleNameForAddress((nint)state.GuardAccessPc).Replace(' ', '_');
+            Log($"IIS-GUARD-DESCRIPTOR-PAGE-ACCESS sequence={sequence} kind={kind} address={Hex((nint)state.GuardAccessAddress)} pc={Hex((nint)state.GuardAccessPc)} module={module} threadId={state.GuardAccessThreadId} completionEntered={state.GuardAccessAfterCompletionEntry == 1} stage=after-InvokeOperation-return-before-completion-exit");
             }
-            Log($"IIS-GUARD-DESCRIPTOR-PAGE-ACCESS-SUMMARY sequence={sequence} count={state.GuardAccessCount} preReturnCount={state.PreReturnGuardAccessCount}");
+            Log($"IIS-GUARD-DESCRIPTOR-PAGE-ACCESS-SUMMARY sequence={sequence} count={state.GuardAccessCount} preReturnCount={state.PreReturnGuardAccessCount} descriptorPoisonApplied={state.DescriptorPoisonApplied} poisonedChunks={state.DescriptorPoisonChunks} poisonedBytes={state.DescriptorPoisonBytes}");
+            if (state.ReplacementPayloadPin.IsAllocated)
+            {
+                state.ReplacementPayloadPin.Free();
+            }
             Volatile.Write(ref GuardPageSlots[sequence], null);
 
             var released = VirtualFree(state.Address, 0, MemRelease);
@@ -755,6 +870,7 @@ internal static class IisManagedTtdMarkers
         // Protect independent descriptor pages and, when explicitly requested,
         // schedule a one-shot overwrite of the original expired stack descriptors.
         ProtectGuardPageAfterReturn(sequence);
+        PoisonGuardPageDescriptors(sequence, operation);
         if (!operation.DiagnosticHeapArray && operation.DiagnosticPoisonMarkerExists)
         {
             SchedulePostReturnStackPoison(operation);

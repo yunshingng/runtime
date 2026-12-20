@@ -293,7 +293,7 @@ internal static class IisManagedTtdMarkers
     private static readonly VectoredExceptionHandler GuardPageExceptionHandlerDelegate = HandleGuardPageException;
     private static readonly object GuardPageHandlerGate = new();
     private static nint _guardPageExceptionHandler;
-    private static readonly GuardPageState[] GuardPageSlots = new GuardPageState[4097];
+    private static readonly GuardPageState?[] GuardPageSlots = new GuardPageState?[4097];
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern nint VirtualAlloc(nint address, nuint size, uint allocationType, uint protect);

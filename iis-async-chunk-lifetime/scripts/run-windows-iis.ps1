@@ -583,11 +583,21 @@ try {
     # Run the buffered control separately with the unmodified IIS shared-framework assembly.
 
     Start-Sleep -Seconds 4
+    $markerLines = [System.Collections.Generic.List[string]]::new()
     Get-ChildItem $logs -Filter 'stdout*.log' -ErrorAction SilentlyContinue |
-        ForEach-Object { Copy-Item $_.FullName (Join-Path $evidenceRoot $_.Name) -Force }
-    Get-ChildItem $logs -Filter 'stdout*.log' -ErrorAction SilentlyContinue |
-        Select-String -Pattern 'IIS-CHUNK-LIFETIME' |
-        ForEach-Object { $_.Line } | Set-Content (Join-Path $evidenceRoot 'instrumentation-markers.txt')
+        ForEach-Object {
+            Copy-Item $_.FullName (Join-Path $evidenceRoot $_.Name) -Force
+            foreach ($line in Get-Content -LiteralPath $_.FullName -ErrorAction SilentlyContinue) {
+                if ($line -match 'IIS-CHUNK-LIFETIME') { $markerLines.Add($line) }
+            }
+        }
+    $diagnosticLogPath = Join-Path $evidenceRoot 'iis-lifetime-diagnostics.log'
+    if (Test-Path -LiteralPath $diagnosticLogPath) {
+        foreach ($line in Get-Content -LiteralPath $diagnosticLogPath) {
+            if ($line -match 'IIS-CHUNK-LIFETIME') { $markerLines.Add($line) }
+        }
+    }
+    $markerLines | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'instrumentation-markers.txt')
 
     $events = Get-WinEvent -FilterHashtable @{ LogName='Application'; StartTime=(Get-Date).AddMinutes(-30) } -ErrorAction SilentlyContinue |
         Where-Object { $_.Id -in @(1000,1001) -and $_.Message -match 'w3wp' }

@@ -21,6 +21,7 @@ $fieldAnchor = '    private MemoryHandle[]? _handles;'
 if (([regex]::Matches($base,[regex]::Escape($fieldAnchor))).Count -ne 1) { throw 'Expected one MemoryHandle field.' }
 $fieldBlock = @'
     private MemoryHandle[]? _handles;
+    private static int _diagnosticSequence;
 
     // IIS-MANAGED-ONLY-TTD: retain only scalar address/length metadata and a weak reference.
     // The descriptor array itself is deliberately NOT rooted by the operation.
@@ -70,7 +71,17 @@ $stackReplacement = @'
                 if (System.IO.File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors"))
                 {
                     var descriptorByteCount = checked(chunkCount * sizeof(HTTP_DATA_CHUNK));
+                    DiagnosticSequence = System.Threading.Interlocked.Increment(ref _diagnosticSequence);
                     DiagnosticDescriptorSnapshot = new ReadOnlySpan<byte>((void*)chunks, descriptorByteCount).ToArray();
+
+                    // The native async WriteEntityChunks call has returned with
+                    // completionExpected=true. Mutate the descriptor array now,
+                    // while this stackalloc is still in scope, to test whether the
+                    // async consumer retained pDataChunks beyond the API return.
+                    new Span<byte>((void*)chunks, descriptorByteCount).Fill(0xA5);
+                    DiagnosticPoisonApplied = true;
+                    Console.Error.WriteLine(
+                        $"IIS-PENDING-STACK-DESCRIPTOR-POISON sequence={DiagnosticSequence} descriptors=0x{unchecked((ulong)DiagnosticDescriptorAddress):X} bytes={descriptorByteCount} stage=after-WriteEntityChunks-return-before-InvokeOperation-return pattern=0xA5");
                 }
             }
 '@
@@ -126,10 +137,6 @@ $returnReplacement = @'
         // after AsyncWriteOperationBase.InvokeOperation has returned to its caller.
         DiagnosticPoisonMarkerExists = completionExpected && !DiagnosticHeapArray &&
             System.IO.File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors");
-        if (DiagnosticPoisonMarkerExists)
-        {
-            IisManagedTtdMarkers.SchedulePostReturnStackPoison(this);
-        }
         return !completionExpected;
 '@
 $returnReplacement = & $normalize $returnReplacement

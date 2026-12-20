@@ -236,6 +236,19 @@ extern "C" __declspec(dllexport) int __stdcall GuardProbeSetSelfTestActive(int s
     return 1;
 }
 
+extern "C" __declspec(dllexport) int __stdcall GuardProbeTriggerRead(int sequence)
+{
+    NativeSlot* slot = FindSlot(sequence);
+    if (slot == nullptr)
+    {
+        return -1;
+    }
+
+    // Deliberate native read used only to validate the post-lifetime VEH window.
+    volatile unsigned char value = *reinterpret_cast<volatile unsigned char*>(slot->Start);
+    return static_cast<int>(value);
+}
+
 extern "C" __declspec(dllexport) int __stdcall GuardProbeGetSelfTestCount(int sequence)
 {
     NativeSlot* slot = FindSlot(sequence);

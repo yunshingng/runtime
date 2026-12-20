@@ -331,11 +331,10 @@ internal static class IisManagedTtdMarkers
 {
 #pragma warning disable SYSLIB1054, IDE0011 // Test-only Win32 guard-page helpers and compact checks.
     private static readonly object DiagnosticLogGate = new();
-    private const uint MemCommit = 0x1000;
-    private const uint MemReserve = 0x2000;
-    private const uint MemRelease = 0x8000;
     private const uint PageReadWrite = 0x04;
     private const uint PageGuard = 0x100;
+    private const uint FileMapAllAccess = 0xF001F;
+    private static readonly nint InvalidHandleValue = new(-1);
     private const uint GetModuleHandleExFlagUnchangedRefCount = 0x2;
     private const uint GetModuleHandleExFlagFromAddress = 0x4;
 
@@ -482,16 +481,23 @@ internal static class IisManagedTtdMarkers
         return _guardProbeUnregister!(sequence);
     }
 
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern nint VirtualAlloc(nint address, nuint size, uint allocationType, uint protect);
+    [DllImport("kernel32.dll", EntryPoint = "CreateFileMappingW", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    private static extern nint CreateFileMappingW(nint fileHandle, nint securityAttributes, uint protect, uint maximumSizeHigh, uint maximumSizeLow, string? name);
+
+    [DllImport("kernel32.dll", EntryPoint = "MapViewOfFile", ExactSpelling = true, SetLastError = true)]
+    private static extern nint MapViewOfFile(nint mappingHandle, uint desiredAccess, uint fileOffsetHigh, uint fileOffsetLow, nuint bytesToMap);
+
+    [DllImport("kernel32.dll", EntryPoint = "UnmapViewOfFile", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool UnmapViewOfFile(nint baseAddress);
+
+    [DllImport("kernel32.dll", EntryPoint = "CloseHandle", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseHandle(nint handle);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool VirtualProtect(nint address, nuint size, uint newProtect, out uint oldProtect);
-
-    [DllImport("kernel32.dll", SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool VirtualFree(nint address, nuint size, uint freeType);
 
     [DllImport("kernel32.dll", EntryPoint = "GetModuleHandleExW", ExactSpelling = true, SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
@@ -502,7 +508,11 @@ internal static class IisManagedTtdMarkers
 
     private sealed class GuardPageState
     {
+        // IIS receives Address, which has PAGE_GUARD. The harness mutates the same
+        // physical descriptor pages through WritableAlias, whose PTE stays writable.
         internal readonly nint Address;
+        internal readonly nint WritableAlias;
+        internal readonly nint MappingHandle;
         internal readonly nuint Size;
         internal readonly object Gate = new();
         internal bool Protected;
@@ -513,9 +523,11 @@ internal static class IisManagedTtdMarkers
         internal int DescriptorPoisonChunks;
         internal int DescriptorPoisonBytes;
 
-        internal GuardPageState(nint address, nuint size)
+        internal GuardPageState(nint address, nint writableAlias, nint mappingHandle, nuint size)
         {
             Address = address;
+            WritableAlias = writableAlias;
+            MappingHandle = mappingHandle;
             Size = size;
         }
     }
@@ -670,32 +682,69 @@ internal static class IisManagedTtdMarkers
             throw new System.ArgumentOutOfRangeException(nameof(descriptorBytes),
                 $"Guard-page test requires 1..1048576 bytes; got {descriptorBytes}.");
         }
-        // The heap descriptor branch can exceed a single 4 KiB page. Reserve and
-        // commit a page-rounded span so every descriptor byte is guarded together.
-        var allocationBytes = checked(((descriptorBytes + pageSize - 1) / pageSize) * pageSize);
 
-        var address = VirtualAlloc(0, (nuint)allocationBytes, MemReserve | MemCommit, PageReadWrite);
-        if (address == 0)
+        // Two views map the same physical pages. IIS receives the guarded Address;
+        // the harness writes descriptor fields through WritableAlias without clearing
+        // PAGE_GUARD on the address IIS holds.
+        var allocationBytes = checked(((descriptorBytes + pageSize - 1) / pageSize) * pageSize);
+        EnsureGuardPageExceptionHandler();
+
+        var mapping = CreateFileMappingW(InvalidHandleValue, 0, PageReadWrite, 0, checked((uint)allocationBytes), null);
+        if (mapping == 0)
         {
-            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "VirtualAlloc for descriptor guard page failed.");
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "CreateFileMappingW for descriptor guard backing failed.");
         }
 
-        EnsureGuardPageExceptionHandler();
-        var state = new GuardPageState(address, (nuint)allocationBytes);
+        var address = MapViewOfFile(mapping, FileMapAllAccess, 0, 0, (nuint)allocationBytes);
+        if (address == 0)
+        {
+            var error = Marshal.GetLastWin32Error();
+            CloseHandle(mapping);
+            throw new System.ComponentModel.Win32Exception(error, "MapViewOfFile for IIS descriptor address failed.");
+        }
+
+        var writableAlias = MapViewOfFile(mapping, FileMapAllAccess, 0, 0, (nuint)allocationBytes);
+        if (writableAlias == 0)
+        {
+            var error = Marshal.GetLastWin32Error();
+            UnmapViewOfFile(address);
+            CloseHandle(mapping);
+            throw new System.ComponentModel.Win32Exception(error, "MapViewOfFile for writable descriptor alias failed.");
+        }
+
+        var state = new GuardPageState(address, writableAlias, mapping, (nuint)allocationBytes);
         if (!GuardPages.TryAdd(sequence, state))
         {
-            VirtualFree(address, 0, MemRelease);
+            UnmapViewOfFile(writableAlias);
+            UnmapViewOfFile(address);
+            CloseHandle(mapping);
             throw new System.InvalidOperationException($"Guard-page sequence {sequence} already exists.");
         }
 
         if (GuardProbeRegister(sequence, address, (nuint)allocationBytes) == 0)
         {
             GuardPages.TryRemove(sequence, out _);
-            VirtualFree(address, 0, MemRelease);
+            UnmapViewOfFile(writableAlias);
+            UnmapViewOfFile(address);
+            CloseHandle(mapping);
             throw new InvalidOperationException($"Native GuardProbeRegister failed for sequence {sequence}.");
         }
-        VerifyGuardPageExceptionHandler(sequence, state, pageSize);
-        Log($"IIS-GUARD-DESCRIPTOR-PAGE-ALLOCATED sequence={sequence} address={Hex(address)} allocationBytes={allocationBytes} pageBytes={pageSize} descriptorBytes={descriptorBytes}");
+
+        try
+        {
+            VerifyGuardPageExceptionHandler(sequence, state, pageSize);
+        }
+        catch
+        {
+            GuardProbeUnregister(sequence);
+            GuardPages.TryRemove(sequence, out _);
+            UnmapViewOfFile(writableAlias);
+            UnmapViewOfFile(address);
+            CloseHandle(mapping);
+            throw;
+        }
+
+        Log($"IIS-GUARD-DESCRIPTOR-PAGE-ALLOCATED sequence={sequence} address={Hex(address)} writableAlias={Hex(writableAlias)} allocationBytes={allocationBytes} pageBytes={pageSize} descriptorBytes={descriptorBytes} mapping=dual-view");
         return address;
     }
 
@@ -796,15 +845,11 @@ internal static class IisManagedTtdMarkers
                 return;
             }
 
-            if (!VirtualProtect(state.Address, state.Size, PageReadWrite, out _))
-            {
-                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "VirtualProtect before descriptor poison failed.");
-            }
-            state.Protected = false;
-
             try
             {
-                var chunks = (HTTP_DATA_CHUNK*)state.Address;
+                // Update the same physical pages through the writable alias. The PAGE_GUARD
+                // bit on the IIS-visible view remains armed throughout this mutation.
+                var chunks = (HTTP_DATA_CHUNK*)state.WritableAlias;
                 var lengths = new int[operation.DiagnosticChunkCount];
                 long totalBytes = 0;
                 for (var i = 0; i < lengths.Length; i++)
@@ -839,7 +884,10 @@ internal static class IisManagedTtdMarkers
                 state.DescriptorPoisonApplied = true;
                 state.DescriptorPoisonChunks = lengths.Length;
                 state.DescriptorPoisonBytes = checked((int)totalBytes);
-                if (GuardProbeSetPoisonApplied(sequence, 1) == 0) throw new InvalidOperationException($"Native poison marker failed for sequence {sequence}.");
+                if (GuardProbeSetPoisonApplied(sequence, 1) == 0)
+                {
+                    throw new InvalidOperationException($"Native poison marker failed for sequence {sequence}.");
+                }
             }
             catch
             {
@@ -848,18 +896,18 @@ internal static class IisManagedTtdMarkers
             }
             finally
             {
-                // The native VEH keeps pre-poison and post-poison events in separate
-                // event slots; re-arm PAGE_GUARD so the next native descriptor access
-                // is captured after the replacement Z-backed fields are published.
+                // Re-arm the IIS-visible view. If native code read during the alias update,
+                // the VEH already recorded that first lifetime-ended access; subsequent
+                // post-poison reads are separately captured after this point.
                 if (!VirtualProtect(state.Address, state.Size, PageReadWrite | PageGuard, out _))
                 {
                     state.Protected = false;
-                    throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "VirtualProtect after descriptor poison failed.");
+                    throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "VirtualProtect after descriptor alias poison failed.");
                 }
                 state.Protected = true;
             }
 
-            Log($"IIS-GUARD-DESCRIPTOR-POISON sequence={sequence} chunks={state.DescriptorPoisonChunks} bytes={state.DescriptorPoisonBytes} pattern=0x5A stage=after-InvokeOperation-return descriptorPoisonApplied=true");
+            Log($"IIS-GUARD-DESCRIPTOR-POISON sequence={sequence} chunks={state.DescriptorPoisonChunks} bytes={state.DescriptorPoisonBytes} pattern=0x5A stage=after-InvokeOperation-return descriptorPoisonApplied=true mutation=dual-view");
         }
     }
 
@@ -936,8 +984,10 @@ internal static class IisManagedTtdMarkers
                 Log($"IIS-GUARD-DESCRIPTOR-PAGE-NATIVE-UNREGISTER-FAILED sequence={sequence}");
             }
 
-            var released = VirtualFree(state.Address, 0, MemRelease);
-            Log($"IIS-GUARD-DESCRIPTOR-PAGE-RELEASED sequence={sequence} reason={reason} success={released.ToString().ToLowerInvariant()}");
+            var aliasUnmapped = UnmapViewOfFile(state.WritableAlias);
+            var nativeViewUnmapped = UnmapViewOfFile(state.Address);
+            var mappingClosed = CloseHandle(state.MappingHandle);
+            Log($"IIS-GUARD-DESCRIPTOR-PAGE-RELEASED sequence={sequence} reason={reason} aliasUnmapped={aliasUnmapped.ToString().ToLowerInvariant()} nativeViewUnmapped={nativeViewUnmapped.ToString().ToLowerInvariant()} mappingClosed={mappingClosed.ToString().ToLowerInvariant()}");
         }
     }
 

@@ -359,6 +359,9 @@ jobs:
           $heapNaturalOutcome = if ($heapNaturalOutput -match '(?m)^RESULT=PASS\b') { 'PASS' } elseif ($heapNaturalOutput -match '(?m)^RESULT=FAIL\b') { 'FAIL' } else { 'INCONCLUSIVE' }
           $heapPoisonOutcome = if ($heapPoisonOutput -match '(?m)^RESULT=PASS\b') { 'NO_CORRUPTION' } elseif ($heapPoisonOutput -match '(?m)^RESULT=FAIL\b') { 'RESPONSE_CORRUPTED' } else { 'INCONCLUSIVE' }
           $heapOverwriteLines = @($stdoutLogs | ForEach-Object { Get-Content -LiteralPath $_.FullName } | Where-Object { $_ -match 'IIS-POST-RETURN-HEAP-DESCRIPTOR-OVERWRITE sequence=' })
+          $stackGuardPath = Join-Path $evidenceRoot 'post-return-stack-guard-page-integrity.txt'
+          $stackGuardOutput = if (Test-Path $stackGuardPath) { Get-Content -Raw $stackGuardPath } else { '' }
+          $stackGuardOutcome = if ($stackGuardOutput -match '(?m)^RESULT=PASS\b') { 'PASS' } elseif ($stackGuardOutput -match '(?m)^RESULT=FAIL\b') { 'FAIL' } else { 'INCONCLUSIVE' }
           $heapGuardPath = Join-Path $evidenceRoot 'post-return-heap-guard-page-integrity.txt'
           $heapGuardOutput = if (Test-Path $heapGuardPath) { Get-Content -Raw $heapGuardPath } else { '' }
           $heapGuardOutcome = if ($heapGuardOutput -match '(?m)^RESULT=PASS\b') { 'PASS' } elseif ($heapGuardOutput -match '(?m)^RESULT=FAIL\b') { 'FAIL' } else { 'INCONCLUSIVE' }
@@ -384,6 +387,7 @@ jobs:
               poisonOutcome=$poisonOutcome
               overwriteEvents=$postReturnPoisonLines.Count
               pendingStackWrites=$stack.Count
+              guardPageIntegrity=$stackGuardOutcome
             }
             heap=@{
               naturalControl=$heapNaturalOutcome
@@ -405,7 +409,7 @@ jobs:
             applicationEvents=if ($runnerSummary) { $runnerSummary.w3wpApplicationEvents } else { $null }
             crashEvidenceAvailable=[bool]$runnerSummary
           } | ConvertTo-Json -Depth 8 | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'p0-impact-summary.json')
-          Write-Host "P0_STACK=$poisonOutcome OVERWRITES=$($postReturnPoisonLines.Count)"
+          Write-Host "P0_STACK=$poisonOutcome OVERWRITES=$($postReturnPoisonLines.Count) GUARD=$stackGuardOutcome"
           Write-Host "P0_HEAP=$heapPoisonOutcome OVERWRITES=$($heapOverwriteLines.Count) GC_COLLECTED=$($heapCollected.Count) GC_MOVED=$($heapMoved.Count) GUARD=$heapGuardOutcome"
           Write-Host "P0_NATIVE_GUARD=PROTECTED:$($guardProtectedLines.Count) ACCESS_EVENTS:$($guardAccessLines.Count) ACCESS_COUNT:$guardAccessCount PRE_RETURN:$guardPreReturnAccessCount"
           Write-Host "P0_CRASH_DUMPS=$(if ($runnerSummary) {$runnerSummary.w3wpCrashDumps} else {'UNKNOWN'}) APP_EVENTS=$(if ($runnerSummary) {$runnerSummary.w3wpApplicationEvents} else {'UNKNOWN'})"

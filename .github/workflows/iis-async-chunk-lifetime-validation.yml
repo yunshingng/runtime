@@ -233,7 +233,7 @@ jobs:
               if ($line -match 'IIS-NATIVE-PENDING-TRACE event=PENDING' -and $line -match 'chunks=(\d+)') {
                 if ([int]$Matches[1] -ge 8) { $pending.Add($line) }
               }
-              if ($line -match '\[IIS-CHUNK-LIFETIME-OBSERVER\] pending=true') { $observers.Add($line) }
+              if ($line -match '\[IIS-CHUNK-LIFETIME-OBSERVER\].*pending=true') { $observers.Add($line) }
               if ($line -match 'IIS-POST-RETURN-STACK-DESCRIPTOR-OVERWRITE sequence=') { $postReturnPoisonLines.Add($line) }
             }
           }

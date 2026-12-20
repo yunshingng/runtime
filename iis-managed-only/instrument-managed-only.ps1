@@ -306,7 +306,10 @@ internal static class IisManagedTtdMarkers
         if (operation.DiagnosticSequence <= 0)
         {
             var sequence = Interlocked.Increment(ref _sequence);
-            if (sequence > MaxOperations) throw new InvalidOperationException("Diagnostic marker capacity exhausted.");
+            if (sequence > MaxOperations)
+            {
+                throw new InvalidOperationException("Diagnostic marker capacity exhausted.");
+            }
             operation.DiagnosticSequence = sequence;
         }
 

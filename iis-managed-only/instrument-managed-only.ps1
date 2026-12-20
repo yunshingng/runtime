@@ -67,8 +67,7 @@ $stackReplacement = @'
                 DiagnosticChunkCount = chunkCount;
                 DiagnosticDescriptorSize = sizeof(HTTP_DATA_CHUNK);
                 DiagnosticHeapArray = false;
-                if (GetType().Name == "WebSocketWriteOperation" &&
-                    System.IO.File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors"))
+                if (System.IO.File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors"))
                 {
                     var descriptorByteCount = checked(chunkCount * sizeof(HTTP_DATA_CHUNK));
                     DiagnosticDescriptorSnapshot = new ReadOnlySpan<byte>((void*)chunks, descriptorByteCount).ToArray();
@@ -288,8 +287,7 @@ internal static class IisManagedTtdMarkers
 
     internal static void SchedulePostReturnStackPoison(AsyncWriteOperationBase operation)
     {
-        if (operation.GetType().Name != "WebSocketWriteOperation" ||
-            operation.DiagnosticHeapArray || !operation.DiagnosticPoisonMarkerExists ||
+        if (operation.DiagnosticHeapArray || !operation.DiagnosticPoisonMarkerExists ||
             operation.DiagnosticDescriptorAddress == 0 || operation.DiagnosticChunkCount <= 0 ||
             operation.DiagnosticDescriptorSize <= 0 || operation.DiagnosticSequence <= 0 ||
             operation.DiagnosticDescriptorSnapshot is null)

@@ -78,13 +78,21 @@ app.MapGet("/stream-segments", async (HttpContext context) =>
     var segmentSize = ParseBounded(context.Request.Query["segmentSize"].ToString(), 65536, 4096, 1048576);
     var segments = ParseBounded(context.Request.Query["segments"].ToString(), 256, 2, 512);
     var writer = context.Response.BodyWriter;
+    var batchSegments = ParseBounded(context.Request.Query["batchSegments"].ToString(), segments, 1, segments);
     for (var i = 0; i < segments && !context.RequestAborted.IsCancellationRequested; i++)
     {
         var memory = writer.GetMemory(segmentSize);
         memory.Span[..segmentSize].Fill((byte)'S');
         writer.Advance(segmentSize);
+
+        // Optionally flush multiple descriptor batches in one response. This forces
+        // repeated async WriteEntityChunks calls with fMoreData=true while the response
+        // is still in progress, rather than only testing the final body flush.
+        if ((i + 1) % batchSegments == 0 || i + 1 == segments)
+        {
+            await writer.FlushAsync(context.RequestAborted);
+        }
     }
-    await writer.FlushAsync(context.RequestAborted);
 });
 
 app.Map("/ws-send", async (HttpContext context) =>

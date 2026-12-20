@@ -341,6 +341,7 @@ jobs:
               poisonOutput = $poisonOutput.Trim()
             } | ConvertTo-Json -Depth 6 | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'runtime-uaf-behavior-proof.json')
             Write-Host "RUNTIME_UAF_BEHAVIOR_PROOF=$behaviorResult MATCHED_SEQUENCES=$($matchedPoisonSequences -join ',')"
+          }
           if ($stack.Count -eq 0) { Write-Warning 'No pending stack descriptor sample; analyzing heap branch only.' }
           if ($heap.Count -eq 0) { Write-Warning 'No pending heap descriptor sample; analyzing stack branch only.' }
           $pending | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'managed-pending.log')

@@ -10,7 +10,7 @@ on:
         description: 'Also capture a Time Travel Debugging trace (slower, optional)'
         type: boolean
         required: false
-        default: false
+        default: true
 
 permissions:
   contents: read
@@ -176,7 +176,7 @@ jobs:
           "TTD_PATH=$ttdExe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Write-Host "TTD_RECORDER=$ttdExe"
 
-      - name: Run IIS with original ANCM and managed-only markers
+      - name: Run IIS HTTP response writes with original ANCM and managed-only markers
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -187,12 +187,8 @@ jobs:
           Set-Content -LiteralPath (Join-Path $markerRoot 'enable-force-descriptor-gc') -Value 'Force compacting GC after every captured pending write.'
           $trace = Join-Path $env:RUNNER_TEMP 'iis-stock-ancm-managed-only.run'
           $runArgs = @('-LabRoot',$lab,'-AspNetCoreRoot',$env:ASPNETCORE_SOURCE,'-RuntimeVersion',$env:RUNTIME_VERSION,'-TargetFramework',$env:TARGET_FRAMEWORK,'-Port','8086','-ClientSeconds','30','-EvidenceName','managed-only-ttd')
-          $runArgs += '-WebSocketAsyncWriteProbe'
-          if ($env:RECORD_TTD -eq 'true') {
-            $runArgs += @('-TtdExecutablePath',$env:TTD_PATH,'-TtdTracePath',$trace)
-          } else {
-            $runArgs += '-PostReturnStackDescriptorPoison'
-          }
+          if ($env:RECORD_TTD -ne 'true') { throw 'TTD is required for HTTP descriptor lifetime validation; enable record_ttd.' }
+          $runArgs += @('-TtdExecutablePath',$env:TTD_PATH,'-TtdTracePath',$trace)
 
           $harnessFailure = $null
           try {
@@ -253,34 +249,21 @@ jobs:
               if ($line -match 'IIS-POST-RETURN-STACK-DESCRIPTOR-POISON-SKIPPED') { $postReturnPoisonSkippedLines.Add($line) }
             }
           }
-          $baselineFile = if ($env:RECORD_TTD -eq 'true') { 'ttd-stack-baseline-integrity.txt' } else { 'post-return-stack-baseline-integrity.txt' }
-          $baselinePath = Join-Path $evidenceRoot $baselineFile
-          $poisonPath = Join-Path $evidenceRoot 'ttd-stack-post-return-descriptor-poison-integrity.txt'
-          if (-not (Test-Path $baselinePath)) { throw 'WebSocket baseline response evidence missing.' }
-          if (-not (Test-Path $poisonPath)) { throw 'WebSocket post-return poison response evidence missing.' }
+          $baselinePath = Join-Path $evidenceRoot 'ttd-stack-baseline-integrity.txt'
+          $stackPoisonPath = Join-Path $evidenceRoot 'ttd-stack-post-return-descriptor-poison-integrity.txt'
+          $heapPath = Join-Path $evidenceRoot 'ttd-heap-natural-request-integrity.txt'
+          if (-not (Test-Path $baselinePath)) { throw 'HTTP stack baseline response evidence missing.' }
+          if (-not (Test-Path $stackPoisonPath)) { throw 'HTTP post-return stack-descriptor response evidence missing.' }
+          if (-not (Test-Path $heapPath)) { throw 'HTTP heap-descriptor response evidence missing.' }
           $baselineOutput = Get-Content -Raw $baselinePath
-          $poisonOutput = Get-Content -Raw $poisonPath
-          if ($baselineOutput -notmatch '(?m)^RESULT=PASS\b') { throw "Unpoisoned WebSocket baseline did not pass: $baselineOutput" }
-          # Heap descriptor collection is validated below from weakAliveAfterGC=false; stack poison events are not required for the heap WebSocket branch.
-          $poisonOutcome = if ($postReturnPoisonLines.Count -eq 0) { 'OVERWRITE_SKIPPED_STACK_REUSED_OR_COMPLETED' } elseif ($poisonOutput -match '(?m)^RESULT=FAIL\b') { 'RESPONSE_CORRUPTED' } elseif ($poisonOutput -match '(?m)^RESULT=PASS\b') { 'NO_CORRUPTION' } else { 'INCONCLUSIVE' }
-          [ordered]@{
-            outcome=$poisonOutcome
-            baseline='PASS'
-            poisonOutput=$poisonOutput.Trim()
-            poisonEvents=$postReturnPoisonLines.Count
-            poisonSkippedEvents=$postReturnPoisonSkippedLines.Count
-            events=@($postReturnPoisonLines)
-            skipped=@($postReturnPoisonSkippedLines)
-          } | ConvertTo-Json -Depth 5 | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'post-return-poison-result.json')
-          Write-Host "POST_RETURN_DESCRIPTOR_POISON_OUTCOME=$poisonOutcome EVENTS=$($postReturnPoisonLines.Count) SKIPPED=$($postReturnPoisonSkippedLines.Count)"
-          if ($poisonOutcome -eq 'INCONCLUSIVE') { throw "Post-return poison client returned no interpretable result: $poisonOutput" }
-          if ($poisonOutcome -eq 'RESPONSE_CORRUPTED' -and $poisonOutput -notmatch '(?m)^RESULT=FAIL error=.*(truncated/oversized response|response pattern mismatch|length mismatch|server closed|ConnectionError|ConnectionResetError|TimeoutError|timed out|incomplete WebSocket)') {
-            throw "Poisoned response failed for an unrelated reason; refusing to classify it as descriptor corruption: $poisonOutput"
+          $stackPoisonOutput = Get-Content -Raw $stackPoisonPath
+          $heapOutput = Get-Content -Raw $heapPath
+          if ($baselineOutput -notmatch '(?m)^RESULT=PASS\b') { throw "Unmodified HTTP stack baseline did not pass: $baselineOutput" }
+          if ($heapOutput -notmatch '(?m)^RESULT=PASS\b') { throw "HTTP heap-descriptor control did not pass: $heapOutput" }
+          if ($stackPoisonOutput -notmatch '(?m)^RESULT=PASS\b' -and $stackPoisonOutput -notmatch '(?m)^RESULT=FAIL\b') {
+            throw "HTTP post-return stack-descriptor probe returned no interpretable result: $stackPoisonOutput"
           }
-          if ($pending.Count -eq 0) { throw 'No asynchronous pending descriptor writes were recorded.' }
-          if ($webSocketPending.Count -eq 0) { throw 'No WebSocketWriteOperation entered asynchronous pending; WebSocket path was not exercised.' }
-          $webSocketPending | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'websocket-pending.log')
-          Write-Host "WEBSOCKET_PENDING_WRITES=$($webSocketPending.Count)"
+          if ($pending.Count -eq 0) { throw 'No asynchronous HTTP pending descriptor writes were recorded.' }
 
           $observerBySequence = @{}
           foreach ($line in $observers) {
@@ -349,8 +332,8 @@ jobs:
             } | ConvertTo-Json -Depth 6 | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'runtime-uaf-behavior-proof.json')
             Write-Host "RUNTIME_UAF_BEHAVIOR_RESULT=$behaviorResult MATCHED_SEQUENCES=$($matchedPoisonSequences -join ',')"
           }
-          if ($stack.Count -eq 0) { Write-Warning 'No pending stack descriptor sample; analyzing heap branch only.' }
-          if ($heap.Count -eq 0) { Write-Warning 'No pending heap descriptor sample; analyzing stack branch only.' }
+          if ($stack.Count -eq 0) { throw 'No pending HTTP stack-descriptor sample below the 128-chunk threshold was observed.' }
+          if ($heap.Count -eq 0) { throw 'No pending HTTP heap-descriptor sample at or above the 128-chunk threshold was observed.' }
           $pending | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'managed-pending.log')
           $observers | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'managed-lifetime-observers.log')
           $heapCollected | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'heap-descriptor-collected.log')
@@ -402,13 +385,19 @@ jobs:
             $_.pc -match '^0x[0-9a-fA-F]+$'
           })
           $candidateCount = $stackNativeReads.Count + $heapNativeReads.Count
-          $webSocketPendingRecords = @(Get-Content -LiteralPath (Join-Path $evidence 'websocket-pending.log'))
-          $webSocketRows = @($rows | Where-Object { $_.operation_type -match 'WebSocketWriteOperation' })
-          $webSocketReads = @($webSocketRows | Where-Object { $_.access -eq 'READ' })
-          $webSocketReadsBeforeCallbackEntry = @($webSocketReads | Where-Object { $_.phase -in @('AFTER_RETURN_BEFORE_POST_GC','AFTER_POST_GC_BEFORE_CALLBACK') })
-          $webSocketReadsInCallback = @($webSocketReads | Where-Object { $_.phase -eq 'IN_CALLBACK' })
-          $webSocketNativeReads = @($webSocketReads | Where-Object { $_.module -match $nativePattern -and $_.pc -match '^0x[0-9a-fA-F]+$' })
-          $webSocketAncmReads = @($webSocketReads | Where-Object { $_.module -match 'aspnetcorev2_inprocess' -and $_.pc -match '^0x[0-9a-fA-F]+$' })
+          $pendingRecords = @(Get-Content -LiteralPath $pendingLog)
+          $stackPendingRecords = @($pendingRecords | Where-Object {
+            if ($_ -match 'chunks=(\d+)') { [int]$Matches[1] -lt 128 } else { $false }
+          })
+          $heapPendingRecords = @($pendingRecords | Where-Object {
+            if ($_ -match 'chunks=(\d+)') { [int]$Matches[1] -ge 128 } else { $false }
+          })
+          $httpRows = @($rows | Where-Object { $_.operation_type -notmatch 'WebSocketWriteOperation' })
+          $httpReads = @($httpRows | Where-Object { $_.access -eq 'READ' })
+          $httpReadsBeforeCallbackEntry = @($httpReads | Where-Object { $_.phase -in @('AFTER_RETURN_BEFORE_POST_GC','AFTER_POST_GC_BEFORE_CALLBACK') })
+          $httpReadsInCallback = @($httpReads | Where-Object { $_.phase -eq 'IN_CALLBACK' })
+          $httpNativeReads = @($httpReads | Where-Object { $_.module -match $nativePattern -and $_.pc -match '^0x[0-9a-fA-F]+$' })
+          $httpAncmReads = @($httpReads | Where-Object { $_.module -match 'aspnetcorev2_inprocess' -and $_.pc -match '^0x[0-9a-fA-F]+$' })
           $moduleSummary = @($rows | Group-Object operation_type,module,phase,access | ForEach-Object {
             [ordered]@{ operationType=$_.Group[0].operation_type; module=$_.Group[0].module; phase=$_.Group[0].phase; access=$_.Group[0].access; count=$_.Count }
           })
@@ -424,19 +413,21 @@ jobs:
             heapDescriptorInvalidatedSequences = $heapInvalidatedSequences
             candidateHeapNativeReadsAfterInvalidation = $heapNativeReads.Count
             candidateNativeReads = $candidateCount
-            webSocketPendingWrites = $webSocketPendingRecords.Count
-            webSocketDescriptorAccessRows = $webSocketRows.Count
-            webSocketReadsAfterReturnThroughCallbackExit = $webSocketReads.Count
-            webSocketReadsBeforeCallbackEntry = $webSocketReadsBeforeCallbackEntry.Count
-            webSocketReadsInCompletionCallback = $webSocketReadsInCallback.Count
-            webSocketCandidateNativeReads = $webSocketNativeReads.Count
-            webSocketAncmReadsAfterReturn = $webSocketAncmReads.Count
+            pendingWrites = $pendingRecords.Count
+            stackPendingWrites = $stackPendingRecords.Count
+            heapPendingWrites = $heapPendingRecords.Count
+            httpDescriptorAccessRows = $httpRows.Count
+            httpReadsAfterReturnThroughCallbackExit = $httpReads.Count
+            httpReadsBeforeCallbackEntry = $httpReadsBeforeCallbackEntry.Count
+            httpReadsInCompletionCallback = $httpReadsInCallback.Count
+            httpCandidateNativeReads = $httpNativeReads.Count
+            httpAncmReadsAfterReturn = $httpAncmReads.Count
             instructionBytesCaptured = $true
             modulePhaseSummary = $moduleSummary
-            candidateSamples = @(($webSocketNativeReads + $stackNativeReads + $heapNativeReads) | Select-Object -First 150 | ForEach-Object {
+            candidateSamples = @(($httpNativeReads + $stackNativeReads + $heapNativeReads) | Select-Object -First 150 | ForEach-Object {
               [ordered]@{ sequence=$_.sequence; operationType=$_.operation_type; branch=$_.branch; chunks=$_.chunks; pc=$_.pc; instructionBytes=$_.instruction_bytes; stackPointer=$_.stack_pointer; framePointer=$_.frame_pointer; stackSnapshot=$_.stack_snapshot; address=$_.address; size=$_.size; phase=$_.phase; module=$_.module; threadId=$_.thread_id }
             })
-            result = $(if ($webSocketAncmReads.Count -gt 0) { 'WEBSOCKET_ANCM_DESCRIPTOR_READ_AFTER_RETURN_OBSERVED' } elseif ($webSocketNativeReads.Count -gt 0) { 'WEBSOCKET_NATIVE_READ_CANDIDATES_REQUIRE_INSTRUCTION_REVIEW' } elseif ($candidateCount -gt 0) { 'CANDIDATE_NATIVE_READS_REQUIRE_INSTRUCTION_REVIEW' } else { 'NO_NATIVE_READ_PROOF_OBSERVED' })
+            result = $(if ($httpAncmReads.Count -gt 0) { 'HTTP_ANCM_DESCRIPTOR_READ_AFTER_RETURN_OBSERVED' } elseif ($httpNativeReads.Count -gt 0) { 'HTTP_NATIVE_READ_CANDIDATES_REQUIRE_INSTRUCTION_REVIEW' } elseif ($candidateCount -gt 0) { 'CANDIDATE_NATIVE_READS_REQUIRE_INSTRUCTION_REVIEW' } else { 'NO_NATIVE_READ_PROOF_OBSERVED' })
           }
           $summary | ConvertTo-Json -Depth 10 | Set-Content -Encoding UTF8 (Join-Path $evidence 'stock-ancm-ttd-summary.json')
           "candidate_reads=$candidateCount" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8

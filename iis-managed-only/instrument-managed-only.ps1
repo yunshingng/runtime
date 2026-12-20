@@ -370,6 +370,9 @@ internal static class IisManagedTtdMarkers
     private delegate int GuardProbeGetCountDelegate(int sequence);
 
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int GuardProbeTriggerReadDelegate(int sequence);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private delegate bool GuardProbeGetEventDelegate(int sequence, int phase, out NativeGuardEvent destination);
 
@@ -385,6 +388,7 @@ internal static class IisManagedTtdMarkers
     private static GuardProbeSetPhaseDelegate? _guardProbeSetCompletionEntered;
     private static GuardProbeSetPhaseDelegate? _guardProbeSetSelfTestActive;
     private static GuardProbeGetCountDelegate? _guardProbeGetSelfTestCount;
+    private static GuardProbeTriggerReadDelegate? _guardProbeTriggerRead;
     private static GuardProbeGetCountDelegate? _guardProbeGetPreReturnCount;
     private static GuardProbeGetEventDelegate? _guardProbeGetEvent;
     private static GuardProbeUnregisterDelegate? _guardProbeUnregister;
@@ -411,6 +415,7 @@ internal static class IisManagedTtdMarkers
                 _guardProbeSetCompletionEntered = Marshal.GetDelegateForFunctionPointer<GuardProbeSetPhaseDelegate>(NativeLibrary.GetExport(module, "GuardProbeSetCompletionEntered"));
                 _guardProbeSetSelfTestActive = Marshal.GetDelegateForFunctionPointer<GuardProbeSetPhaseDelegate>(NativeLibrary.GetExport(module, "GuardProbeSetSelfTestActive"));
                 _guardProbeGetSelfTestCount = Marshal.GetDelegateForFunctionPointer<GuardProbeGetCountDelegate>(NativeLibrary.GetExport(module, "GuardProbeGetSelfTestCount"));
+                _guardProbeTriggerRead = Marshal.GetDelegateForFunctionPointer<GuardProbeTriggerReadDelegate>(NativeLibrary.GetExport(module, "GuardProbeTriggerRead"));
                 _guardProbeGetPreReturnCount = Marshal.GetDelegateForFunctionPointer<GuardProbeGetCountDelegate>(NativeLibrary.GetExport(module, "GuardProbeGetPreReturnCount"));
                 _guardProbeGetEvent = Marshal.GetDelegateForFunctionPointer<GuardProbeGetEventDelegate>(NativeLibrary.GetExport(module, "GuardProbeGetEvent"));
                 _guardProbeUnregister = Marshal.GetDelegateForFunctionPointer<GuardProbeUnregisterDelegate>(NativeLibrary.GetExport(module, "GuardProbeUnregister"));
@@ -459,6 +464,12 @@ internal static class IisManagedTtdMarkers
     {
         EnsureNativeGuardProbeLoaded();
         return _guardProbeSetSelfTestActive!(sequence, value);
+    }
+
+    private static int GuardProbeTriggerRead(int sequence)
+    {
+        EnsureNativeGuardProbeLoaded();
+        return _guardProbeTriggerRead!(sequence);
     }
 
     private static int GuardProbeGetSelfTestCount(int sequence)
@@ -854,6 +865,42 @@ internal static class IisManagedTtdMarkers
             }
 
             state.Protected = true;
+
+            // Positive control in the exact post-lifetime / pre-completion window.
+            // A native read must fault through the same VEH and exact descriptor page;
+            // it is counted as a self-test, never as an IIS stale-access event.
+            if (!state.CompletionEntered)
+            {
+                var selfTestBefore = GuardProbeGetSelfTestCount(sequence);
+                if (GuardProbeSetSelfTestActive(sequence, 1) == 0)
+                {
+                    throw new InvalidOperationException($"Could not enable post-return guard self-test for sequence {sequence}.");
+                }
+
+                int nativeReadResult;
+                try
+                {
+                    nativeReadResult = GuardProbeTriggerRead(sequence);
+                }
+                finally
+                {
+                    GuardProbeSetSelfTestActive(sequence, 0);
+                }
+
+                var selfTestAfter = GuardProbeGetSelfTestCount(sequence);
+                if (nativeReadResult < 0 || selfTestAfter != selfTestBefore + 1)
+                {
+                    throw new InvalidOperationException($"Post-return native PAGE_GUARD self-test failed for sequence {sequence}: before={selfTestBefore}, after={selfTestAfter}, readResult={nativeReadResult}.");
+                }
+
+                if (!VirtualProtect(state.Address, state.Size, PageReadWrite | PageGuard, out _))
+                {
+                    throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "VirtualProtect after post-return native PAGE_GUARD self-test failed.");
+                }
+                state.Protected = true;
+                Log($"IIS-GUARD-DESCRIPTOR-PAGE-POSTRETURN-SELFTEST sequence={sequence} address={Hex(state.Address)} lifetimeEnded=true completionEntered=false expectedFaults=1 observedFaults={selfTestAfter - selfTestBefore} handler=native module=IisGuardProbe.dll result=PASS");
+            }
+
             Log($"IIS-GUARD-DESCRIPTOR-PAGE-PROTECTED sequence={sequence} address={Hex(state.Address)} stage=after-InvokeOperation-return completionEnteredBeforeReturn={state.CompletionEntered.ToString().ToLowerInvariant()} mode=PAGE_GUARD");
         }
     }

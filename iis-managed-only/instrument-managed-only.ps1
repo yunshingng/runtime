@@ -59,26 +59,46 @@ $stackAnchor = @'
 $stackAnchor = & $normalize $stackAnchor
 if (([regex]::Matches($base,[regex]::Escape($stackAnchor.TrimEnd()))).Count -ne 1) { throw 'Expected one stack descriptor allocation.' }
 $stackReplacement = @'
-            var chunks = stackalloc HTTP_DATA_CHUNK[chunkCount];
-            hr = WriteSequence(_requestHandler, chunkCount, _buffer, chunks, out completionExpected);
-            if (completionExpected)
+            var guardPageMode = System.IO.File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-guard-page-descriptors");
+            if (guardPageMode)
             {
-                DiagnosticDescriptorAddress = (nint)chunks;
-                DiagnosticChunkCount = chunkCount;
-                DiagnosticDescriptorSize = sizeof(HTTP_DATA_CHUNK);
-                DiagnosticHeapArray = false;
-                if (System.IO.File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors"))
+                var descriptorByteCount = checked(chunkCount * sizeof(HTTP_DATA_CHUNK));
+                DiagnosticSequence = IisManagedTtdMarkers.AllocateSequence();
+                var guardedChunks = (HTTP_DATA_CHUNK*)IisManagedTtdMarkers.AllocateGuardPage(DiagnosticSequence, descriptorByteCount);
+                try
                 {
-                    var descriptorByteCount = checked(chunkCount * sizeof(HTTP_DATA_CHUNK));
-                    DiagnosticSequence = IisManagedTtdMarkers.AllocateSequence();
-                    // The native async WriteEntityChunks call has returned with
-                    // completionExpected=true. Mutate the descriptor array now,
-                    // while this stackalloc is still in scope, to test whether the
-                    // async consumer retained pDataChunks beyond the API return.
-                    new Span<byte>((void*)chunks, descriptorByteCount).Fill(0xA5);
-                    DiagnosticPoisonApplied = true;
-                    Console.Error.WriteLine(
-                        $"IIS-PENDING-STACK-DESCRIPTOR-POISON sequence={DiagnosticSequence} descriptors=0x{unchecked((ulong)DiagnosticDescriptorAddress):X} bytes={descriptorByteCount} stage=after-WriteEntityChunks-return-before-InvokeOperation-return pattern=0xA5");
+                    hr = WriteSequence(_requestHandler, chunkCount, _buffer, guardedChunks, out completionExpected);
+                    if (completionExpected)
+                    {
+                        DiagnosticDescriptorAddress = (nint)guardedChunks;
+                        DiagnosticChunkCount = chunkCount;
+                        DiagnosticDescriptorSize = sizeof(HTTP_DATA_CHUNK);
+                        DiagnosticHeapArray = false;
+                        DiagnosticPoisonMarkerExists = true;
+                        Console.Error.WriteLine(
+                            $"IIS-GUARD-DESCRIPTOR-PAGE-PENDING sequence={DiagnosticSequence} descriptors=0x{unchecked((ulong)DiagnosticDescriptorAddress):X} bytes={descriptorByteCount} chunks={chunkCount}");
+                    }
+                    else
+                    {
+                        IisManagedTtdMarkers.ReleaseGuardPage(DiagnosticSequence, "synchronous-completion");
+                    }
+                }
+                catch
+                {
+                    IisManagedTtdMarkers.ReleaseGuardPage(DiagnosticSequence, "invoke-threw");
+                    throw;
+                }
+            }
+            else
+            {
+                var chunks = stackalloc HTTP_DATA_CHUNK[chunkCount];
+                hr = WriteSequence(_requestHandler, chunkCount, _buffer, chunks, out completionExpected);
+                if (completionExpected)
+                {
+                    DiagnosticDescriptorAddress = (nint)chunks;
+                    DiagnosticChunkCount = chunkCount;
+                    DiagnosticDescriptorSize = sizeof(HTTP_DATA_CHUNK);
+                    DiagnosticHeapArray = false;
                 }
             }
 '@
@@ -240,7 +260,41 @@ namespace Microsoft.AspNetCore.Server.IIS.Core.IO;
 // replacement ANCM DLL, ReadProcessMemory, or WriteProcessMemory is used.
 internal static class IisManagedTtdMarkers
 {
+#pragma warning disable SYSLIB1054, IDE0011 // Test-only Win32 guard-page helpers and compact checks.
     private static readonly object DiagnosticLogGate = new();
+    private const uint MemCommit = 0x1000;
+    private const uint MemReserve = 0x2000;
+    private const uint MemRelease = 0x8000;
+    private const uint PageNoAccess = 0x01;
+    private const uint PageReadWrite = 0x04;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern nint VirtualAlloc(nint address, nuint size, uint allocationType, uint protect);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool VirtualProtect(nint address, nuint size, uint newProtect, out uint oldProtect);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool VirtualFree(nint address, nuint size, uint freeType);
+
+    private sealed class GuardPageState
+    {
+        internal readonly nint Address;
+        internal readonly nuint Size;
+        internal readonly object Gate = new();
+        internal bool Protected;
+        internal bool CompletionEntered;
+
+        internal GuardPageState(nint address, nuint size)
+        {
+            Address = address;
+            Size = size;
+        }
+    }
+
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<int, GuardPageState> GuardPages = new();
 
     private static void Log(string message)
     {
@@ -300,6 +354,90 @@ internal static class IisManagedTtdMarkers
             Sequence = sequence;
             Operation = operation;
             Snapshot = snapshot;
+        }
+    }
+
+    internal static nint AllocateGuardPage(int sequence, int descriptorBytes)
+    {
+        var pageSize = System.Environment.SystemPageSize;
+        if (sequence <= 0 || descriptorBytes <= 0 || descriptorBytes > pageSize)
+        {
+            throw new System.ArgumentOutOfRangeException(nameof(descriptorBytes),
+                $"Guard-page test requires 1..{pageSize} bytes; got {descriptorBytes}.");
+        }
+
+        var address = VirtualAlloc(0, (nuint)pageSize, MemReserve | MemCommit, PageReadWrite);
+        if (address == 0)
+        {
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "VirtualAlloc for descriptor guard page failed.");
+        }
+
+        var state = new GuardPageState(address, (nuint)pageSize);
+        if (!GuardPages.TryAdd(sequence, state))
+        {
+            VirtualFree(address, 0, MemRelease);
+            throw new System.InvalidOperationException($"Guard-page sequence {sequence} already exists.");
+        }
+
+        Log($"IIS-GUARD-DESCRIPTOR-PAGE-ALLOCATED sequence={sequence} address={Hex(address)} pageBytes={pageSize} descriptorBytes={descriptorBytes}");
+        return address;
+    }
+
+    internal static void ProtectGuardPageAfterReturn(int sequence)
+    {
+        if (!GuardPages.TryGetValue(sequence, out var state)) return;
+        lock (state.Gate)
+        {
+            if (state.CompletionEntered)
+            {
+                Log($"IIS-GUARD-DESCRIPTOR-PAGE-SKIPPED sequence={sequence} reason=completion-entered-before-return-marker");
+                return;
+            }
+
+            if (!VirtualProtect(state.Address, state.Size, PageNoAccess, out _))
+            {
+                var error = Marshal.GetLastWin32Error();
+                Log($"IIS-GUARD-DESCRIPTOR-PAGE-PROTECT-FAILED sequence={sequence} address={Hex(state.Address)} win32={error}");
+                throw new System.ComponentModel.Win32Exception(error, "VirtualProtect(PAGE_NOACCESS) failed.");
+            }
+
+            state.Protected = true;
+            Log($"IIS-GUARD-DESCRIPTOR-PAGE-PROTECTED sequence={sequence} address={Hex(state.Address)} stage=after-InvokeOperation-return");
+        }
+    }
+
+    internal static void MarkGuardPageCompletionEntry(int sequence)
+    {
+        if (!GuardPages.TryGetValue(sequence, out var state)) return;
+        lock (state.Gate)
+        {
+            state.CompletionEntered = true;
+            Log($"IIS-GUARD-DESCRIPTOR-PAGE-COMPLETION-ENTERED sequence={sequence} protected={state.Protected.ToString().ToLowerInvariant()}");
+        }
+    }
+
+    internal static void ReleaseGuardPage(int sequence, string reason)
+    {
+        if (!GuardPages.TryRemove(sequence, out var state)) return;
+        lock (state.Gate)
+        {
+            if (state.Protected)
+            {
+                if (!VirtualProtect(state.Address, state.Size, PageReadWrite, out _))
+                {
+                    var error = Marshal.GetLastWin32Error();
+                    Log($"IIS-GUARD-DESCRIPTOR-PAGE-RESTORE-FAILED sequence={sequence} win32={error}");
+                }
+                else
+                {
+                    Log($"IIS-GUARD-DESCRIPTOR-PAGE-UNPROTECTED sequence={sequence} stage=completion-exit");
+                }
+
+                state.Protected = false;
+            }
+
+            var released = VirtualFree(state.Address, 0, MemRelease);
+            Log($"IIS-GUARD-DESCRIPTOR-PAGE-RELEASED sequence={sequence} reason={reason} success={released.ToString().ToLowerInvariant()}");
         }
     }
 
@@ -425,8 +563,9 @@ internal static class IisManagedTtdMarkers
             return;
         }
 
-        // Publish the return marker and release a pre-queued worker before this
-        // method performs any other descriptor-related diagnostics.
+        // Protect the independent descriptor page as soon as the managed
+        // InvokeOperation frame has returned. A stale native access now faults.
+        ProtectGuardPageAfterReturn(sequence);
         PublishReturnBoundary(sequence);
         MarkPendingReturnDiagnostics(operation, sequence);
     }
@@ -494,6 +633,7 @@ internal static class IisManagedTtdMarkers
     {
         if (sequence > 0 && sequence <= MaxOperations)
         {
+            MarkGuardPageCompletionEntry(sequence);
             if (PendingPoisonRequests.TryGetValue(sequence, out var request))
             {
                 lock (request.Gate)
@@ -514,6 +654,7 @@ internal static class IisManagedTtdMarkers
         {
             Store(CompletionExitPin, sequence);
             PendingPoisonRequests.TryRemove(sequence, out _);
+            ReleaseGuardPage(sequence, "completion-exit");
         }
     }
 }

@@ -74,7 +74,7 @@ $stackReplacement = @'
                         DiagnosticChunkCount = chunkCount;
                         DiagnosticDescriptorSize = sizeof(HTTP_DATA_CHUNK);
                         DiagnosticHeapArray = false;
-                        DiagnosticPoisonMarkerExists = true;
+                        DiagnosticPoisonMarkerExists = false;
                         Console.Error.WriteLine(
                             $"IIS-GUARD-DESCRIPTOR-PAGE-PENDING sequence={DiagnosticSequence} descriptors=0x{unchecked((ulong)DiagnosticDescriptorAddress):X} bytes={descriptorByteCount} chunks={chunkCount}");
                     }
@@ -889,7 +889,7 @@ internal static class IisManagedTtdMarkers
         // schedule a one-shot overwrite of the original expired stack descriptors.
         ProtectGuardPageAfterReturn(sequence);
         PoisonGuardPageDescriptors(sequence, operation);
-        if (!operation.DiagnosticHeapArray && operation.DiagnosticPoisonMarkerExists)
+        if (!operation.DiagnosticHeapArray && operation.DiagnosticPoisonMarkerExists && operation.DiagnosticDescriptorSnapshot is not null)
         {
             SchedulePostReturnStackPoison(operation);
         }

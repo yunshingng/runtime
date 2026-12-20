@@ -971,35 +971,49 @@ internal static class IisManagedTtdMarkers
 
             var selfTestCount = GuardProbeGetSelfTestCount(sequence);
             var preReturnCount = GuardProbeGetPreReturnCount(sequence);
-            var preEvent = default(NativeGuardEvent);
-            var postEvent = default(NativeGuardEvent);
-            if (!GuardProbeGetEvent(sequence, 0, out preEvent))
+            var preReadEvent = default(NativeGuardEvent);
+            var postReadEvent = default(NativeGuardEvent);
+            var preWriteEvent = default(NativeGuardEvent);
+            var postWriteEvent = default(NativeGuardEvent);
+            if (!GuardProbeGetEvent(sequence, 0, out preReadEvent) ||
+                !GuardProbeGetEvent(sequence, 1, out postReadEvent) ||
+                !GuardProbeGetEvent(sequence, 2, out preWriteEvent) ||
+                !GuardProbeGetEvent(sequence, 3, out postWriteEvent))
             {
-                Log($"IIS-GUARD-DESCRIPTOR-PAGE-NATIVE-EVENT-ERROR sequence={sequence} phase=PRE_POISON");
-            }
-            if (!GuardProbeGetEvent(sequence, 1, out postEvent))
-            {
-                Log($"IIS-GUARD-DESCRIPTOR-PAGE-NATIVE-EVENT-ERROR sequence={sequence} phase=POST_POISON");
-            }
-
-            if (preEvent.Count > 0)
-            {
-                var kind = preEvent.AccessKind == 0 ? "READ" : preEvent.AccessKind == 1 ? "WRITE" : preEvent.AccessKind == 8 ? "EXECUTE" : "OTHER";
-                var pc = unchecked((nint)preEvent.InstructionPointer);
-                var address = unchecked((nint)preEvent.FaultAddress);
-                var module = ModuleNameForAddress(pc).Replace(' ', '_');
-                Log($"IIS-GUARD-DESCRIPTOR-PAGE-ACCESS sequence={sequence} kind={kind} address={Hex(address)} pc={Hex(pc)} module={module} threadId={preEvent.ThreadId} completionEntered={preEvent.CompletionEntered == 1} descriptorLifetimeEnded={preEvent.LifetimeEnded == 1} descriptorPoisonApplied=false phase=PRE_POISON handler=native");
-            }
-            if (postEvent.Count > 0)
-            {
-                var kind = postEvent.AccessKind == 0 ? "READ" : postEvent.AccessKind == 1 ? "WRITE" : postEvent.AccessKind == 8 ? "EXECUTE" : "OTHER";
-                var pc = unchecked((nint)postEvent.InstructionPointer);
-                var address = unchecked((nint)postEvent.FaultAddress);
-                var module = ModuleNameForAddress(pc).Replace(' ', '_');
-                Log($"IIS-GUARD-DESCRIPTOR-PAGE-ACCESS sequence={sequence} kind={kind} address={Hex(address)} pc={Hex(pc)} module={module} threadId={postEvent.ThreadId} completionEntered={postEvent.CompletionEntered == 1} descriptorLifetimeEnded={postEvent.LifetimeEnded == 1} descriptorPoisonApplied={postEvent.PoisonApplied == 1} phase=POST_POISON handler=native");
+                Log($"IIS-GUARD-DESCRIPTOR-PAGE-NATIVE-EVENT-ERROR sequence={sequence} phases=0,1,2,3");
             }
 
-            Log($"IIS-GUARD-DESCRIPTOR-PAGE-ACCESS-SUMMARY sequence={sequence} count={preEvent.Count + postEvent.Count} selfTestCount={selfTestCount} preReturnCount={preReturnCount} descriptorPoisonApplied={state.DescriptorPoisonApplied} poisonedChunks={state.DescriptorPoisonChunks} poisonedBytes={state.DescriptorPoisonBytes} handler=native");
+            if (preReadEvent.Count > 0)
+            {
+                var pc = unchecked((nint)preReadEvent.InstructionPointer);
+                var address = unchecked((nint)preReadEvent.FaultAddress);
+                var module = ModuleNameForAddress(pc).Replace(' ', '_');
+                Log($"IIS-GUARD-DESCRIPTOR-PAGE-ACCESS sequence={sequence} kind=READ address={Hex(address)} pc={Hex(pc)} module={module} threadId={preReadEvent.ThreadId} completionEntered={preReadEvent.CompletionEntered == 1} descriptorLifetimeEnded={preReadEvent.LifetimeEnded == 1} descriptorPoisonApplied=false phase=PRE_POISON handler=native");
+            }
+            if (preWriteEvent.Count > 0)
+            {
+                var pc = unchecked((nint)preWriteEvent.InstructionPointer);
+                var address = unchecked((nint)preWriteEvent.FaultAddress);
+                var module = ModuleNameForAddress(pc).Replace(' ', '_');
+                Log($"IIS-GUARD-DESCRIPTOR-PAGE-ACCESS sequence={sequence} kind=WRITE address={Hex(address)} pc={Hex(pc)} module={module} threadId={preWriteEvent.ThreadId} completionEntered={preWriteEvent.CompletionEntered == 1} descriptorLifetimeEnded={preWriteEvent.LifetimeEnded == 1} descriptorPoisonApplied=false phase=PRE_POISON handler=native");
+            }
+            if (postReadEvent.Count > 0)
+            {
+                var pc = unchecked((nint)postReadEvent.InstructionPointer);
+                var address = unchecked((nint)postReadEvent.FaultAddress);
+                var module = ModuleNameForAddress(pc).Replace(' ', '_');
+                Log($"IIS-GUARD-DESCRIPTOR-PAGE-ACCESS sequence={sequence} kind=READ address={Hex(address)} pc={Hex(pc)} module={module} threadId={postReadEvent.ThreadId} completionEntered={postReadEvent.CompletionEntered == 1} descriptorLifetimeEnded={postReadEvent.LifetimeEnded == 1} descriptorPoisonApplied={postReadEvent.PoisonApplied == 1} phase=POST_POISON handler=native");
+            }
+            if (postWriteEvent.Count > 0)
+            {
+                var pc = unchecked((nint)postWriteEvent.InstructionPointer);
+                var address = unchecked((nint)postWriteEvent.FaultAddress);
+                var module = ModuleNameForAddress(pc).Replace(' ', '_');
+                Log($"IIS-GUARD-DESCRIPTOR-PAGE-ACCESS sequence={sequence} kind=WRITE address={Hex(address)} pc={Hex(pc)} module={module} threadId={postWriteEvent.ThreadId} completionEntered={postWriteEvent.CompletionEntered == 1} descriptorLifetimeEnded={postWriteEvent.LifetimeEnded == 1} descriptorPoisonApplied={postWriteEvent.PoisonApplied == 1} phase=POST_POISON handler=native");
+            }
+
+            var nativeAccessCount = preReadEvent.Count + postReadEvent.Count + preWriteEvent.Count + postWriteEvent.Count;
+            Log($"IIS-GUARD-DESCRIPTOR-PAGE-ACCESS-SUMMARY sequence={sequence} count={nativeAccessCount} selfTestCount={selfTestCount} preReturnCount={preReturnCount} descriptorPoisonApplied={state.DescriptorPoisonApplied} poisonedChunks={state.DescriptorPoisonChunks} poisonedBytes={state.DescriptorPoisonBytes} handler=native");
 
             var comparison = state.PoisonSnapshot ?? state.LifetimeBaseline;
             if (comparison is not null)

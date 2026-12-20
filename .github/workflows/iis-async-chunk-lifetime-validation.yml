@@ -341,6 +341,17 @@ jobs:
           $heapUnchanged | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'heap-descriptor-not-invalidated.log')
           Write-Host "PENDING=$($pending.Count) STACK=$($stack.Count) HEAP=$($heap.Count) HEAP_COLLECTED=$($heapCollected.Count) HEAP_MOVED=$($heapMoved.Count) HEAP_UNCHANGED=$($heapUnchanged.Count)"
 
+      - name: Upload HTTP runtime evidence before TTD replay
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: iis-http-runtime-evidence
+          path: |
+            iis-async-chunk-lifetime/evidence/managed-only-ttd/**
+            !iis-async-chunk-lifetime/evidence/managed-only-ttd/iis-worker.ttd.run
+          if-no-files-found: warn
+          retention-days: 1
+
       - name: Replay exact descriptor ranges
         if: ${{ always() && (inputs.record_ttd == true || github.event_name == 'push') }}
         id: ttd_analysis

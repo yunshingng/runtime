@@ -92,7 +92,7 @@ def verify_one(url, mode, size, iterations, segments, segment_size, delay_ms, re
             "status": response.status,
             "bytes": received,
             "sha256": digest.hexdigest(),
-            "integrity": "PROBE_COMPLETE" if mode == "structure-poison-segments" else "PASS",
+            "integrity": "PROBE_COMPLETE" if mode in ("structure-poison-segments", "structure-poison-stream") else "PASS",
             "mode": mode,
             "poisonBytes": poison_bytes,
             "originalBytes": original_bytes,

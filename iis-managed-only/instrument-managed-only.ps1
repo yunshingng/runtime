@@ -742,24 +742,9 @@ internal static class IisManagedTtdMarkers
             }
             finally
             {
-                // Preserve a native access in the post-lifetime / pre-poison window,
-                // then reset the primary slot so a later access can prove consumption
-                // of the replacement Z-backed descriptors.
-                if (state.GuardAccessCount > 0)
-                {
-                    Volatile.Write(ref state.PrePoisonGuardAccessCount, state.GuardAccessCount);
-                    Interlocked.Exchange(ref state.PrePoisonGuardAccessPc, Interlocked.Read(ref state.GuardAccessPc));
-                    Interlocked.Exchange(ref state.PrePoisonGuardAccessAddress, Interlocked.Read(ref state.GuardAccessAddress));
-                    Volatile.Write(ref state.PrePoisonGuardAccessKind, state.GuardAccessKind);
-                    Volatile.Write(ref state.PrePoisonGuardAccessThreadId, state.GuardAccessThreadId);
-                    Volatile.Write(ref state.PrePoisonGuardAccessAfterCompletionEntry, state.GuardAccessAfterCompletionEntry);
-                    Volatile.Write(ref state.PrePoisonGuardAccessAfterLifetimeEnded, state.GuardAccessAfterLifetimeEnded);
-                }
-                Interlocked.Exchange(ref state.GuardAccessCount, 0);
-                Interlocked.Exchange(ref state.GuardAccessPc, 0);
-                Interlocked.Exchange(ref state.GuardAccessAddress, 0);
-                Volatile.Write(ref state.GuardAccessAfterPoison, 0);
-                Volatile.Write(ref state.GuardAccessAfterLifetimeEnded, 0);
+                // The native VEH keeps pre-poison and post-poison events in separate
+                // event slots; re-arm PAGE_GUARD so the next native descriptor access
+                // is captured after the replacement Z-backed fields are published.
                 if (!VirtualProtect(state.Address, state.Size, PageReadWrite | PageGuard, out _))
                 {
                     state.Protected = false;

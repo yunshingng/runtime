@@ -411,11 +411,11 @@ int main(int argc, char** argv)
                 pcCursor->SetPosition(event.position);
                 const uint64_t pc = static_cast<uint64_t>(pcCursor->GetProgramCounter());
                 std::string instructionBytes;
-                const auto codeRange = pcCursor->QueryMemoryRange(GuestAddress{pc}, QueryMemoryPolicy::MostAccurate);
-                if (codeRange.Size > 0 && codeRange.BaseAddress != nullptr)
+                const auto codeRange = pcCursor->QueryMemoryRange(GuestAddress{pc}, QueryMemoryPolicy::GloballyAggressive);
+                if (codeRange.Memory.Size > 0 && codeRange.Memory.BaseAddress != nullptr)
                 {
-                    auto const* bytes = static_cast<uint8_t const*>(codeRange.BaseAddress);
-                    const size_t byteCount = static_cast<size_t>(std::min<uint64_t>(16, codeRange.Size));
+                    auto const* bytes = static_cast<uint8_t const*>(codeRange.Memory.BaseAddress);
+                    const size_t byteCount = static_cast<size_t>(std::min<uint64_t>(16, static_cast<uint64_t>(codeRange.Memory.Size)));
                     std::ostringstream byteStream;
                     byteStream << std::hex << std::setfill('0');
                     for (size_t byteIndex = 0; byteIndex < byteCount; ++byteIndex)

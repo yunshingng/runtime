@@ -552,6 +552,10 @@ try {
     Start-Sleep -Seconds 4
     Get-ChildItem $logs -Filter 'stdout*.log' -ErrorAction SilentlyContinue |
         ForEach-Object { Copy-Item $_.FullName (Join-Path $evidenceRoot $_.Name) -Force }
+    $diagnosticLog = Join-Path $logs 'iis-lifetime-diagnostics.log'
+    if (Test-Path -LiteralPath $diagnosticLog) {
+        Copy-Item -LiteralPath $diagnosticLog -Destination (Join-Path $evidenceRoot 'iis-lifetime-diagnostics.log') -Force
+    }
     Get-ChildItem $logs -Filter 'stdout*.log' -ErrorAction SilentlyContinue |
         Select-String -Pattern 'IIS-CHUNK-LIFETIME' |
         ForEach-Object { $_.Line } | Set-Content (Join-Path $evidenceRoot 'instrumentation-markers.txt')

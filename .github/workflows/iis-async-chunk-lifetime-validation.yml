@@ -186,7 +186,6 @@ jobs:
           New-Item -ItemType Directory -Force -Path $evidenceRoot,$markerRoot | Out-Null
           Set-Content -LiteralPath (Join-Path $markerRoot 'enable-force-descriptor-gc') -Value 'Force compacting GC after every captured pending write.'
           Set-Content -LiteralPath (Join-Path $markerRoot 'enable-guard-page-descriptors') -Value 'Use guarded descriptor storage to capture post-return native access.'
-          Set-Content -LiteralPath (Join-Path $markerRoot 'enable-guard-page-heap-descriptors') -Value 'Use guarded descriptor storage for heap branch and capture post-return native access.'
           $trace = Join-Path $env:RUNNER_TEMP 'iis-stock-ancm-managed-only.run'
           $runArgs = @('-LabRoot',$lab,'-AspNetCoreRoot',$env:ASPNETCORE_SOURCE,'-RuntimeVersion',$env:RUNTIME_VERSION,'-TargetFramework',$env:TARGET_FRAMEWORK,'-Port','8086','-ClientSeconds','30','-EvidenceName','managed-only-ttd')
           if ($env:RECORD_TTD -eq 'true') {
@@ -503,8 +502,8 @@ jobs:
           if-no-files-found: warn
           retention-days: 1
 
-      - name: Upload raw TTD trace only when native-read candidates exist
-        if: always() && steps.ttd_analysis.outcome == 'success' && steps.ttd_analysis.outputs.candidate_reads != '0'
+      - name: Upload raw TTD trace for independent replay review
+        if: always() && env.RECORD_TTD == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: iis-managed-only-stock-ancm-raw-ttd

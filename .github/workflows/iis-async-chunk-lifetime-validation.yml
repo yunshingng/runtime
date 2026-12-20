@@ -300,14 +300,14 @@ jobs:
           if (-not (Test-Path $baselinePath)) { throw "HTTP stack baseline response evidence missing: $baselineName" }
           if (-not (Test-Path $stackPoisonPath)) { throw 'HTTP post-return stack-descriptor response evidence missing.' }
           if (-not (Test-Path $heapPath)) { throw "HTTP heap-descriptor control evidence missing: $heapName" }
-          if (-not (Test-Path $heapPoisonPath)) { throw 'HTTP immediate heap-descriptor poison response evidence missing.' }
+          if ($env:RECORD_TTD -ne 'true' -and -not (Test-Path $heapPoisonPath)) { throw 'HTTP immediate heap-descriptor poison response evidence missing.' }
           $baselineOutput = Get-Content -Raw $baselinePath
           $stackPoisonOutput = Get-Content -Raw $stackPoisonPath
           $heapOutput = Get-Content -Raw $heapPath
-          $heapPoisonOutput = Get-Content -Raw $heapPoisonPath
+          $heapPoisonOutput = if ($env:RECORD_TTD -eq 'true') { 'SKIPPED_TTD_NATURAL_HEAP_TRACE' } else { Get-Content -Raw $heapPoisonPath }
           if ($baselineOutput -notmatch '(?m)^RESULT=PASS\b') { throw "Unmodified HTTP stack baseline did not pass: $baselineOutput" }
           if ($heapOutput -notmatch '(?m)^RESULT=PASS\b') { throw "HTTP heap-descriptor control did not pass: $heapOutput" }
-          if ($heapPoisonOutput -notmatch '(?m)^RESULT=PASS\b' -and $heapPoisonOutput -notmatch '(?m)^RESULT=FAIL\b') { throw "HTTP heap-descriptor poison response has no interpretable result: $heapPoisonOutput" }
+          if ($env:RECORD_TTD -ne 'true' -and $heapPoisonOutput -notmatch '(?m)^RESULT=PASS\b' -and $heapPoisonOutput -notmatch '(?m)^RESULT=FAIL\b') { throw "HTTP heap-descriptor poison response has no interpretable result: $heapPoisonOutput" }
           if ($stackPoisonOutput -notmatch '(?m)^RESULT=PASS\b' -and $stackPoisonOutput -notmatch '(?m)^RESULT=FAIL\b') {
             throw "HTTP post-return stack-descriptor probe returned no interpretable result: $stackPoisonOutput"
           }

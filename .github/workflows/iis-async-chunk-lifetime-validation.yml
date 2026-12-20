@@ -235,6 +235,7 @@ jobs:
           $webSocketPending = [System.Collections.Generic.List[string]]::new()
           $observers = [System.Collections.Generic.List[string]]::new()
           $postReturnPoisonLines = [System.Collections.Generic.List[string]]::new()
+          $postReturnHeapPoisonLines = [System.Collections.Generic.List[string]]::new()
           $postReturnPoisonSkippedLines = [System.Collections.Generic.List[string]]::new()
           foreach ($file in $logFiles) {
             if ($file.FullName -ne $diagnosticLogPath) {
@@ -249,6 +250,7 @@ jobs:
               }
               if ($line -match '\[IIS-CHUNK-LIFETIME-OBSERVER\].*pending=true') { $observers.Add($line) }
               if ($line -match 'IIS-PENDING-STACK-DESCRIPTOR-POISON sequence=' -and $line -notmatch 'SKIPPED') { $postReturnPoisonLines.Add($line) }
+              if ($line -match 'IIS-PENDING-HEAP-DESCRIPTOR-POISON sequence=' -and $line -notmatch 'SKIPPED') { $postReturnHeapPoisonLines.Add($line) }
               if ($line -match 'IIS-POST-RETURN-STACK-DESCRIPTOR-POISON-SKIPPED') { $postReturnPoisonSkippedLines.Add($line) }
             }
           }
@@ -262,14 +264,18 @@ jobs:
           $baselinePath = Join-Path $evidenceRoot $baselineName
           $stackPoisonPath = Join-Path $evidenceRoot 'ttd-stack-post-return-descriptor-poison-integrity.txt'
           $heapPath = Join-Path $evidenceRoot $heapName
+          $heapPoisonPath = Join-Path $evidenceRoot 'post-return-heap-descriptor-poison-integrity.txt'
           if (-not (Test-Path $baselinePath)) { throw "HTTP stack baseline response evidence missing: $baselineName" }
           if (-not (Test-Path $stackPoisonPath)) { throw 'HTTP post-return stack-descriptor response evidence missing.' }
           if (-not (Test-Path $heapPath)) { throw "HTTP heap-descriptor control evidence missing: $heapName" }
+          if (-not (Test-Path $heapPoisonPath)) { throw 'HTTP immediate heap-descriptor poison response evidence missing.' }
           $baselineOutput = Get-Content -Raw $baselinePath
           $stackPoisonOutput = Get-Content -Raw $stackPoisonPath
           $heapOutput = Get-Content -Raw $heapPath
+          $heapPoisonOutput = Get-Content -Raw $heapPoisonPath
           if ($baselineOutput -notmatch '(?m)^RESULT=PASS\b') { throw "Unmodified HTTP stack baseline did not pass: $baselineOutput" }
           if ($heapOutput -notmatch '(?m)^RESULT=PASS\b') { throw "HTTP heap-descriptor control did not pass: $heapOutput" }
+          if ($heapPoisonOutput -notmatch '(?m)^RESULT=PASS\b' -and $heapPoisonOutput -notmatch '(?m)^RESULT=FAIL\b') { throw "HTTP heap-descriptor poison response has no interpretable result: $heapPoisonOutput" }
           if ($stackPoisonOutput -notmatch '(?m)^RESULT=PASS\b' -and $stackPoisonOutput -notmatch '(?m)^RESULT=FAIL\b') {
             throw "HTTP post-return stack-descriptor probe returned no interpretable result: $stackPoisonOutput"
           }
@@ -336,25 +342,53 @@ jobs:
             } else {
               'NO_POISON_EVENT'
             }
-            $behaviorResult = if ($poisonOutcome -eq 'RESPONSE_CORRUPTED' -and $matchedPoisonSequences.Count -gt 0) {
+            $matchedHeapPoisonSequences = @()
+            foreach ($heapPoisonLine in $postReturnHeapPoisonLines) {
+              $heapPoisonMatch = [regex]::Match($heapPoisonLine, 'sequence=(\d+)')
+              if (-not $heapPoisonMatch.Success) { continue }
+              $sequence = $heapPoisonMatch.Groups[1].Value
+              $pendingLine = @($pending | Where-Object { $_ -match "sequence=$sequence(\s|$)" } | Select-Object -First 1)
+              if ($pendingLine.Count -eq 0) { continue }
+              $countMatch = [regex]::Match($pendingLine[0], 'chunks=(\d+)')
+              if ($countMatch.Success -and [int]$countMatch.Groups[1].Value -ge 128) {
+                $matchedHeapPoisonSequences += $sequence
+              }
+            }
+            $heapPoisonOutcome = if ($postReturnHeapPoisonLines.Count -gt 0 -and $heapPoisonOutput -match '(?m)^RESULT=FAIL\b') {
+              'RESPONSE_CORRUPTED'
+            } elseif ($postReturnHeapPoisonLines.Count -gt 0 -and $heapPoisonOutput -match '(?m)^RESULT=PASS\b') {
+              'NO_CORRUPTION'
+            } else {
+              'NO_HEAP_POISON_EVENT'
+            }
+            $stackProved = $poisonOutcome -eq 'RESPONSE_CORRUPTED' -and $matchedPoisonSequences.Count -gt 0
+            $heapProved = $heapPoisonOutcome -eq 'RESPONSE_CORRUPTED' -and $matchedHeapPoisonSequences.Count -gt 0
+            $stackNegative = $poisonOutcome -eq 'NO_CORRUPTION' -and $matchedPoisonSequences.Count -gt 0
+            $heapNegative = $heapPoisonOutcome -eq 'NO_CORRUPTION' -and $matchedHeapPoisonSequences.Count -gt 0
+            $behaviorResult = if ($stackProved -or $heapProved) {
               'RUNTIME_STALE_DESCRIPTOR_DEPENDENCY_PROVED'
-            } elseif ($poisonOutcome -eq 'NO_CORRUPTION' -and $matchedPoisonSequences.Count -gt 0) {
+            } elseif ($stackNegative -and $heapNegative) {
               'NO_STALE_DESCRIPTOR_DEPENDENCY_OBSERVED'
             } else {
-              'INCONCLUSIVE_NO_SAFE_OVERWRITE'
+              'INCONCLUSIVE_INCOMPLETE_DESCRIPTOR_BRANCH_COVERAGE'
             }
             [ordered]@{
               result = $behaviorResult
               runtime = $env:RUNTIME_VERSION
               stockAncmSha256 = $env:STOCK_ANCM_SHA256
               baselineResponse = 'PASS'
-              poisonedResponse = $poisonOutcome
+              poisonedStackResponse = $poisonOutcome
               pendingStackWrites = $stack.Count
-              postReturnPoisonEvents = $postReturnPoisonLines.Count
-              matchedSequences = $matchedPoisonSequences
-              poisonOutput = $stackPoisonOutput.Trim()
+              stackPoisonEvents = $postReturnPoisonLines.Count
+              matchedStackSequences = $matchedPoisonSequences
+              stackPoisonOutput = $stackPoisonOutput.Trim()
+              poisonedHeapResponse = $heapPoisonOutcome
+              pendingHeapWrites = $heap.Count
+              heapPoisonEvents = $postReturnHeapPoisonLines.Count
+              matchedHeapSequences = $matchedHeapPoisonSequences
+              heapPoisonOutput = $heapPoisonOutput.Trim()
             } | ConvertTo-Json -Depth 6 | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'runtime-uaf-behavior-proof.json')
-            Write-Host "RUNTIME_UAF_BEHAVIOR_RESULT=$behaviorResult MATCHED_SEQUENCES=$($matchedPoisonSequences -join ',')"
+            Write-Host "RUNTIME_UAF_BEHAVIOR_RESULT=$behaviorResult STACK_MATCHED=$($matchedPoisonSequences -join ',') HEAP_MATCHED=$($matchedHeapPoisonSequences -join ',')"
           }
           if ($stack.Count -eq 0) { throw 'No pending HTTP stack-descriptor sample below the 128-chunk threshold was observed.' }
           if ($heap.Count -eq 0) { throw 'No pending HTTP heap-descriptor sample at or above the 128-chunk threshold was observed.' }

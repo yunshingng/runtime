@@ -53,9 +53,36 @@ jobs:
           if ($traces.Count -ne 1) { throw "Expected one prior TTD trace; found $($traces.Count)." }
           if ($pendingFiles.Count -ne 1) { throw "Expected one managed-pending.log; found $($pendingFiles.Count)." }
 
+          $priorCsvFiles = @(Get-ChildItem -LiteralPath $summaryRoot -Filter 'descriptor-accesses.csv' -File -Recurse)
+          if ($priorCsvFiles.Count -ne 1) { throw "Expected one original descriptor-access CSV; found $($priorCsvFiles.Count)." }
+          $positionExtractor = @'
+import csv, json, sys
+csv_path = sys.argv[1]
+with open(csv_path, newline="", encoding="utf-8-sig") as source:
+    for row in csv.DictReader(source):
+        if row.get("sequence") == "21":
+            fields = (
+                "return_sequence", "return_step",
+                "post_gc_sequence", "post_gc_step",
+                "completion_entry_sequence", "completion_entry_step",
+                "completion_exit_sequence", "completion_exit_step",
+            )
+            print(json.dumps({field: int(row[field]) for field in fields}))
+            break
+    else:
+        raise SystemExit("sequence 21 does not exist in the original descriptor CSV")
+'@
+          $positionJson = $positionExtractor | python - $priorCsvFiles[0].FullName
+          if ($LASTEXITCODE -ne 0) { throw 'Could not extract prior marker positions from original TTD CSV.' }
+          $positions = $positionJson | ConvertFrom-Json
+
           $out = Join-Path $env:RUNNER_TEMP 'iis-sequence21-register-evidence'
           $analysis = Join-Path $lab 'scripts\run-ttd-replay-analysis.ps1'
-          & $analysis -LabRoot $lab -TracePath $traces[0].FullName -NativeLogPath $pendingFiles[0].FullName -OutputDirectory $out -OnlySequence 21
+          & $analysis -LabRoot $lab -TracePath $traces[0].FullName -NativeLogPath $pendingFiles[0].FullName -OutputDirectory $out -OnlySequence 21 `
+            -ReturnSequence $positions.return_sequence -ReturnStep $positions.return_step `
+            -PostGcSequence $positions.post_gc_sequence -PostGcStep $positions.post_gc_step `
+            -CompletionEntrySequence $positions.completion_entry_sequence -CompletionEntryStep $positions.completion_entry_step `
+            -CompletionExitSequence $positions.completion_exit_sequence -CompletionExitStep $positions.completion_exit_step
 
           $csv = Join-Path $out 'descriptor-accesses.csv'
           if (-not (Test-Path -LiteralPath $csv)) { throw 'Targeted descriptor access CSV missing.' }

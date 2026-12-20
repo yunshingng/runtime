@@ -153,6 +153,25 @@ extern "C" __declspec(dllexport) int __stdcall GuardProbeInstall()
     return 1;
 }
 
+extern "C" __declspec(dllexport) int __stdcall GuardProbeUninstall()
+{
+    for (LONG sequence = 1; sequence < kMaxSequences; ++sequence)
+    {
+        if (InterlockedCompareExchange(&g_slots[sequence].Active, 0, 0) != 0)
+        {
+            return 0;
+        }
+    }
+
+    PVOID handler = InterlockedExchangePointer(&g_vectoredHandler, nullptr);
+    if (handler == nullptr)
+    {
+        return 1;
+    }
+
+    return RemoveVectoredExceptionHandler(handler) != 0 ? 1 : 0;
+}
+
 extern "C" __declspec(dllexport) int __stdcall GuardProbeRegister(
     int sequence, void* address, SIZE_T size)
 {

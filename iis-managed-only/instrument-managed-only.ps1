@@ -619,7 +619,7 @@ internal static class IisManagedTtdMarkers
 
     internal static unsafe void PoisonGuardPageDescriptors(int sequence, AsyncWriteOperationBase operation)
     {
-        if (!File.Exists(@"C:\\ProgramData\\IisAsyncChunkLifetimeLab\\enable-guard-page-descriptor-poison")) return;
+        if (!File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-guard-page-descriptor-poison")) return;
         if (!GuardPages.TryGetValue(sequence, out var state)) return;
 
         lock (state.Gate)

@@ -131,11 +131,14 @@ $heapReplacement = @'
                     hr = WriteSequence(_requestHandler, chunkCount, _buffer, guardedChunks, out completionExpected);
                     if (completionExpected)
                     {
+                        // This guarded heap path substitutes for the production fixed(array)
+                        // block. Mark the lifetime boundary immediately after WriteSequence
+                        // returns, which is where the original fixed scope would have ended.
+                        IisManagedTtdMarkers.MarkHeapDescriptorScopeExit(DiagnosticSequence);
                         DiagnosticDescriptorAddress = (nint)guardedChunks;
                         DiagnosticChunkCount = chunkCount;
                         DiagnosticDescriptorSize = sizeof(HTTP_DATA_CHUNK);
                         DiagnosticHeapArray = true;
-                        IisManagedTtdMarkers.MarkHeapDescriptorScopeExit(DiagnosticSequence);
                         Console.Error.WriteLine(
                             $"IIS-GUARD-HEAP-DESCRIPTOR-PAGE-PENDING sequence={DiagnosticSequence} descriptors=0x{unchecked((ulong)DiagnosticDescriptorAddress):X} bytes={descriptorByteCount} chunks={chunkCount}");
                     }
@@ -386,6 +389,13 @@ internal static class IisManagedTtdMarkers
         internal int GuardAccessAfterCompletionEntry;
         internal int GuardAccessAfterPoison;
         internal int GuardAccessAfterLifetimeEnded;
+        internal int PrePoisonGuardAccessCount;
+        internal long PrePoisonGuardAccessPc;
+        internal long PrePoisonGuardAccessAddress;
+        internal int PrePoisonGuardAccessKind;
+        internal int PrePoisonGuardAccessThreadId;
+        internal int PrePoisonGuardAccessAfterCompletionEntry;
+        internal int PrePoisonGuardAccessAfterLifetimeEnded;
         internal GCHandle ReplacementPayloadPin;
         internal bool DescriptorPoisonApplied;
         internal int DescriptorPoisonChunks;
@@ -725,8 +735,19 @@ internal static class IisManagedTtdMarkers
             }
             finally
             {
-                // The next guard event must be a post-poison access, not an earlier
-                // access that happened before we replaced the descriptor payloads.
+                // Preserve a native access in the post-lifetime / pre-poison window,
+                // then reset the primary slot so a later access can prove consumption
+                // of the replacement Z-backed descriptors.
+                if (state.GuardAccessCount > 0)
+                {
+                    Volatile.Write(ref state.PrePoisonGuardAccessCount, state.GuardAccessCount);
+                    Interlocked.Exchange(ref state.PrePoisonGuardAccessPc, Interlocked.Read(ref state.GuardAccessPc));
+                    Interlocked.Exchange(ref state.PrePoisonGuardAccessAddress, Interlocked.Read(ref state.GuardAccessAddress));
+                    Volatile.Write(ref state.PrePoisonGuardAccessKind, state.GuardAccessKind);
+                    Volatile.Write(ref state.PrePoisonGuardAccessThreadId, state.GuardAccessThreadId);
+                    Volatile.Write(ref state.PrePoisonGuardAccessAfterCompletionEntry, state.GuardAccessAfterCompletionEntry);
+                    Volatile.Write(ref state.PrePoisonGuardAccessAfterLifetimeEnded, state.GuardAccessAfterLifetimeEnded);
+                }
                 Interlocked.Exchange(ref state.GuardAccessCount, 0);
                 Interlocked.Exchange(ref state.GuardAccessPc, 0);
                 Interlocked.Exchange(ref state.GuardAccessAddress, 0);
@@ -778,11 +799,17 @@ internal static class IisManagedTtdMarkers
             {
                 Log($"IIS-GUARD-DESCRIPTOR-PAGE-PRE-RETURN-ACCESS-SUMMARY sequence={sequence} count={state.PreReturnGuardAccessCount} stage=after-WriteEntityChunks-return-before-InvokeOperation-return");
             }
+            if (state.PrePoisonGuardAccessCount > 0)
+            {
+                var kind = state.PrePoisonGuardAccessKind == 0 ? "READ" : state.PrePoisonGuardAccessKind == 1 ? "WRITE" : state.PrePoisonGuardAccessKind == 8 ? "EXECUTE" : "OTHER";
+                var module = ModuleNameForAddress((nint)state.PrePoisonGuardAccessPc).Replace(' ', '_');
+                Log($"IIS-GUARD-DESCRIPTOR-PAGE-ACCESS sequence={sequence} kind={kind} address={Hex((nint)state.PrePoisonGuardAccessAddress)} pc={Hex((nint)state.PrePoisonGuardAccessPc)} module={module} threadId={state.PrePoisonGuardAccessThreadId} completionEntered={state.PrePoisonGuardAccessAfterCompletionEntry == 1} descriptorLifetimeEnded={state.PrePoisonGuardAccessAfterLifetimeEnded == 1} descriptorPoisonApplied=false phase=PRE_POISON stage=after-descriptor-lifetime-end-before-descriptor-poison");
+            }
             if (state.GuardAccessCount > 0)
             {
                 var kind = state.GuardAccessKind == 0 ? "READ" : state.GuardAccessKind == 1 ? "WRITE" : state.GuardAccessKind == 8 ? "EXECUTE" : "OTHER";
                 var module = ModuleNameForAddress((nint)state.GuardAccessPc).Replace(' ', '_');
-            Log($"IIS-GUARD-DESCRIPTOR-PAGE-ACCESS sequence={sequence} kind={kind} address={Hex((nint)state.GuardAccessAddress)} pc={Hex((nint)state.GuardAccessPc)} module={module} threadId={state.GuardAccessThreadId} completionEntered={state.GuardAccessAfterCompletionEntry == 1} descriptorLifetimeEnded={state.GuardAccessAfterLifetimeEnded == 1} descriptorPoisonApplied={state.GuardAccessAfterPoison == 1} stage=after-descriptor-lifetime-end-before-completion-exit");
+                Log($"IIS-GUARD-DESCRIPTOR-PAGE-ACCESS sequence={sequence} kind={kind} address={Hex((nint)state.GuardAccessAddress)} pc={Hex((nint)state.GuardAccessPc)} module={module} threadId={state.GuardAccessThreadId} completionEntered={state.GuardAccessAfterCompletionEntry == 1} descriptorLifetimeEnded={state.GuardAccessAfterLifetimeEnded == 1} descriptorPoisonApplied={state.GuardAccessAfterPoison == 1} phase=POST_POISON stage=after-descriptor-poison-before-completion-exit");
             }
             Log($"IIS-GUARD-DESCRIPTOR-PAGE-ACCESS-SUMMARY sequence={sequence} count={state.GuardAccessCount} preReturnCount={state.PreReturnGuardAccessCount} descriptorPoisonApplied={state.DescriptorPoisonApplied} poisonedChunks={state.DescriptorPoisonChunks} poisonedBytes={state.DescriptorPoisonBytes}");
             if (state.ReplacementPayloadPin.IsAllocated)

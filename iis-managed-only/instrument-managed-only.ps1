@@ -71,6 +71,7 @@ $stackReplacement = @'
                     hr = WriteSequence(_requestHandler, chunkCount, _buffer, guardedChunks, out completionExpected);
                     if (completionExpected)
                     {
+                        IisManagedTtdMarkers.CaptureDescriptorBaseline(DiagnosticSequence, descriptorByteCount);
                         DiagnosticDescriptorAddress = (nint)guardedChunks;
                         DiagnosticChunkCount = chunkCount;
                         DiagnosticDescriptorSize = sizeof(HTTP_DATA_CHUNK);
@@ -133,6 +134,9 @@ $heapReplacement = @'
                     hr = WriteSequence(_requestHandler, chunkCount, _buffer, guardedChunks, out completionExpected);
                     if (completionExpected)
                     {
+                        // Snapshot descriptors while the original fixed-equivalent scope is
+                        // still active; the next marker is the exact heap lifetime boundary.
+                        IisManagedTtdMarkers.CaptureDescriptorBaseline(DiagnosticSequence, descriptorByteCount);
                         // This guarded heap path substitutes for the production fixed(array)
                         // block. Mark the lifetime boundary immediately after WriteSequence
                         // returns, which is where the original fixed scope would have ended.
@@ -522,6 +526,8 @@ internal static class IisManagedTtdMarkers
         internal bool DescriptorPoisonApplied;
         internal int DescriptorPoisonChunks;
         internal int DescriptorPoisonBytes;
+        internal byte[]? LifetimeBaseline;
+        internal byte[]? PoisonSnapshot;
 
         internal GuardPageState(nint address, nint writableAlias, nint mappingHandle, nuint size)
         {
@@ -771,6 +777,25 @@ internal static class IisManagedTtdMarkers
         }
     }
 
+    internal static unsafe void CaptureDescriptorBaseline(int sequence, int descriptorBytes)
+    {
+        if (!GuardPages.TryGetValue(sequence, out var state)) return;
+        if (descriptorBytes <= 0 || (nuint)descriptorBytes > state.Size)
+        {
+            throw new ArgumentOutOfRangeException(nameof(descriptorBytes), $"Descriptor baseline length {descriptorBytes} exceeds guarded mapping {state.Size}.");
+        }
+
+        lock (state.Gate)
+        {
+            var active = GuardPages.TryGetValue(sequence, out var current) &&
+                System.Object.ReferenceEquals(current, state);
+            if (!active) return;
+
+            state.LifetimeBaseline = new ReadOnlySpan<byte>((void*)state.WritableAlias, descriptorBytes).ToArray();
+            Log($"IIS-GUARD-DESCRIPTOR-BASELINE sequence={sequence} bytes={descriptorBytes} phase=BEFORE_LIFETIME_END");
+        }
+    }
+
     internal static void MarkHeapDescriptorScopeExit(int sequence)
     {
         if (!GuardPages.TryGetValue(sequence, out var state)) return;
@@ -884,6 +909,8 @@ internal static class IisManagedTtdMarkers
                 state.DescriptorPoisonApplied = true;
                 state.DescriptorPoisonChunks = lengths.Length;
                 state.DescriptorPoisonBytes = checked((int)totalBytes);
+                var descriptorBytes = checked(operation.DiagnosticChunkCount * operation.DiagnosticDescriptorSize);
+                state.PoisonSnapshot = new ReadOnlySpan<byte>(chunks, descriptorBytes).ToArray();
                 if (GuardProbeSetPoisonApplied(sequence, 1) == 0)
                 {
                     throw new InvalidOperationException($"Native poison marker failed for sequence {sequence}.");
@@ -922,7 +949,7 @@ internal static class IisManagedTtdMarkers
         }
     }
 
-    internal static void ReleaseGuardPage(int sequence, string reason)
+    internal static unsafe void ReleaseGuardPage(int sequence, string reason)
     {
         if (!GuardPages.TryRemove(sequence, out var state)) return;
         lock (state.Gate)
@@ -973,6 +1000,19 @@ internal static class IisManagedTtdMarkers
             }
 
             Log($"IIS-GUARD-DESCRIPTOR-PAGE-ACCESS-SUMMARY sequence={sequence} count={preEvent.Count + postEvent.Count} selfTestCount={selfTestCount} preReturnCount={preReturnCount} descriptorPoisonApplied={state.DescriptorPoisonApplied} poisonedChunks={state.DescriptorPoisonChunks} poisonedBytes={state.DescriptorPoisonBytes} handler=native");
+
+            var comparison = state.PoisonSnapshot ?? state.LifetimeBaseline;
+            if (comparison is not null)
+            {
+                var currentDescriptors = new ReadOnlySpan<byte>((void*)state.WritableAlias, comparison.Length);
+                var changedBytes = 0;
+                for (var index = 0; index < comparison.Length; index++)
+                {
+                    if (currentDescriptors[index] != comparison[index]) changedBytes++;
+                }
+                var baselinePhase = state.PoisonSnapshot is not null ? "AFTER_POISON" : "BEFORE_LIFETIME_END";
+                Log($"IIS-GUARD-DESCRIPTOR-MUTATION sequence={sequence} phase={baselinePhase} comparedBytes={comparison.Length} changedBytes={changedBytes} source=native-shared-mapping");
+            }
 
             if (state.ReplacementPayloadPin.IsAllocated)
             {

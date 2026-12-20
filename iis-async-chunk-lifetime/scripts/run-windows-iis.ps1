@@ -438,11 +438,17 @@ try {
             $failure = "${Name}: $($_.Exception.Message)"
             if ($Name -eq 'ttd-stack-post-return-descriptor-poison') {
                 $poisonOutput = if (Test-Path $out) { Get-Content -Raw $out } else { '' }
-                if ($poisonOutput -match '(?m)^RESULT=FAIL\b') {
-                    [void]$poisonCaseResults.Add('ttd-stack-post-return-descriptor-poison=RESPONSE_CORRUPTED')
-                    Write-Warning "POST_RETURN_DESCRIPTOR_POISON_CORRUPTED_RESPONSE: $poisonOutput"
+                $guardLog = Join-Path $evidenceRoot 'iis-lifetime-diagnostics.log'
+                $guardProtected = if (Test-Path $guardLog) { (Select-String -Path $guardLog -Pattern 'IIS-GUARD-DESCRIPTOR-PAGE-PROTECTED').Count } else { 0 }
+                $guardUnprotected = if (Test-Path $guardLog) { (Select-String -Path $guardLog -Pattern 'IIS-GUARD-DESCRIPTOR-PAGE-UNPROTECTED').Count } else { 0 }
+                if ($poisonOutput -match '(?m)^RESULT=FAIL\b' -or ($guardProtected -gt $guardUnprotected)) {
+                    [void]$poisonCaseResults.Add('ttd-stack-post-return-descriptor-poison=GUARD_PAGE_FAULT_OR_RESPONSE_FAILURE')
+                    Write-Warning "POST_RETURN_GUARD_PAGE_PROBE_TRIGGERED: protected=$guardProtected unprotected=$guardUnprotected output=$poisonOutput"
+                } elseif ($guardProtected -gt 0 -and $guardUnprotected -gt 0) {
+                    [void]$poisonCaseResults.Add('ttd-stack-post-return-descriptor-poison=NO_GUARD_PAGE_FAULT_OBSERVED')
+                    Write-Warning "GUARD_PAGE_PROBE_COMPLETED_WITHOUT_OBSERVED_FAULT: $poisonOutput"
                 } else {
-                    [void]$caseFailures.Add("Post-return descriptor poison had no interpretable response corruption: $poisonOutput $($_.Exception.Message)")
+                    [void]$caseFailures.Add("Guard-page probe did not establish a protected pending interval: protected=$guardProtected unprotected=$guardUnprotected output=$poisonOutput $($_.Exception.Message)")
                     Write-Warning $caseFailures[$caseFailures.Count - 1]
                 }
             } elseif ($Mode -in @('poison-segments','structure-poison-segments')) {
@@ -478,13 +484,14 @@ try {
         Run-IntegrityCase 'delayed-structure-poison-stack-descriptor' '/stream-segments?segments=19&segmentSize=1048576' 'structure-poison-segments' 1 65536 128 19 1048576
         Run-IntegrityCase 'delayed-structure-poison-heap-descriptor' '/stream-segments?segments=243&segmentSize=65536' 'structure-poison-segments' 1 65536 128 243 65536
     } elseif ($PostReturnStackDescriptorPoison) {
-        # Runtime behavior proof independent of TTD: compare a clean response to one
-        # whose stack descriptors are cleared after InvokeOperation returns.
+        # Guard-page lifetime oracle: preserve the same sub-128 descriptor count,
+        # but use a dedicated page that becomes PAGE_NOACCESS after method return.
+        # A stale native dereference will fault at the exact descriptor address.
         $stage = 'post-return-poison-baseline'
         Say "STAGE=$stage"
         Run-IntegrityCase 'post-return-stack-baseline' '/stream-segments?segments=7&segmentSize=458752' 'segments' 1 65536 128 7 458752
-        $postReturnStackPoisonMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors'
-        'Clear expired stack descriptor bytes after managed return.' | Set-Content -Encoding UTF8 $postReturnStackPoisonMarkerPath
+        $postReturnStackPoisonMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-guard-page-descriptors'
+        'Protect descriptor page with PAGE_NOACCESS after managed return until async completion.' | Set-Content -Encoding UTF8 $postReturnStackPoisonMarkerPath
         try {
             $stage = 'post-return-poison-stack-request'
             Say "STAGE=$stage"
@@ -776,6 +783,10 @@ try {
         descriptorPoisonEnabled = [bool]$PoisonPendingDescriptors
         delayedDescriptorPoisonEnabled = [bool]$DelayedPoisonPendingDescriptors
         descriptorPoisonResults = @($poisonCaseResults)
+        guardPageAllocated = (Select-String -Path (Join-Path $evidenceRoot 'iis-lifetime-diagnostics.log') -Pattern 'IIS-GUARD-DESCRIPTOR-PAGE-ALLOCATED' -ErrorAction SilentlyContinue).Count
+        guardPageProtected = (Select-String -Path (Join-Path $evidenceRoot 'iis-lifetime-diagnostics.log') -Pattern 'IIS-GUARD-DESCRIPTOR-PAGE-PROTECTED' -ErrorAction SilentlyContinue).Count
+        guardPageUnprotected = (Select-String -Path (Join-Path $evidenceRoot 'iis-lifetime-diagnostics.log') -Pattern 'IIS-GUARD-DESCRIPTOR-PAGE-UNPROTECTED' -ErrorAction SilentlyContinue).Count
+        guardPageReleased = (Select-String -Path (Join-Path $evidenceRoot 'iis-lifetime-diagnostics.log') -Pattern 'IIS-GUARD-DESCRIPTOR-PAGE-RELEASED' -ErrorAction SilentlyContinue).Count
         stackPending = $stack.Count
         stackDescriptorsOutOfScopeWhilePending = $stackReturned.Count
         stackSamplesBelow128 = $stackSmall.Count

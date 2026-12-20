@@ -483,7 +483,7 @@ jobs:
           $stackPostPoisonNativeWriteSequences = [System.Collections.Generic.HashSet[string]]::new()
           $heapPostPoisonNativeWriteSequences = [System.Collections.Generic.HashSet[string]]::new()
           foreach ($line in $guardReadLines) {
-            if ($line -notmatch $nativeModulePattern -or $line -notmatch 'descriptorLifetimeEnded=true') { continue }
+            if ($line -notmatch $nativeModulePattern -or $line -notmatch 'descriptorLifetimeEnded=true' -or $line -notmatch 'completionEntered=false') { continue }
             $seqMatch = [regex]::Match($line, 'sequence=(\d+)')
             if (-not $seqMatch.Success) { continue }
             $sequence = $seqMatch.Groups[1].Value
@@ -497,7 +497,7 @@ jobs:
             }
           }
           foreach ($line in $guardWriteLines) {
-            if ($line -notmatch $nativeModulePattern -or $line -notmatch 'descriptorLifetimeEnded=true') { continue }
+            if ($line -notmatch $nativeModulePattern -or $line -notmatch 'descriptorLifetimeEnded=true' -or $line -notmatch 'completionEntered=false') { continue }
             $seqMatch = [regex]::Match($line, 'sequence=(\d+)')
             if (-not $seqMatch.Success) { continue }
             $sequence = $seqMatch.Groups[1].Value

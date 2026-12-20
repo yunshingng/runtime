@@ -433,7 +433,7 @@ try {
                 throw "Poison response client did not report a descriptor effect: $integrityOutput"
             }
             [void]$poisonCaseResults.Add("$Name=$($poisonEffectMatch.Groups[1].Value)")
-        } elseif ($Mode -eq 'structure-poison-segments') {
+        } elseif ($Mode -eq 'structure-poison-segments' -or $Mode -eq 'structure-poison-stream') {
             $structureEffectMatch = [regex]::Match($integrityOutput,'(?m)^DESCRIPTOR_STRUCTURE_POISON_EFFECT=(TRUNCATED_ALL_Z|NONE_ORIGINAL_S|FULL_LENGTH_ALL_Z|MIXED_OR_OTHER)\b')
             if (-not $structureEffectMatch.Success) {
                 throw "Structure-poison client did not report a descriptor effect: $integrityOutput"
@@ -457,7 +457,7 @@ try {
                     [void]$caseFailures.Add("Post-return descriptor poison had no interpretable response corruption: $poisonOutput $($_.Exception.Message)")
                     Write-Warning $caseFailures[$caseFailures.Count - 1]
                 }
-            } elseif ($Mode -in @('poison-segments','structure-poison-segments')) {
+            } elseif ($Mode -in @('poison-segments','structure-poison-segments','structure-poison-stream')) {
                 [void]$poisonCaseResults.Add("$Name=NO_POISON_EFFECT ($($_.Exception.Message))")
                 Write-Warning "Controlled poison did not produce the marker pattern: $failure"
             } else {

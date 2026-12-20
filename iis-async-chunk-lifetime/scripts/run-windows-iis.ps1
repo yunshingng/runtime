@@ -419,8 +419,12 @@ try {
             $guardEntered = if (Test-Path $guardLog) { (Select-String -Path $guardLog -Pattern 'IIS-GUARD-DESCRIPTOR-PAGE-COMPLETION-ENTERED').Count } else { 0 }
             $guardUnprotected = if (Test-Path $guardLog) { (Select-String -Path $guardLog -Pattern 'IIS-GUARD-DESCRIPTOR-PAGE-UNPROTECTED').Count } else { 0 }
             $guardReleased = if (Test-Path $guardLog) { (Select-String -Path $guardLog -Pattern 'IIS-GUARD-DESCRIPTOR-PAGE-RELEASED').Count } else { 0 }
-            if ($guardProtected -gt 0 -and $guardUnprotected -gt 0 -and $guardReleased -gt 0) {
-                [void]$poisonCaseResults.Add('ttd-stack-post-return-descriptor-poison=NO_GUARD_PAGE_FAULT_OBSERVED')
+            $guardAccess = if (Test-Path $guardLog) { (Select-String -Path $guardLog -Pattern 'IIS-GUARD-DESCRIPTOR-PAGE-ACCESS sequence=').Count } else { 0 }
+            if ($guardAccess -gt 0) {
+                [void]$poisonCaseResults.Add("ttd-stack-post-return-descriptor-poison=STALE_DESCRIPTOR_ACCESS_CAPTURED count=$guardAccess")
+                Write-Warning "POST_RETURN_DESCRIPTOR_ACCESS_CAPTURED: $((Select-String -Path $guardLog -Pattern 'IIS-GUARD-DESCRIPTOR-PAGE-ACCESS sequence=').Line -join '; ')"
+            } elseif ($guardProtected -gt 0 -and $guardUnprotected -gt 0 -and $guardReleased -gt 0) {
+                [void]$poisonCaseResults.Add('ttd-stack-post-return-descriptor-poison=NO_GUARD_PAGE_ACCESS_OBSERVED')
             } elseif ($guardProtected -gt $guardUnprotected) {
                 [void]$poisonCaseResults.Add('ttd-stack-post-return-descriptor-poison=GUARD_PAGE_REMAINS_PROTECTED_CALLBACK_DID_NOT_COMPLETE')
             } else {
@@ -813,6 +817,7 @@ try {
         guardPageProtected = (Select-String -Path (Join-Path $evidenceRoot 'iis-lifetime-diagnostics.log') -Pattern 'IIS-GUARD-DESCRIPTOR-PAGE-PROTECTED' -ErrorAction SilentlyContinue).Count
         guardPageUnprotected = (Select-String -Path (Join-Path $evidenceRoot 'iis-lifetime-diagnostics.log') -Pattern 'IIS-GUARD-DESCRIPTOR-PAGE-UNPROTECTED' -ErrorAction SilentlyContinue).Count
         guardPageReleased = (Select-String -Path (Join-Path $evidenceRoot 'iis-lifetime-diagnostics.log') -Pattern 'IIS-GUARD-DESCRIPTOR-PAGE-RELEASED' -ErrorAction SilentlyContinue).Count
+        guardPageAccessEvents = (Select-String -Path (Join-Path $evidenceRoot 'iis-lifetime-diagnostics.log') -Pattern 'IIS-GUARD-DESCRIPTOR-PAGE-ACCESS sequence=' -ErrorAction SilentlyContinue).Count
         stackPending = $stack.Count
         stackDescriptorsOutOfScopeWhilePending = $stackReturned.Count
         stackSamplesBelow128 = $stackSmall.Count

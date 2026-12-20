@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - research/iis-async-chunk-behavior-net10-20261219
+      - research/iis-ttd-original-descriptor-20261221
   workflow_dispatch:
     inputs:
       record_ttd:
@@ -28,7 +29,7 @@ jobs:
       RUNTIME_VERSION: '10.0.16'
       SOURCE_REF: 'v10.0.16'
       TARGET_FRAMEWORK: 'net10.0'
-      RECORD_TTD: ${{ inputs.record_ttd == true }}
+      RECORD_TTD: ${{ inputs.record_ttd == true || github.event_name == 'push' }}
 
     steps:
       - name: Verify isolated elevated Windows runner
@@ -183,7 +184,7 @@ jobs:
           Write-Host "NATIVE_GUARD_PROBE=$dll SHA256=$hash"
 
       - name: Install Microsoft TTD recorder
-        if: ${{ inputs.record_ttd == true }}
+        if: ${{ inputs.record_ttd == true || github.event_name == 'push' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -223,8 +224,16 @@ jobs:
           $markerRoot = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab'
           New-Item -ItemType Directory -Force -Path $evidenceRoot,$markerRoot | Out-Null
           Set-Content -LiteralPath (Join-Path $markerRoot 'enable-force-descriptor-gc') -Value 'Force compacting GC after every captured pending write.'
-          Set-Content -LiteralPath (Join-Path $markerRoot 'enable-guard-page-descriptors') -Value 'Register native PAGE_GUARD on each exact descriptor range passed to IIS.'
-          Set-Content -LiteralPath (Join-Path $markerRoot 'enable-guard-page-heap-descriptors') -Value 'Register native PAGE_GUARD on heap descriptor ranges passed to IIS.'
+          if ($env:RECORD_TTD -eq 'true') {
+            # TTD must follow the production stackalloc/fixed descriptor addresses.
+            # Guard-page mode substitutes independent mapped pages and invalidates this trace.
+            Remove-Item -LiteralPath (Join-Path $markerRoot 'enable-guard-page-descriptors') -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath (Join-Path $markerRoot 'enable-guard-page-heap-descriptors') -Force -ErrorAction SilentlyContinue
+            Write-Host 'TTD_DESCRIPTOR_BACKING=original-stackalloc-and-fixed-array'
+          } else {
+            Set-Content -LiteralPath (Join-Path $markerRoot 'enable-guard-page-descriptors') -Value 'Register native PAGE_GUARD on each exact descriptor range passed to IIS.'
+            Set-Content -LiteralPath (Join-Path $markerRoot 'enable-guard-page-heap-descriptors') -Value 'Register native PAGE_GUARD on heap descriptor ranges passed to IIS.'
+          }
           $trace = Join-Path $env:RUNNER_TEMP 'iis-stock-ancm-managed-only.run'
           $runArgs = @('-LabRoot',$lab,'-AspNetCoreRoot',$env:ASPNETCORE_SOURCE,'-RuntimeVersion',$env:RUNTIME_VERSION,'-TargetFramework',$env:TARGET_FRAMEWORK,'-Port','8086','-ClientSeconds','30','-EvidenceName','managed-only-ttd')
           if ($env:RECORD_TTD -eq 'true') {
@@ -643,8 +652,8 @@ jobs:
           Write-Host "P0_NATIVE_GUARD=PROTECTED:$($guardProtectedLines.Count) ACCESS_EVENTS:$($guardAccessLines.Count) ACCESS_COUNT:$guardAccessCount PRE_RETURN:$guardPreReturnAccessCount"
           Write-Host "P0_CRASH_DUMPS=$(if ($runnerSummary) {$runnerSummary.w3wpCrashDumps} else {'UNKNOWN'}) APP_EVENTS=$(if ($runnerSummary) {$runnerSummary.w3wpApplicationEvents} else {'UNKNOWN'})"
 
-      - name: Replay exact descriptor ranges
-        if: ${{ always() && inputs.record_ttd == true }}
+      - name: Replay exact original descriptor ranges
+        if: ${{ always() && (inputs.record_ttd == true || github.event_name == 'push') }}
         id: ttd_analysis
         shell: pwsh
         run: |
@@ -719,8 +728,8 @@ jobs:
           if-no-files-found: warn
           retention-days: 1
 
-      - name: Upload raw TTD trace only when native-read candidates exist
-        if: always() && steps.ttd_analysis.outcome == 'success' && steps.ttd_analysis.outputs.candidate_reads != '0'
+      - name: Upload raw TTD trace for independent forensic review
+        if: always() && steps.ttd_analysis.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: iis-managed-only-stock-ancm-raw-ttd

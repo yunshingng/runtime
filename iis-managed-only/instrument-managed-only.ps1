@@ -59,7 +59,7 @@ $stackAnchor = @'
 $stackAnchor = & $normalize $stackAnchor
 if (([regex]::Matches($base,[regex]::Escape($stackAnchor.TrimEnd()))).Count -ne 1) { throw 'Expected one stack descriptor allocation.' }
 $stackReplacement = @'
-            var guardPageMode = System.IO.File.Exists(System.IO.Path.Combine(AppContext.BaseDirectory, "enable-guard-page-descriptors"));
+            var guardPageMode = System.IO.File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-guard-page-descriptors");
             Console.Error.WriteLine($"IIS-GUARD-MARKER-CHECK kind=stack path={AppContext.BaseDirectory} exists={guardPageMode}");
             if (guardPageMode)
             {

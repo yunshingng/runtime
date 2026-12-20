@@ -441,6 +441,17 @@ jobs:
           $guardSelfTestMissing = @($guardAllocatedSequences | Where-Object { $_ -notin $guardSelfTestSequences })
           $guardSelfTestValid = ($guardAllocatedSequences.Count -gt 0 -and $guardSelfTestMissing.Count -eq 0)
           $guardProtectedLines = @($diagnosticLines | Where-Object { $_ -match 'IIS-GUARD-DESCRIPTOR-PAGE-PROTECTED sequence=' })
+          $guardPostReturnSelfTestLines = @($diagnosticLines | Where-Object { $_ -match 'IIS-GUARD-DESCRIPTOR-PAGE-POSTRETURN-SELFTEST .*result=PASS' })
+          $guardProtectedSequences = @($guardProtectedLines | ForEach-Object {
+            $m = [regex]::Match($_, 'sequence=(\d+)')
+            if ($m.Success) { $m.Groups[1].Value }
+          } | Sort-Object -Unique)
+          $guardPostReturnSelfTestSequences = @($guardPostReturnSelfTestLines | ForEach-Object {
+            $m = [regex]::Match($_, 'sequence=(\d+)')
+            if ($m.Success) { $m.Groups[1].Value }
+          } | Sort-Object -Unique)
+          $guardPostReturnSelfTestMissing = @($guardProtectedSequences | Where-Object { $_ -notin $guardPostReturnSelfTestSequences })
+          $guardPostReturnSelfTestValid = ($guardProtectedSequences.Count -gt 0 -and $guardPostReturnSelfTestMissing.Count -eq 0)
           $guardAccessLines = @($diagnosticLines | Where-Object { $_ -match 'IIS-GUARD-DESCRIPTOR-PAGE-ACCESS sequence=' })
           $guardReadLines = @($guardAccessLines | Where-Object { $_ -match 'kind=READ' })
           $guardWriteLines = @($guardAccessLines | Where-Object { $_ -match 'kind=WRITE' })
@@ -559,7 +570,7 @@ jobs:
             'NATIVE_STALE_DESCRIPTOR_READ_OBSERVED'
           } elseif ($responseChanged) {
             'RESPONSE_CORRUPTION_OBSERVED_NATIVE_ACCESS_NOT_ATTRIBUTED'
-          } elseif (-not $guardSelfTestValid) {
+          } elseif (-not ($guardSelfTestValid -and $guardPostReturnSelfTestValid)) {
             'GUARD_SELFTEST_MISSING_INCONCLUSIVE'
           } else {
             'NO_NATIVE_STALE_DESCRIPTOR_READ_OBSERVED_GUARD_VALIDATED'
@@ -608,6 +619,9 @@ jobs:
               selfTestPasses=$guardSelfTestLines.Count
               selfTestMissingSequences=$guardSelfTestMissing
               selfTestValid=$guardSelfTestValid
+              postReturnSelfTestPasses=$guardPostReturnSelfTestLines.Count
+              postReturnSelfTestMissingSequences=$guardPostReturnSelfTestMissing
+              postReturnSelfTestValid=$guardPostReturnSelfTestValid
               protectedPages=$guardProtectedLines.Count
               readEvents=$guardReadLines.Count
               lifetimeNativeReadEvents=$stackLifetimeNativeReads.Count + $heapLifetimeNativeReads.Count
@@ -625,7 +639,7 @@ jobs:
             applicationEvents=if ($runnerSummary) { $runnerSummary.w3wpApplicationEvents } else { $null }
             crashEvidenceAvailable=[bool]$runnerSummary
           } | ConvertTo-Json -Depth 10 | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'p0-impact-summary.json')
-          Write-Host "NATIVE_GUARD_PROOF=$proofOutcome SELFTEST=$($guardSelfTestLines.Count)/$($guardAllocatedLines.Count) LIFETIME_NATIVE_READS=$($stackLifetimeNativeReads.Count + $heapLifetimeNativeReads.Count) POST_POISON_NATIVE_READS=$($stackPostPoisonNativeReads.Count + $heapPostPoisonNativeReads.Count) LIFETIME_NATIVE_WRITES=$($stackLifetimeNativeWrites.Count + $heapLifetimeNativeWrites.Count) POST_POISON_NATIVE_WRITES=$($stackPostPoisonNativeWrites.Count + $heapPostPoisonNativeWrites.Count) PRE_POISON_MUTATED_BYTES=$($stackPrePoisonMutationBytes + $heapPrePoisonMutationBytes) POST_POISON_MUTATED_BYTES=$($stackPostPoisonMutationBytes + $heapPostPoisonMutationBytes) STACK_POISON=$stackPoisonEffect HEAP_POISON=$heapPoisonEffect"
+          Write-Host "NATIVE_GUARD_PROOF=$proofOutcome SELFTEST=$($guardSelfTestLines.Count)/$($guardAllocatedLines.Count) POSTRETURN_SELFTEST=$($guardPostReturnSelfTestLines.Count)/$($guardProtectedLines.Count) LIFETIME_NATIVE_READS=$($stackLifetimeNativeReads.Count + $heapLifetimeNativeReads.Count) POST_POISON_NATIVE_READS=$($stackPostPoisonNativeReads.Count + $heapPostPoisonNativeReads.Count) LIFETIME_NATIVE_WRITES=$($stackLifetimeNativeWrites.Count + $heapLifetimeNativeWrites.Count) POST_POISON_NATIVE_WRITES=$($stackPostPoisonNativeWrites.Count + $heapPostPoisonNativeWrites.Count) PRE_POISON_MUTATED_BYTES=$($stackPrePoisonMutationBytes + $heapPrePoisonMutationBytes) POST_POISON_MUTATED_BYTES=$($stackPostPoisonMutationBytes + $heapPostPoisonMutationBytes) STACK_POISON=$stackPoisonEffect HEAP_POISON=$heapPoisonEffect"
           Write-Host "P0_NATIVE_GUARD=PROTECTED:$($guardProtectedLines.Count) ACCESS_EVENTS:$($guardAccessLines.Count) ACCESS_COUNT:$guardAccessCount PRE_RETURN:$guardPreReturnAccessCount"
           Write-Host "P0_CRASH_DUMPS=$(if ($runnerSummary) {$runnerSummary.w3wpCrashDumps} else {'UNKNOWN'}) APP_EVENTS=$(if ($runnerSummary) {$runnerSummary.w3wpApplicationEvents} else {'UNKNOWN'})"
 

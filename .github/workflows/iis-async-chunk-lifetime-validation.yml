@@ -434,7 +434,7 @@ jobs:
           $guardAccessLines = @($diagnosticLines | Where-Object { $_ -match 'IIS-GUARD-DESCRIPTOR-PAGE-ACCESS sequence=' })
           $guardReadLines = @($guardAccessLines | Where-Object { $_ -match 'kind=READ' })
           $guardWriteLines = @($guardAccessLines | Where-Object { $_ -match 'kind=WRITE' })
-          $guardPoisonLines = @($diagnosticLines | Where-Object { $_ -match 'IIS-GUARD-DESCRIPTOR-POISON sequence=' })
+          $guardPoisonLines = @($diagnosticLines | Where-Object { $_ -match 'IIS-GUARD-DESCRIPTOR-POISON(?:-ATTEMPT)? sequence=' })
           $guardAccessSummaryLines = @($diagnosticLines | Where-Object { $_ -match 'IIS-GUARD-DESCRIPTOR-PAGE-ACCESS-SUMMARY sequence=' })
           $guardAccessCount = 0
           $guardPreReturnAccessCount = 0

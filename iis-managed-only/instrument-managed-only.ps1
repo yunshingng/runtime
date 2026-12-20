@@ -528,6 +528,7 @@ internal static class IisManagedTtdMarkers
         internal int DescriptorPoisonBytes;
         internal byte[]? LifetimeBaseline;
         internal byte[]? PoisonSnapshot;
+        internal int PrePoisonMutationBytes;
 
         internal GuardPageState(nint address, nint writableAlias, nint mappingHandle, nuint size)
         {
@@ -872,6 +873,21 @@ internal static class IisManagedTtdMarkers
 
             try
             {
+                // Before the intentional Z poison, compare the descriptor bytes with
+                // the pre-lifetime baseline. This isolates any native WRITE that occurred
+                // after the managed lifetime ended but before the test mutation.
+                if (state.LifetimeBaseline is not null)
+                {
+                    var currentBeforePoison = new ReadOnlySpan<byte>((void*)state.WritableAlias, state.LifetimeBaseline.Length);
+                    var prePoisonChangedBytes = 0;
+                    for (var index = 0; index < state.LifetimeBaseline.Length; index++)
+                    {
+                        if (currentBeforePoison[index] != state.LifetimeBaseline[index]) prePoisonChangedBytes++;
+                    }
+                    state.PrePoisonMutationBytes = prePoisonChangedBytes;
+                    Log($"IIS-GUARD-DESCRIPTOR-MUTATION sequence={sequence} phase=PRE_POISON comparedBytes={state.LifetimeBaseline.Length} changedBytes={prePoisonChangedBytes} source=shared-mapping");
+                }
+
                 // Update the same physical pages through the writable alias. The PAGE_GUARD
                 // bit on the IIS-visible view remains armed throughout this mutation.
                 var chunks = (HTTP_DATA_CHUNK*)state.WritableAlias;
@@ -1013,7 +1029,7 @@ internal static class IisManagedTtdMarkers
             }
 
             var nativeAccessCount = preReadEvent.Count + postReadEvent.Count + preWriteEvent.Count + postWriteEvent.Count;
-            Log($"IIS-GUARD-DESCRIPTOR-PAGE-ACCESS-SUMMARY sequence={sequence} count={nativeAccessCount} selfTestCount={selfTestCount} preReturnCount={preReturnCount} descriptorPoisonApplied={state.DescriptorPoisonApplied} poisonedChunks={state.DescriptorPoisonChunks} poisonedBytes={state.DescriptorPoisonBytes} handler=native");
+            Log($"IIS-GUARD-DESCRIPTOR-PAGE-ACCESS-SUMMARY sequence={sequence} count={nativeAccessCount} selfTestCount={selfTestCount} preReturnCount={preReturnCount} descriptorPoisonApplied={state.DescriptorPoisonApplied} poisonedChunks={state.DescriptorPoisonChunks} poisonedBytes={state.DescriptorPoisonBytes} prePoisonMutationBytes={state.PrePoisonMutationBytes} handler=native");
 
             var comparison = state.PoisonSnapshot ?? state.LifetimeBaseline;
             if (comparison is not null)

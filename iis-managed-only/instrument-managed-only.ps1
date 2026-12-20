@@ -265,8 +265,22 @@ internal static class IisManagedTtdMarkers
     private const uint MemCommit = 0x1000;
     private const uint MemReserve = 0x2000;
     private const uint MemRelease = 0x8000;
-    private const uint PageNoAccess = 0x01;
     private const uint PageReadWrite = 0x04;
+    private const uint PageGuard = 0x100;
+    private const uint StatusGuardPageViolation = 0x80000001;
+    private const int ExceptionContinueSearch = 0;
+    private const int ExceptionContinueExecution = -1;
+
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    private delegate int VectoredExceptionHandler(nint exceptionPointers);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern nint AddVectoredExceptionHandler(uint first, VectoredExceptionHandler handler);
+
+    private static readonly VectoredExceptionHandler GuardPageExceptionHandlerDelegate = HandleGuardPageException;
+    private static nint _guardPageExceptionHandler;
+    private static int _guardPageExceptionHandlerInstalled;
+    private static readonly GuardPageState[] GuardPageSlots = new GuardPageState[4097];
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern nint VirtualAlloc(nint address, nuint size, uint allocationType, uint protect);
@@ -286,6 +300,10 @@ internal static class IisManagedTtdMarkers
         internal readonly object Gate = new();
         internal bool Protected;
         internal bool CompletionEntered;
+        internal int GuardAccessCount;
+        internal long GuardAccessPc;
+        internal long GuardAccessAddress;
+        internal int GuardAccessKind;
 
         internal GuardPageState(nint address, nuint size)
         {
@@ -295,6 +313,57 @@ internal static class IisManagedTtdMarkers
     }
 
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<int, GuardPageState> GuardPages = new();
+
+    private static void EnsureGuardPageExceptionHandler()
+    {
+        if (Volatile.Read(ref _guardPageExceptionHandlerInstalled) == 1) return;
+        var handle = AddVectoredExceptionHandler(1, GuardPageExceptionHandlerDelegate);
+        if (handle == 0)
+        {
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "AddVectoredExceptionHandler failed.");
+        }
+        _guardPageExceptionHandler = handle;
+        Volatile.Write(ref _guardPageExceptionHandlerInstalled, 1);
+    }
+
+    private static unsafe int HandleGuardPageException(nint exceptionPointers)
+    {
+        if (exceptionPointers == 0) return ExceptionContinueSearch;
+        var pointers = (nint*)exceptionPointers;
+        var record = (byte*)pointers[0];
+        if (record == null || *(uint*)record != StatusGuardPageViolation) return ExceptionContinueSearch;
+
+        // x64 EXCEPTION_RECORD: ExceptionAddress at +16, NumberParameters at +24,
+        // ExceptionInformation[0..1] at +32 (access kind, faulting virtual address).
+        var exceptionAddress = *(nint*)(record + 16);
+        var parameterCount = *(uint*)(record + 24);
+        if (parameterCount < 2) return ExceptionContinueSearch;
+        var information = (ulong*)(record + 32);
+        var accessKind = (int)information[0]; // 0=read, 1=write, 8=execute
+        var faultAddress = information[1];
+
+        for (var i = 1; i < GuardPageSlots.Length; i++)
+        {
+            var state = Volatile.Read(ref GuardPageSlots[i]);
+            if (state is null) continue;
+            var start = unchecked((ulong)state.Address);
+            var end = start + (ulong)state.Size;
+            if (faultAddress < start || faultAddress >= end) continue;
+
+            if (Interlocked.CompareExchange(ref state.GuardAccessCount, 1, 0) == 0)
+            {
+                Interlocked.Exchange(ref state.GuardAccessPc, exceptionAddress);
+                Interlocked.Exchange(ref state.GuardAccessAddress, unchecked((long)faultAddress));
+                Volatile.Write(ref state.GuardAccessKind, accessKind);
+            }
+
+            // Windows has already cleared PAGE_GUARD for this one-shot exception.
+            // Continue the faulting instruction after recording its first access.
+            return ExceptionContinueExecution;
+        }
+
+        return ExceptionContinueSearch;
+    }
 
     private static void Log(string message)
     {
@@ -372,6 +441,7 @@ internal static class IisManagedTtdMarkers
             throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "VirtualAlloc for descriptor guard page failed.");
         }
 
+        EnsureGuardPageExceptionHandler();
         var state = new GuardPageState(address, (nuint)pageSize);
         if (!GuardPages.TryAdd(sequence, state))
         {
@@ -379,6 +449,7 @@ internal static class IisManagedTtdMarkers
             throw new System.InvalidOperationException($"Guard-page sequence {sequence} already exists.");
         }
 
+        Volatile.Write(ref GuardPageSlots[sequence], state);
         Log($"IIS-GUARD-DESCRIPTOR-PAGE-ALLOCATED sequence={sequence} address={Hex(address)} pageBytes={pageSize} descriptorBytes={descriptorBytes}");
         return address;
     }
@@ -398,15 +469,15 @@ internal static class IisManagedTtdMarkers
                 return;
             }
 
-            if (!VirtualProtect(state.Address, state.Size, PageNoAccess, out _))
+            if (!VirtualProtect(state.Address, state.Size, PageReadWrite | PageGuard, out _))
             {
                 var error = Marshal.GetLastWin32Error();
                 Log($"IIS-GUARD-DESCRIPTOR-PAGE-PROTECT-FAILED sequence={sequence} address={Hex(state.Address)} win32={error}");
-                throw new System.ComponentModel.Win32Exception(error, "VirtualProtect(PAGE_NOACCESS) failed.");
+                throw new System.ComponentModel.Win32Exception(error, "VirtualProtect(PAGE_GUARD) failed.");
             }
 
             state.Protected = true;
-            Log($"IIS-GUARD-DESCRIPTOR-PAGE-PROTECTED sequence={sequence} address={Hex(state.Address)} stage=after-InvokeOperation-return completionEnteredBeforeReturn={state.CompletionEntered.ToString().ToLowerInvariant()}");
+            Log($"IIS-GUARD-DESCRIPTOR-PAGE-PROTECTED sequence={sequence} address={Hex(state.Address)} stage=after-InvokeOperation-return completionEnteredBeforeReturn={state.CompletionEntered.ToString().ToLowerInvariant()} mode=PAGE_GUARD");
         }
     }
 
@@ -439,6 +510,14 @@ internal static class IisManagedTtdMarkers
 
                 state.Protected = false;
             }
+
+            if (state.GuardAccessCount > 0)
+            {
+                var kind = state.GuardAccessKind == 0 ? "READ" : state.GuardAccessKind == 1 ? "WRITE" : state.GuardAccessKind == 8 ? "EXECUTE" : "OTHER";
+                Log($"IIS-GUARD-DESCRIPTOR-PAGE-ACCESS sequence={sequence} kind={kind} address={Hex((nint)state.GuardAccessAddress)} pc={Hex((nint)state.GuardAccessPc)} stage=after-InvokeOperation-return-before-completion-exit");
+            }
+            Log($"IIS-GUARD-DESCRIPTOR-PAGE-ACCESS-SUMMARY sequence={sequence} count={state.GuardAccessCount}");
+            Volatile.Write(ref GuardPageSlots[sequence], null);
 
             var released = VirtualFree(state.Address, 0, MemRelease);
             Log($"IIS-GUARD-DESCRIPTOR-PAGE-RELEASED sequence={sequence} reason={reason} success={released.ToString().ToLowerInvariant()}");

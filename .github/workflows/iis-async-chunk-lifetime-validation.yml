@@ -144,24 +144,39 @@ jobs:
           $ErrorActionPreference = 'Stop'
           & (Join-Path $env:GITHUB_WORKSPACE 'iis-managed-only\build-managed-only.ps1') -AspNetCoreRoot $env:ASPNETCORE_SOURCE -RuntimeVersion $env:RUNTIME_VERSION -TargetFramework $env:TARGET_FRAMEWORK
 
-      - name: Build native VEH guard probe
+      - name: Build and self-test native VEH guard probe
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $programFilesX86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
+          $vswhere = Join-Path $programFilesX86 'Microsoft Visual Studio\Installer\vswhere.exe'
           if (-not (Test-Path -LiteralPath $vswhere)) { throw "vswhere.exe not found: $vswhere" }
           $vsInstall = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           if (-not $vsInstall) { throw 'Visual Studio installation with C++ tools was not found.' }
           $vcvars = Join-Path $vsInstall 'VC\Auxiliary\Build\vcvars64.bat'
           if (-not (Test-Path -LiteralPath $vcvars)) { throw "vcvars64.bat not found: $vcvars" }
           $source = Join-Path $env:GITHUB_WORKSPACE 'iis-managed-only\guard-probe.cpp'
+          $selfTestSource = Join-Path $env:GITHUB_WORKSPACE 'iis-managed-only\guard-probe-selftest.cpp'
           $outDir = Join-Path $env:RUNNER_TEMP 'iis-guard-probe'
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
           $dll = Join-Path $outDir 'IisGuardProbe.dll'
+          $selfTestExe = Join-Path $outDir 'guard-probe-selftest.exe'
+          $dependents = Join-Path $outDir 'dependents.txt'
+          $headers = Join-Path $outDir 'headers.txt'
           if (-not (Test-Path -LiteralPath $source)) { throw "Native guard-probe source missing: $source" }
-          $command = 'call "' + $vcvars + '" && cl.exe /nologo /LD /MT /EHsc /std:c++17 /O2 /W4 "' + $source + '" /link /OUT:"' + $dll + '"'
+          if (-not (Test-Path -LiteralPath $selfTestSource)) { throw "Native guard-probe self-test source missing: $selfTestSource" }
+          $command = 'call "' + $vcvars + '" && cl.exe /nologo /LD /MT /EHsc /std:c++17 /O2 /W4 "' + $source + '" /link /OUT:"' + $dll + '" && dumpbin /headers "' + $dll + '" > "' + $headers + '" && dumpbin /dependents "' + $dll + '" > "' + $dependents + '" && cl.exe /nologo /MT /EHsc /std:c++17 /O2 /W4 "' + $selfTestSource + '" /link /OUT:"' + $selfTestExe + '"'
           & $env:ComSpec /d /s /c $command
-          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $dll)) { throw "Native guard-probe build failed with exit code $LASTEXITCODE." }
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $dll) -or -not (Test-Path -LiteralPath $selfTestExe)) {
+            throw "Native guard-probe or self-test build failed with exit code $LASTEXITCODE."
+          }
+          $headerText = Get-Content -Raw -LiteralPath $headers
+          if ($headerText -notmatch '8664 machine \(x64\)') { throw 'Native guard-probe DLL is not x64.' }
+          Write-Host 'NATIVE_GUARD_PROBE_DEPENDENCIES_BEGIN'
+          Get-Content -LiteralPath $dependents | Write-Host
+          Write-Host 'NATIVE_GUARD_PROBE_DEPENDENCIES_END'
+          & $selfTestExe $dll
+          if ($LASTEXITCODE -ne 0) { throw "Native PAGE_GUARD self-test executable failed with exit code $LASTEXITCODE." }
           $hash = (Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash
           "IIS_GUARD_PROBE_DLL=$dll" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "IIS_GUARD_PROBE_SHA256=$hash" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8

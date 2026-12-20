@@ -497,17 +497,19 @@ try {
         Run-IntegrityCase 'post-return-stack-baseline' '/stream-segments?segments=19&segmentSize=1048576' 'segments' 1 65536 128 19 1048576
         # Use dedicated descriptor pages so the exact pointer passed to IIS remains mapped
         # while PAGE_GUARD captures any native read after the managed InvokeOperation return.
-        $stackGuardMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-guard-page-descriptors'
-        $heapGuardMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-guard-page-heap-descriptors'
-        $guardPoisonMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-guard-page-descriptor-poison'
+        $stackGuardMarkerPath = Join-Path $publish 'enable-guard-page-descriptors'
+        $heapGuardMarkerPath = Join-Path $publish 'enable-guard-page-heap-descriptors'
+        $guardPoisonMarkerPath = Join-Path $publish 'enable-guard-page-descriptor-poison'
 
         try {
             'Use a dedicated guarded descriptor backing for the stack branch.' | Set-Content -Encoding UTF8 $stackGuardMarkerPath
+            if (-not (Test-Path -LiteralPath $stackGuardMarkerPath)) { throw "Stack guard marker was not created: $stackGuardMarkerPath" }
             $stage = 'post-return-stack-guard-control'
             Say "STAGE=$stage"
             Run-IntegrityCase 'post-return-stack-guard-control' '/stream-segments?segments=19&segmentSize=1048576' 'segments' 1 65536 128 19 1048576
 
             'Replace returned descriptors with safe Z-backed descriptors after managed return.' | Set-Content -Encoding UTF8 $guardPoisonMarkerPath
+            if (-not (Test-Path -LiteralPath $guardPoisonMarkerPath)) { throw "Descriptor poison marker was not created: $guardPoisonMarkerPath" }
             $stage = 'post-return-stack-guard-poison'
             Say "STAGE=$stage"
             Run-IntegrityCase 'post-return-stack-guard-poison' '/stream-segments?segments=19&segmentSize=1048576' 'structure-poison-segments' 1 65536 128 19 1048576
@@ -521,6 +523,7 @@ try {
 
         try {
             'Use a dedicated guarded descriptor backing for the heap branch.' | Set-Content -Encoding UTF8 $heapGuardMarkerPath
+            if (-not (Test-Path -LiteralPath $heapGuardMarkerPath)) { throw "Heap guard marker was not created: $heapGuardMarkerPath" }
             $stage = 'post-return-heap-guard-control'
             Say "STAGE=$stage"
             Run-IntegrityCase 'post-return-heap-guard-control' '/stream-segments?segments=243&segmentSize=65536' 'segments' 1 65536 128 243 65536

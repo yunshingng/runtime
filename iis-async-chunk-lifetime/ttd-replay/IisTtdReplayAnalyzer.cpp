@@ -496,7 +496,7 @@ int main(int argc, char** argv)
 
                             auto readHexAt = [&](Position const& position, uint64_t address, size_t byteCount)
                             {
-                                if (!pcCursor->SetPosition(position)) return std::string{};
+                                pcCursor->SetPosition(position);
                                 std::vector<uint8_t> bytes(byteCount);
                                 auto memoryResult = pcCursor->QueryMemoryBuffer(
                                     GuestAddress{address}, BufferView{bytes.data(), bytes.size()});

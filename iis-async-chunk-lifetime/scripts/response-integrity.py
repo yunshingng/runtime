@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 
 
 def make_expected(mode, size, iterations, segments, segment_size):
-    if mode == "stream":
+    if mode in ("stream", "structure-poison-stream"):
         block = b"data: " + (b"A" * size) + b"\n\n"
         return len(block) * iterations, block
     if mode == "buffered-stream":
@@ -56,6 +56,13 @@ def verify_one(url, mode, size, iterations, segments, segment_size, delay_ms, re
                 if part != expected_slice:
                     mismatch = next((i for i, (a, b) in enumerate(zip(part, expected_slice)) if a != b), 0)
                     raise RuntimeError(f"response corruption at absolute offset {pos + mismatch}")
+            elif mode == "structure-poison-stream":
+                pos = received
+                end = pos + len(part)
+                expected_slice = (expected_pattern * ((end // len(expected_pattern)) + 2))[pos:end]
+                poison_bytes += part.count(b"Z")
+                original_bytes += sum(1 for actual, expected in zip(part, expected_slice) if actual == expected)
+                other_bytes += len(part) - sum(1 for actual, expected in zip(part, expected_slice) if actual == expected) - part.count(b"Z")
             elif mode in ("poison-segments", "structure-poison-segments"):
                 poison_bytes += part.count(b"Z")
                 original_bytes += part.count(b"S")
@@ -65,14 +72,14 @@ def verify_one(url, mode, size, iterations, segments, segment_size, delay_ms, re
                 raise RuntimeError(f"response pattern mismatch at absolute offset {received + mismatch}")
             received += len(part)
             digest.update(part)
-            if mode == "structure-poison-segments" and received >= expected_length * 2:
+            if mode in ("structure-poison-segments", "structure-poison-stream") and received >= expected_length * 2:
                 # The guarded descriptor probe is diagnostic: cap a pathological response
                 # at 2x the expected body size, then classify it as a changed response.
                 break
             if delay_ms:
                 time.sleep(delay_ms / 1000.0)
 
-        if mode == "structure-poison-segments":
+        if mode in ("structure-poison-segments", "structure-poison-stream"):
             # Preserve malformed, mixed, and oversized output as evidence instead of
             # raising before DESCRIPTOR_STRUCTURE_POISON_EFFECT can be emitted.
             pass
@@ -100,7 +107,7 @@ def verify_one(url, mode, size, iterations, segments, segment_size, delay_ms, re
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--url", required=True)
-    p.add_argument("--mode", choices=("stream", "buffered-stream", "segments", "poison-segments", "structure-poison-segments"), required=True)
+    p.add_argument("--mode", choices=("stream", "buffered-stream", "structure-poison-stream", "segments", "poison-segments", "structure-poison-segments"), required=True)
     p.add_argument("--clients", type=int, default=2)
     p.add_argument("--size", type=int, default=65536)
     p.add_argument("--iterations", type=int, default=128)
@@ -127,13 +134,13 @@ def main():
             results = list(pool.map(work, range(args.clients)))
         for index, result in enumerate(results, 1):
             print(f"client={index} {result}")
-        if args.mode in ("poison-segments", "structure-poison-segments"):
+        if args.mode in ("poison-segments", "structure-poison-segments", "structure-poison-stream"):
             total_poison = sum(item["poisonBytes"] for item in results)
             total_original = sum(item["originalBytes"] for item in results)
             total_other = sum(item["otherBytes"] for item in results)
             expected_total = sum(item["expectedBytes"] for item in results)
             received_total = sum(item["bytes"] for item in results)
-            if args.mode == "structure-poison-segments":
+            if args.mode in ("structure-poison-segments", "structure-poison-stream"):
                 if received_total < expected_total and total_poison == received_total:
                     effect = "TRUNCATED_ALL_Z"
                 elif received_total == expected_total and total_original == received_total:

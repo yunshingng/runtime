@@ -143,6 +143,8 @@ def main():
             if args.mode in ("structure-poison-segments", "structure-poison-stream"):
                 if received_total < expected_total and total_poison == received_total:
                     effect = "TRUNCATED_ALL_Z"
+                elif received_total < expected_total and total_original == received_total and total_poison == 0 and total_other == 0:
+                    effect = "TRUNCATED_ORIGINAL_S"
                 elif received_total == expected_total and total_original == received_total:
                     effect = "NONE_ORIGINAL_S"
                 elif received_total == expected_total and total_poison == received_total:

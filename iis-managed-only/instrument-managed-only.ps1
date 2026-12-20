@@ -388,9 +388,13 @@ internal static class IisManagedTtdMarkers
         if (!GuardPages.TryGetValue(sequence, out var state)) return;
         lock (state.Gate)
         {
-            if (state.CompletionEntered)
+            // Completion may enter on another thread before InvokeOperation returns.
+            // That is not completion: protect after return until the callback exits.
+            // Recheck dictionary membership under the state lock because the callback
+            // may have completed and released the page between TryGetValue and lock.
+            if (!GuardPages.TryGetValue(sequence, out var activeState) ||
+                !System.Object.ReferenceEquals(activeState, state))
             {
-                Log($"IIS-GUARD-DESCRIPTOR-PAGE-SKIPPED sequence={sequence} reason=completion-entered-before-return-marker");
                 return;
             }
 
@@ -402,7 +406,7 @@ internal static class IisManagedTtdMarkers
             }
 
             state.Protected = true;
-            Log($"IIS-GUARD-DESCRIPTOR-PAGE-PROTECTED sequence={sequence} address={Hex(state.Address)} stage=after-InvokeOperation-return");
+            Log($"IIS-GUARD-DESCRIPTOR-PAGE-PROTECTED sequence={sequence} address={Hex(state.Address)} stage=after-InvokeOperation-return completionEnteredBeforeReturn={state.CompletionEntered.ToString().ToLowerInvariant()}");
         }
     }
 

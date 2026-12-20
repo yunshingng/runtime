@@ -121,6 +121,12 @@ $heapAnchor = & $normalize $heapAnchor
 if (([regex]::Matches($base,[regex]::Escape($heapAnchor.TrimEnd()))).Count -ne 1) { throw 'Expected one heap descriptor allocation.' }
 $heapReplacement = @'
             var poisonHeapDescriptors = System.IO.File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-poison-heap-descriptors");
+            if (poisonHeapDescriptors)
+            {
+                // Allocate the test sequence before fixed() exits so no managed call
+                // can trigger GC/move the array between unpinning and the poison write.
+                DiagnosticSequence = IisManagedTtdMarkers.AllocateSequence();
+            }
             var chunks = new HTTP_DATA_CHUNK[chunkCount];
             DiagnosticDescriptorArray = new WeakReference(chunks);
             fixed (HTTP_DATA_CHUNK* pDataChunks = chunks)
@@ -140,7 +146,6 @@ $heapReplacement = @'
             if (completionExpected && poisonHeapDescriptors)
             {
                 var descriptorByteCount = checked(chunkCount * sizeof(HTTP_DATA_CHUNK));
-                DiagnosticSequence = IisManagedTtdMarkers.AllocateSequence();
                 new Span<byte>((void*)DiagnosticDescriptorAddress, descriptorByteCount).Fill(0xA5);
                 DiagnosticPoisonApplied = true;
                 Console.Error.WriteLine(

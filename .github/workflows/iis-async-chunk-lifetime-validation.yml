@@ -407,24 +407,34 @@ jobs:
               $heapPoisonSequences.Add($seqMatch.Groups[1].Value)
             }
           }
+          $stackLifetimeNativeReads = [System.Collections.Generic.List[string]]::new()
+          $heapLifetimeNativeReads = [System.Collections.Generic.List[string]]::new()
           $stackPostPoisonNativeReads = [System.Collections.Generic.List[string]]::new()
           $heapPostPoisonNativeReads = [System.Collections.Generic.List[string]]::new()
           foreach ($line in $guardReadLines) {
-            if ($line -notmatch $nativeModulePattern -or $line -notmatch 'descriptorPoisonApplied=true') { continue }
-            $seqMatch = [regex]::Match($line, 'sequence=(\\d+)')
+            if ($line -notmatch $nativeModulePattern -or $line -notmatch 'descriptorLifetimeEnded=true') { continue }
+            $seqMatch = [regex]::Match($line, 'sequence=(\d+)')
             if (-not $seqMatch.Success) { continue }
             $sequence = $seqMatch.Groups[1].Value
-            if ($stackPoisonSequences.Contains($sequence)) { $stackPostPoisonNativeReads.Add($line) }
-            if ($heapPoisonSequences.Contains($sequence)) { $heapPostPoisonNativeReads.Add($line) }
+            if ($stackPoisonSequences.Contains($sequence)) {
+              $stackLifetimeNativeReads.Add($line)
+              if ($line -match 'descriptorPoisonApplied=true') { $stackPostPoisonNativeReads.Add($line) }
+            }
+            if ($heapPoisonSequences.Contains($sequence)) {
+              $heapLifetimeNativeReads.Add($line)
+              if ($line -match 'descriptorPoisonApplied=true') { $heapPostPoisonNativeReads.Add($line) }
+            }
           }
-          $stackNativeReadObserved = $stackPostPoisonNativeReads.Count -gt 0
-          $heapNativeReadObserved = $heapPostPoisonNativeReads.Count -gt 0
+          $stackNativeReadObserved = $stackLifetimeNativeReads.Count -gt 0
+          $heapNativeReadObserved = $heapLifetimeNativeReads.Count -gt 0
           $nativeReadObserved = $stackNativeReadObserved -or $heapNativeReadObserved
+          $stackPostPoisonReadObserved = $stackPostPoisonNativeReads.Count -gt 0
+          $heapPostPoisonReadObserved = $heapPostPoisonNativeReads.Count -gt 0
           $responseChanged = $stackResponseChanged -or $heapResponseChanged
-          $proofOutcome = if (($stackNativeReadObserved -and $stackResponseChanged) -or ($heapNativeReadObserved -and $heapResponseChanged)) {
+          $proofOutcome = if (($stackPostPoisonReadObserved -and $stackResponseChanged) -or ($heapPostPoisonReadObserved -and $heapResponseChanged)) {
             'NATIVE_STALE_DESCRIPTOR_READ_AND_RESPONSE_CORRUPTION_PROVED'
           } elseif ($nativeReadObserved) {
-            'NATIVE_STALE_DESCRIPTOR_READ_OBSERVED_RESPONSE_UNCHANGED'
+            'NATIVE_STALE_DESCRIPTOR_READ_OBSERVED'
           } elseif ($responseChanged) {
             'RESPONSE_CORRUPTION_OBSERVED_NATIVE_READ_NOT_ATTRIBUTED'
           } else {
@@ -438,8 +448,10 @@ jobs:
               pendingWrites=$stack.Count
               guardControl=$stackGuardControlOutcome
               postReturnDescriptorEffect=$stackPoisonEffect
+              nativeLifetimeReads=$stackLifetimeNativeReads.Count
               nativePostPoisonReads=$stackPostPoisonNativeReads.Count
-              readEventDetails=@($stackPostPoisonNativeReads)
+              lifetimeReadDetails=@($stackLifetimeNativeReads)
+              postPoisonReadDetails=@($stackPostPoisonNativeReads)
               poisonResponse=$stackGuardPoisonOutput.Trim()
             }
             heap=@{
@@ -447,13 +459,16 @@ jobs:
               collectedAfterForcedGc=$heapCollected.Count
               guardControl=$heapGuardControlOutcome
               postReturnDescriptorEffect=$heapPoisonEffect
+              nativeLifetimeReads=$heapLifetimeNativeReads.Count
               nativePostPoisonReads=$heapPostPoisonNativeReads.Count
-              readEventDetails=@($heapPostPoisonNativeReads)
+              lifetimeReadDetails=@($heapLifetimeNativeReads)
+              postPoisonReadDetails=@($heapPostPoisonNativeReads)
               poisonResponse=$heapGuardPoisonOutput.Trim()
             }
             nativeDescriptorGuard=@{
               protectedPages=$guardProtectedLines.Count
               readEvents=$guardReadLines.Count
+              lifetimeNativeReadEvents=$stackLifetimeNativeReads.Count + $heapLifetimeNativeReads.Count
               postPoisonNativeReadEvents=$stackPostPoisonNativeReads.Count + $heapPostPoisonNativeReads.Count
               writeEvents=$guardWriteLines.Count
               totalEvents=$guardAccessCount
@@ -468,7 +483,7 @@ jobs:
             applicationEvents=if ($runnerSummary) { $runnerSummary.w3wpApplicationEvents } else { $null }
             crashEvidenceAvailable=[bool]$runnerSummary
           } | ConvertTo-Json -Depth 10 | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'p0-impact-summary.json')
-          Write-Host "NATIVE_GUARD_PROOF=$proofOutcome POST_POISON_NATIVE_READS=$($stackPostPoisonNativeReads.Count + $heapPostPoisonNativeReads.Count) STACK_NATIVE_READS=$($stackPostPoisonNativeReads.Count) HEAP_NATIVE_READS=$($heapPostPoisonNativeReads.Count) STACK_POISON=$stackPoisonEffect HEAP_POISON=$heapPoisonEffect"
+          Write-Host "NATIVE_GUARD_PROOF=$proofOutcome LIFETIME_NATIVE_READS=$($stackLifetimeNativeReads.Count + $heapLifetimeNativeReads.Count) POST_POISON_NATIVE_READS=$($stackPostPoisonNativeReads.Count + $heapPostPoisonNativeReads.Count) STACK_POST_POISON=$($stackPostPoisonNativeReads.Count) HEAP_POST_POISON=$($heapPostPoisonNativeReads.Count) STACK_POISON=$stackPoisonEffect HEAP_POISON=$heapPoisonEffect"
           Write-Host "P0_NATIVE_GUARD=PROTECTED:$($guardProtectedLines.Count) ACCESS_EVENTS:$($guardAccessLines.Count) ACCESS_COUNT:$guardAccessCount PRE_RETURN:$guardPreReturnAccessCount"
           Write-Host "P0_CRASH_DUMPS=$(if ($runnerSummary) {$runnerSummary.w3wpCrashDumps} else {'UNKNOWN'}) APP_EVENTS=$(if ($runnerSummary) {$runnerSummary.w3wpApplicationEvents} else {'UNKNOWN'})"
 

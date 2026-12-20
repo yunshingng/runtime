@@ -185,6 +185,7 @@ jobs:
           $markerRoot = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab'
           New-Item -ItemType Directory -Force -Path $evidenceRoot,$markerRoot | Out-Null
           Set-Content -LiteralPath (Join-Path $markerRoot 'enable-force-descriptor-gc') -Value 'Force compacting GC after every captured pending write.'
+          Set-Content -LiteralPath (Join-Path $markerRoot 'enable-guard-page-descriptors') -Value 'Use guarded descriptor storage to capture post-return native access.'
           $trace = Join-Path $env:RUNNER_TEMP 'iis-stock-ancm-managed-only.run'
           $runArgs = @('-LabRoot',$lab,'-AspNetCoreRoot',$env:ASPNETCORE_SOURCE,'-RuntimeVersion',$env:RUNTIME_VERSION,'-TargetFramework',$env:TARGET_FRAMEWORK,'-Port','8086','-ClientSeconds','30','-EvidenceName','managed-only-ttd')
           if ($env:RECORD_TTD -eq 'true') {
@@ -426,7 +427,7 @@ jobs:
           Write-Host "P0_CRASH_DUMPS=$(if ($runnerSummary) {$runnerSummary.w3wpCrashDumps} else {'UNKNOWN'}) APP_EVENTS=$(if ($runnerSummary) {$runnerSummary.w3wpApplicationEvents} else {'UNKNOWN'})"
 
       - name: Replay exact descriptor ranges
-        if: ${{ inputs.record_ttd == true }}
+        if: ${{ env.RECORD_TTD == 'true' }}
         id: ttd_analysis
         shell: pwsh
         run: |

@@ -443,8 +443,24 @@ jobs:
           # Rebuild TTD correlation input if the IIS harness failed after it had
           # already captured and preserved stdout/TTD.
           $savedLogs = @(Get-ChildItem -LiteralPath $evidence -File |
-            Where-Object { $_.Name -match '^(captured-)?stdout.*\.log
-
+            Where-Object { $_.Name.StartsWith('stdout') -or $_.Name.StartsWith('captured-stdout') })
+          if (-not (Test-Path -LiteralPath $pendingLog)) {
+            $pendingLines = @($savedLogs | ForEach-Object { Get-Content -LiteralPath $_.FullName } |
+              Where-Object { $_.Contains('IIS-NATIVE-PENDING-TRACE event=PENDING ') })
+            if ($pendingLines.Count -eq 0) { throw 'No saved PENDING records available for TTD replay.' }
+            $pendingLines | Set-Content -LiteralPath $pendingLog -Encoding UTF8
+          }
+          $observerFile = Join-Path $evidence 'managed-lifetime-observers.log'
+          if (-not (Test-Path -LiteralPath $observerFile)) {
+            $observerLines = @($savedLogs | ForEach-Object { Get-Content -LiteralPath $_.FullName } |
+              Where-Object { $_.Contains('[IIS-CHUNK-LIFETIME-OBSERVER]') })
+            $observerLines | Set-Content -LiteralPath $observerFile -Encoding UTF8
+            @($observerLines | Where-Object { $_.Contains('branch=heap') -and $_.Contains('weakAliveAfterGC=false') }) |
+              Set-Content -LiteralPath (Join-Path $evidence 'heap-descriptor-collected.log') -Encoding UTF8
+            @($observerLines | Where-Object { $_.Contains('branch=heap') -and $_.Contains('descriptorMovedAfterGC=true') }) |
+              Set-Content -LiteralPath (Join-Path $evidence 'heap-descriptor-moved.log') -Encoding UTF8
+          }
+          & (Join-Path $lab 'scripts\run-ttd-replay-analysis.ps1') -LabRoot $lab -TracePath $trace -NativeLogPath $pendingLog -OutputDirectory $output
           $csvPath = Join-Path $output 'descriptor-accesses.csv'
           if (-not (Test-Path -LiteralPath $csvPath)) { throw 'TTD descriptor access CSV missing.' }
           $rows = @(Import-Csv -LiteralPath $csvPath)

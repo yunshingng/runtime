@@ -55,24 +55,8 @@ jobs:
 
           $priorCsvFiles = @(Get-ChildItem -LiteralPath $summaryRoot -Filter 'descriptor-accesses.csv' -File -Recurse)
           if ($priorCsvFiles.Count -ne 1) { throw "Expected one original descriptor-access CSV; found $($priorCsvFiles.Count)." }
-          $positionExtractor = @'
-import csv, json, sys
-csv_path = sys.argv[1]
-with open(csv_path, newline="", encoding="utf-8-sig") as source:
-    for row in csv.DictReader(source):
-        if row.get("sequence") == "21":
-            fields = (
-                "return_sequence", "return_step",
-                "post_gc_sequence", "post_gc_step",
-                "completion_entry_sequence", "completion_entry_step",
-                "completion_exit_sequence", "completion_exit_step",
-            )
-            print(json.dumps({field: int(row[field]) for field in fields}))
-            break
-    else:
-        raise SystemExit("sequence 21 does not exist in the original descriptor CSV")
-'@
-          $positionJson = $positionExtractor | python - $priorCsvFiles[0].FullName
+          $positionCode = 'import csv,json,sys; f=open(sys.argv[1], newline="", encoding="utf-8-sig"); r=next((x for x in csv.DictReader(f) if x.get("sequence")=="21"), None); print(json.dumps({k:int(r[k]) for k in ("return_sequence","return_step","post_gc_sequence","post_gc_step","completion_entry_sequence","completion_entry_step","completion_exit_sequence","completion_exit_step")}))'
+          $positionJson = & python -c $positionCode $priorCsvFiles[0].FullName
           if ($LASTEXITCODE -ne 0) { throw 'Could not extract prior marker positions from original TTD CSV.' }
           $positions = $positionJson | ConvertFrom-Json
 

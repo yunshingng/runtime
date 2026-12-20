@@ -154,7 +154,6 @@ $invokeReplacement = @'
         if (this is AsyncWriteOperationBase writeOperation)
         {
             IisManagedTtdMarkers.MarkPendingReturn(writeOperation);
-            IisManagedTtdMarkers.SchedulePostReturnStackPoison(writeOperation);
         }
         return null;
 '@
@@ -386,6 +385,9 @@ internal static class IisManagedTtdMarkers
 
         // First observable instruction boundary after InvokeOperation returned false.
         Store(ReturnPin, sequence);
+        // Queue the stack-range snapshot check immediately, before GC or diagnostic
+        // logging can reuse the expired stackalloc region.
+        SchedulePostReturnStackPoison(operation);
 
         // InvokeOperation has now returned false; its stackalloc lifetime has ended.
         // Overwrite the expired stack storage from another thread so the test does not

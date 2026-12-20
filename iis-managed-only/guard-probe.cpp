@@ -6,8 +6,10 @@ namespace
 {
     constexpr LONG kMaxSequences = 4097;
     constexpr DWORD kGuardPageViolation = 0x80000001u;
-    constexpr LONG kPhasePrePoison = 0;
-    constexpr LONG kPhasePostPoison = 1;
+    constexpr LONG kPhasePrePoisonRead = 0;
+    constexpr LONG kPhasePostPoisonRead = 1;
+    constexpr LONG kPhasePrePoisonWrite = 2;
+    constexpr LONG kPhasePostPoisonWrite = 3;
 
     struct NativeEvent
     {
@@ -37,8 +39,10 @@ namespace
         volatile LONG SelfTestActive;
         volatile LONG SelfTestCount;
         volatile LONG PreReturnCount;
-        NativeEvent PrePoison;
-        NativeEvent PostPoison;
+        NativeEvent PrePoisonRead;
+        NativeEvent PostPoisonRead;
+        NativeEvent PrePoisonWrite;
+        NativeEvent PostPoisonWrite;
     };
 
     NativeSlot g_slots[kMaxSequences]{};
@@ -101,13 +105,14 @@ namespace
             {
                 InterlockedIncrement(&slot.PreReturnCount);
             }
-            else if (InterlockedCompareExchange(&slot.PoisonApplied, 0, 0) != 0)
-            {
-                RecordEvent(slot.PostPoison, slot, accessKind, faultAddress, instructionPointer);
-            }
             else
             {
-                RecordEvent(slot.PrePoison, slot, accessKind, faultAddress, instructionPointer);
+                const bool isWrite = accessKind == 1;
+                const bool poisonApplied = InterlockedCompareExchange(&slot.PoisonApplied, 0, 0) != 0;
+                NativeEvent& event = poisonApplied
+                    ? (isWrite ? slot.PostPoisonWrite : slot.PostPoisonRead)
+                    : (isWrite ? slot.PrePoisonWrite : slot.PrePoisonRead);
+                RecordEvent(event, slot, accessKind, faultAddress, instructionPointer);
             }
 
             // PAGE_GUARD is one-shot. Windows has already cleared the modifier for
@@ -190,8 +195,10 @@ extern "C" __declspec(dllexport) int __stdcall GuardProbeRegister(
     InterlockedExchange(&slot.SelfTestActive, 0);
     InterlockedExchange(&slot.SelfTestCount, 0);
     InterlockedExchange(&slot.PreReturnCount, 0);
-    ZeroMemory(&slot.PrePoison, sizeof(NativeEvent));
-    ZeroMemory(&slot.PostPoison, sizeof(NativeEvent));
+    ZeroMemory(&slot.PrePoisonRead, sizeof(NativeEvent));
+    ZeroMemory(&slot.PostPoisonRead, sizeof(NativeEvent));
+    ZeroMemory(&slot.PrePoisonWrite, sizeof(NativeEvent));
+    ZeroMemory(&slot.PostPoisonWrite, sizeof(NativeEvent));
     MemoryBarrier();
     InterlockedExchange(&slot.Active, 1);
     return 1;
@@ -250,12 +257,20 @@ extern "C" __declspec(dllexport) int __stdcall GuardProbeGetEvent(
         return 0;
     }
 
-    const NativeEvent& source = phase == kPhasePostPoison ? slot->PostPoison : slot->PrePoison;
-    LONG count = InterlockedCompareExchange(const_cast<volatile LONG*>(&source.Count), 0, 0);
+    const NativeEvent* source = nullptr;
+    switch (phase)
+    {
+    case kPhasePrePoisonRead: source = &slot->PrePoisonRead; break;
+    case kPhasePostPoisonRead: source = &slot->PostPoisonRead; break;
+    case kPhasePrePoisonWrite: source = &slot->PrePoisonWrite; break;
+    case kPhasePostPoisonWrite: source = &slot->PostPoisonWrite; break;
+    default: return 0;
+    }
+    LONG count = InterlockedCompareExchange(const_cast<volatile LONG*>(&source->Count), 0, 0);
     while (count == -1)
     {
         YieldProcessor();
-        count = InterlockedCompareExchange(const_cast<volatile LONG*>(&source.Count), 0, 0);
+        count = InterlockedCompareExchange(const_cast<volatile LONG*>(&source->Count), 0, 0);
     }
     destination->Count = count;
     if (count == 0)
@@ -263,14 +278,14 @@ extern "C" __declspec(dllexport) int __stdcall GuardProbeGetEvent(
         ZeroMemory(destination, sizeof(NativeEvent));
         return 1;
     }
-    destination->AccessKind = source.AccessKind;
-    destination->ThreadId = source.ThreadId;
+    destination->AccessKind = source->AccessKind;
+    destination->ThreadId = source->ThreadId;
     destination->Reserved = 0;
-    destination->FaultAddress = source.FaultAddress;
-    destination->InstructionPointer = source.InstructionPointer;
-    destination->CompletionEntered = source.CompletionEntered;
-    destination->LifetimeEnded = source.LifetimeEnded;
-    destination->PoisonApplied = source.PoisonApplied;
+    destination->FaultAddress = source->FaultAddress;
+    destination->InstructionPointer = source->InstructionPointer;
+    destination->CompletionEntered = source->CompletionEntered;
+    destination->LifetimeEnded = source->LifetimeEnded;
+    destination->PoisonApplied = source->PoisonApplied;
     destination->Reserved2 = 0;
     return 1;
 }

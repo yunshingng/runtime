@@ -494,6 +494,17 @@ try {
         $stage = 'post-return-poison-heap-control'
         Say "STAGE=$stage"
         Run-IntegrityCase 'post-return-heap-natural-control' '/stream-segments?segments=243&segmentSize=65536' 'segments' 1 65536 128 243 65536
+
+        # Poison heap descriptors immediately after the fixed() scope has ended.
+        $heapPoisonMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-poison-heap-descriptors'
+        'Overwrite the former fixed-array descriptor address after fixed() exits.' | Set-Content -Encoding UTF8 $heapPoisonMarkerPath
+        try {
+            $stage = 'post-return-poison-heap-request'
+            Say "STAGE=$stage"
+            Run-IntegrityCase 'post-return-heap-descriptor-poison' '/stream-segments?segments=243&segmentSize=65536' 'segments' 1 65536 128 243 65536
+        } finally {
+            Remove-Item $heapPoisonMarkerPath -Force -ErrorAction SilentlyContinue
+        }
     } elseif ($TtdTracePath) {
         # Establish a clean response baseline against the stock ANCM before poisoning.
         $stage = 'run-stack-baseline'

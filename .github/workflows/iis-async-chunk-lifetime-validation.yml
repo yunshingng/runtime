@@ -468,6 +468,10 @@ jobs:
           $heapLifetimeNativeWrites = [System.Collections.Generic.List[string]]::new()
           $stackPostPoisonNativeWrites = [System.Collections.Generic.List[string]]::new()
           $heapPostPoisonNativeWrites = [System.Collections.Generic.List[string]]::new()
+          $stackPrePoisonNativeWriteSequences = [System.Collections.Generic.HashSet[string]]::new()
+          $heapPrePoisonNativeWriteSequences = [System.Collections.Generic.HashSet[string]]::new()
+          $stackPostPoisonNativeWriteSequences = [System.Collections.Generic.HashSet[string]]::new()
+          $heapPostPoisonNativeWriteSequences = [System.Collections.Generic.HashSet[string]]::new()
           foreach ($line in $guardReadLines) {
             if ($line -notmatch $nativeModulePattern -or $line -notmatch 'descriptorLifetimeEnded=true') { continue }
             $seqMatch = [regex]::Match($line, 'sequence=(\d+)')
@@ -489,11 +493,21 @@ jobs:
             $sequence = $seqMatch.Groups[1].Value
             if ($stackPoisonSequences.Contains($sequence)) {
               $stackLifetimeNativeWrites.Add($line)
-              if ($line -match 'descriptorPoisonApplied=true') { $stackPostPoisonNativeWrites.Add($line) }
+              if ($line -match 'descriptorPoisonApplied=true') {
+                $stackPostPoisonNativeWrites.Add($line)
+                [void]$stackPostPoisonNativeWriteSequences.Add($sequence)
+              } else {
+                [void]$stackPrePoisonNativeWriteSequences.Add($sequence)
+              }
             }
             if ($heapPoisonSequences.Contains($sequence)) {
               $heapLifetimeNativeWrites.Add($line)
-              if ($line -match 'descriptorPoisonApplied=true') { $heapPostPoisonNativeWrites.Add($line) }
+              if ($line -match 'descriptorPoisonApplied=true') {
+                $heapPostPoisonNativeWrites.Add($line)
+                [void]$heapPostPoisonNativeWriteSequences.Add($sequence)
+              } else {
+                [void]$heapPrePoisonNativeWriteSequences.Add($sequence)
+              }
             }
           }
 
@@ -508,12 +522,12 @@ jobs:
             if (-not $seqMatch.Success -or -not $changedMatch.Success) { continue }
             $sequence = $seqMatch.Groups[1].Value
             $changed = [int]$changedMatch.Groups[1].Value
-            if ($line -match 'phase=PRE_POISON') {
-              if ($stackPoisonSequences.Contains($sequence)) { $stackPrePoisonMutationBytes += $changed }
-              if ($heapPoisonSequences.Contains($sequence)) { $heapPrePoisonMutationBytes += $changed }
-            } elseif ($line -match 'phase=AFTER_POISON') {
-              if ($stackPoisonSequences.Contains($sequence)) { $stackPostPoisonMutationBytes += $changed }
-              if ($heapPoisonSequences.Contains($sequence)) { $heapPostPoisonMutationBytes += $changed }
+            if ($line -match 'phase=PRE_POISON' -and $changed -gt 0) {
+              if ($stackPrePoisonNativeWriteSequences.Contains($sequence)) { $stackPrePoisonMutationBytes += $changed }
+              if ($heapPrePoisonNativeWriteSequences.Contains($sequence)) { $heapPrePoisonMutationBytes += $changed }
+            } elseif ($line -match 'phase=AFTER_POISON' -and $changed -gt 0) {
+              if ($stackPostPoisonNativeWriteSequences.Contains($sequence)) { $stackPostPoisonMutationBytes += $changed }
+              if ($heapPostPoisonNativeWriteSequences.Contains($sequence)) { $heapPostPoisonMutationBytes += $changed }
             }
           }
 

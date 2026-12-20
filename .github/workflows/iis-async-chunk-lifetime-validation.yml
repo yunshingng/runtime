@@ -428,7 +428,7 @@ jobs:
           Write-Host "P0_CRASH_DUMPS=$(if ($runnerSummary) {$runnerSummary.w3wpCrashDumps} else {'UNKNOWN'}) APP_EVENTS=$(if ($runnerSummary) {$runnerSummary.w3wpApplicationEvents} else {'UNKNOWN'})"
 
       - name: Replay exact descriptor ranges
-        if: ${{ env.RECORD_TTD == 'true' }}
+        if: ${{ always() && env.RECORD_TTD == 'true' }}
         id: ttd_analysis
         shell: pwsh
         run: |
@@ -438,6 +438,102 @@ jobs:
           $trace = Join-Path $evidence 'iis-worker.ttd.run'
           $pendingLog = Join-Path $evidence 'managed-pending.log'
           $output = Join-Path $evidence 'ttd-replay-analysis'
+          if (-not (Test-Path -LiteralPath $trace)) { throw "TTD trace missing after IIS harness step: $trace" }
+
+          # Rebuild TTD correlation input if the IIS harness failed after it had
+          # already captured and preserved stdout/TTD.
+          $savedLogs = @(Get-ChildItem -LiteralPath $evidence -File |
+            Where-Object { $_.Name -match '^(captured-)?stdout.*\.log
+
+          $csvPath = Join-Path $output 'descriptor-accesses.csv'
+          if (-not (Test-Path -LiteralPath $csvPath)) { throw 'TTD descriptor access CSV missing.' }
+          $rows = @(Import-Csv -LiteralPath $csvPath)
+          $afterReturn = @($rows | Where-Object { $_.phase -in @('AFTER_RETURN_BEFORE_POST_GC','AFTER_POST_GC_BEFORE_CALLBACK') })
+          $reads = @($afterReturn | Where-Object { $_.access -eq 'READ' })
+          $postGcReads = @($afterReturn | Where-Object { $_.phase -eq 'AFTER_POST_GC_BEFORE_CALLBACK' -and $_.access -eq 'READ' })
+          $nativePattern = '(aspnetcorev2_inprocess|iiscore|w3core|webengine4|webengine|httpapi|ntdll|kernelbase|kernel32|w3wp\.exe)'
+          $nativeReads = @($reads | Where-Object { $_.module -match $nativePattern -and $_.pc -match '^0x[0-9a-fA-F]+$' })
+          $stackNativeReads = @($nativeReads | Where-Object { $_.branch -eq 'stack' })
+          $heapInvalidatedSequences = @()
+          foreach ($fileName in @('heap-descriptor-collected.log','heap-descriptor-moved.log')) {
+            $file = Join-Path $evidence $fileName
+            if (Test-Path $file) {
+              foreach ($line in Get-Content -LiteralPath $file) {
+                $match = [regex]::Match($line, 'sequence=(\d+)')
+                if ($match.Success) { $heapInvalidatedSequences += $match.Groups[1].Value }
+              }
+            }
+          }
+          $heapNativeReads = @($postGcReads | Where-Object {
+            $_.branch -eq 'heap' -and
+            $_.sequence -in $heapInvalidatedSequences -and
+            $_.module -match $nativePattern -and
+            $_.pc -match '^0x[0-9a-fA-F]+$'
+          })
+          $candidateCount = $stackNativeReads.Count + $heapNativeReads.Count
+          $moduleSummary = @($rows | Group-Object module,phase,access | ForEach-Object {
+            [ordered]@{ module=$_.Group[0].module; phase=$_.Group[0].phase; access=$_.Group[0].access; count=$_.Count }
+          })
+          $summary = [ordered]@{
+            runtime = $env:RUNTIME_VERSION
+            nativeAncmSha256 = $env:STOCK_ANCM_SHA256
+            descriptorAccessRows = $rows.Count
+            readsAfterManagedReturn = $reads.Count
+            readsAfterForcedGcBeforeCallback = $postGcReads.Count
+            candidateStackNativeReadsAfterReturn = $stackNativeReads.Count
+            heapDescriptorInvalidatedSequences = $heapInvalidatedSequences
+            candidateHeapNativeReadsAfterInvalidation = $heapNativeReads.Count
+            candidateNativeReads = $candidateCount
+            instructionBytesCaptured = [bool]($rows.Count -eq 0 -or ($rows[0].PSObject.Properties.Name -contains 'instruction_bytes'))
+            modulePhaseSummary = $moduleSummary
+            candidateSamples = @(($stackNativeReads + $heapNativeReads) | Select-Object -First 100 | ForEach-Object {
+              [ordered]@{ sequence=$_.sequence; branch=$_.branch; chunks=$_.chunks; pc=$_.pc; instructionBytes=$_.instruction_bytes; address=$_.address; size=$_.size; phase=$_.phase; module=$_.module; threadId=$_.thread_id }
+            })
+            result = $(if ($candidateCount -gt 0) { 'CANDIDATE_NATIVE_READS_REQUIRE_INSTRUCTION_REVIEW' } else { 'NO_NATIVE_READ_PROOF_OBSERVED' })
+          }
+          $summary | ConvertTo-Json -Depth 10 | Set-Content -Encoding UTF8 (Join-Path $evidence 'stock-ancm-ttd-summary.json')
+          "candidate_reads=$candidateCount" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "NATIVE_READ_CANDIDATES=$candidateCount"
+          Get-Content -Raw (Join-Path $evidence 'stock-ancm-ttd-summary.json')
+
+      - name: Upload compact proof evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: iis-managed-only-stock-ancm-summary
+          path: |
+            iis-async-chunk-lifetime/evidence/managed-only-ttd/**
+            !iis-async-chunk-lifetime/evidence/managed-only-ttd/iis-worker.ttd.run
+            ${{ runner.temp }}/aspnetcore-iis-managed-only-build.log
+          if-no-files-found: warn
+          retention-days: 1
+
+      - name: Upload raw TTD trace for independent replay review
+        if: always() && env.RECORD_TTD == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: iis-managed-only-stock-ancm-raw-ttd
+          path: iis-async-chunk-lifetime/evidence/managed-only-ttd/iis-worker.ttd.run
+          if-no-files-found: error
+          retention-days: 1
+ })
+          if (-not (Test-Path -LiteralPath $pendingLog)) {
+            $pendingLines = @($savedLogs | ForEach-Object { Get-Content -LiteralPath $_.FullName } |
+              Where-Object { $_ -match 'IIS-NATIVE-PENDING-TRACE event=PENDING ' })
+            if ($pendingLines.Count -eq 0) { throw 'No saved PENDING records available for TTD replay.' }
+            $pendingLines | Set-Content -LiteralPath $pendingLog -Encoding UTF8
+          }
+          $observerFile = Join-Path $evidence 'managed-lifetime-observers.log'
+          if (-not (Test-Path -LiteralPath $observerFile)) {
+            $observerLines = @($savedLogs | ForEach-Object { Get-Content -LiteralPath $_.FullName } |
+              Where-Object { $_ -match '\[IIS-CHUNK-LIFETIME-OBSERVER\]' })
+            $observerLines | Set-Content -LiteralPath $observerFile -Encoding UTF8
+            @($observerLines | Where-Object { $_ -match 'branch=heap' -and $_ -match 'weakAliveAfterGC=false' }) |
+              Set-Content -LiteralPath (Join-Path $evidence 'heap-descriptor-collected.log') -Encoding UTF8
+            @($observerLines | Where-Object { $_ -match 'branch=heap' -and $_ -match 'descriptorMovedAfterGC=true' }) |
+              Set-Content -LiteralPath (Join-Path $evidence 'heap-descriptor-moved.log') -Encoding UTF8
+          }
+
           & (Join-Path $lab 'scripts\run-ttd-replay-analysis.ps1') -LabRoot $lab -TracePath $trace -NativeLogPath $pendingLog -OutputDirectory $output
 
           $csvPath = Join-Path $output 'descriptor-accesses.csv'

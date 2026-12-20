@@ -372,7 +372,7 @@ try {
         if ($python.Name -eq 'py.exe') { $integrityArgs += '-3' }
         $integrityArgs += @($clientScript,'--url',"$baseUrl$Path",'--mode',$Mode,
             '--clients',"$Clients",'--delay-ms','5','--receive-buffer','32768')
-        if ($Mode -eq 'stream' -or $Mode -eq 'buffered-stream') {
+        if ($Mode -eq 'stream' -or $Mode -eq 'buffered-stream' -or $Mode -eq 'structure-poison-stream') {
             $integrityArgs += @('--size',"$Size",'--iterations',"$Iterations")
         } else {
             $integrityArgs += @('--segments',"$Segments",'--segment-size',"$SegmentSize")
@@ -494,7 +494,7 @@ try {
         # whose stack descriptors are cleared after InvokeOperation returns.
         $stage = 'post-return-poison-baseline'
         Say "STAGE=$stage"
-        Run-IntegrityCase 'post-return-stack-baseline' '/stream-segments?segments=19&segmentSize=1048576' 'segments' 1 65536 128 19 1048576
+        Run-IntegrityCase 'post-return-stack-baseline' '/stream?size=65536&iterations=304' 'stream' 1 65536 304
         # Use dedicated descriptor pages so the exact pointer passed to IIS remains mapped
         # while PAGE_GUARD captures any native read after the managed InvokeOperation return.
         $stackGuardMarkerPath = Join-Path $publish 'enable-guard-page-descriptors'
@@ -506,13 +506,13 @@ try {
             if (-not (Test-Path -LiteralPath $stackGuardMarkerPath)) { throw "Stack guard marker was not created: $stackGuardMarkerPath" }
             $stage = 'post-return-stack-guard-control'
             Say "STAGE=$stage"
-            Run-IntegrityCase 'post-return-stack-guard-control' '/stream-segments?segments=19&segmentSize=1048576' 'segments' 1 65536 128 19 1048576
+            Run-IntegrityCase 'post-return-stack-guard-control' '/stream?size=65536&iterations=304' 'stream' 1 65536 304
 
             'Replace returned descriptors with safe Z-backed descriptors after managed return.' | Set-Content -Encoding UTF8 $guardPoisonMarkerPath
             if (-not (Test-Path -LiteralPath $guardPoisonMarkerPath)) { throw "Descriptor poison marker was not created: $guardPoisonMarkerPath" }
             $stage = 'post-return-stack-guard-poison'
             Say "STAGE=$stage"
-            Run-IntegrityCase 'post-return-stack-guard-poison' '/stream-segments?segments=19&segmentSize=1048576' 'structure-poison-segments' 1 65536 128 19 1048576
+            Run-IntegrityCase 'post-return-stack-guard-poison' '/stream?size=65536&iterations=304' 'structure-poison-stream' 1 65536 304
         } finally {
             Remove-Item $stackGuardMarkerPath,$guardPoisonMarkerPath -Force -ErrorAction SilentlyContinue
         }
@@ -539,14 +539,14 @@ try {
         # Establish a clean response baseline against the stock ANCM before poisoning.
         $stage = 'run-stack-baseline'
         Say "STAGE=$stage"
-        Run-IntegrityCase 'ttd-stack-baseline' '/stream-segments?segments=19&segmentSize=1048576' 'segments' 1 65536 128 19 1048576
+        Run-IntegrityCase 'ttd-stack-baseline' '/stream?size=65536&iterations=304' 'stream' 1 65536 304
         # Clear only expired stack descriptor bytes after InvokeOperation has returned.
         $postReturnStackPoisonMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors'
         'Clear expired stack descriptor bytes after managed return.' | Set-Content -Encoding UTF8 $postReturnStackPoisonMarkerPath
         try {
             $stage = 'run-post-return-stack-poison'
             Say "STAGE=$stage"
-            Run-IntegrityCase 'ttd-stack-post-return-descriptor-poison' '/stream-segments?segments=19&segmentSize=1048576' 'segments' 1 65536 128 19 1048576
+            Run-IntegrityCase 'ttd-stack-post-return-descriptor-poison' '/stream?size=65536&iterations=304' 'stream' 1 65536 304
         } finally {
             Remove-Item $postReturnStackPoisonMarkerPath -Force -ErrorAction SilentlyContinue
         }

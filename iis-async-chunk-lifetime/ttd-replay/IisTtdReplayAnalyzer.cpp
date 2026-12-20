@@ -196,19 +196,45 @@ static std::string AccessName(DataAccessType type)
 
 int main(int argc, char** argv)
 {
-    if (argc != 4)
+    if (argc != 4 && argc != 12)
     {
-        std::cerr << "Usage: IisTtdReplayAnalyzer <trace.run> <native-pending.log> <output.csv>\n";
+        std::cerr << "Usage: IisTtdReplayAnalyzer <trace.run> <native-pending.log> <output.csv> [returnSeq returnStep postGcSeq postGcStep completionEntrySeq completionEntryStep completionExitSeq completionExitStep]\n";
         return 2;
     }
 
     const std::string tracePath = argv[1];
     const std::string nativeLogPath = argv[2];
     const std::string outputPath = argv[3];
+    const bool useKnownPositions = argc == 12;
 
     try
     {
         auto operations = LoadPending(nativeLogPath);
+        if (useKnownPositions)
+        {
+            if (operations.size() != 1)
+            {
+                throw std::runtime_error("Known-position replay requires exactly one PENDING record.");
+            }
+            auto makePosition = [&](int sequenceArg, int stepArg)
+            {
+                return Position{
+                    SequenceId{std::stoull(argv[sequenceArg])},
+                    StepCount{std::stoull(argv[stepArg])}
+                };
+            };
+            auto& op = operations.front();
+            op.returnPosition = makePosition(4, 5);
+            op.postGcPosition = makePosition(6, 7);
+            op.completionEntryPosition = makePosition(8, 9);
+            op.completionExitPosition = makePosition(10, 11);
+            if (!(op.returnPosition < op.postGcPosition &&
+                  op.postGcPosition < op.completionEntryPosition &&
+                  op.completionEntryPosition < op.completionExitPosition))
+            {
+                throw std::runtime_error("Known marker positions are not strictly ordered.");
+            }
+        }
 
         auto [engine, createResult] = MakeReplayEngine();
         if (createResult != 0 || engine == nullptr)
@@ -231,10 +257,13 @@ int main(int argc, char** argv)
         for (auto const& op : operations)
         {
             descriptorRanges.emplace(op.descriptors, op.descriptors + op.descriptorBytes);
-            returnMarkers.insert(op.returnMarker);
-            postGcMarkers.insert(op.postGcMarker);
-            completionEntryMarkers.insert(op.completionEntryMarker);
-            completionExitMarkers.insert(op.completionExitMarker);
+            if (!useKnownPositions)
+            {
+                returnMarkers.insert(op.returnMarker);
+                postGcMarkers.insert(op.postGcMarker);
+                completionEntryMarkers.insert(op.completionEntryMarker);
+                completionExitMarkers.insert(op.completionExitMarker);
+            }
         }
 
         for (auto const& range : descriptorRanges)
@@ -245,37 +274,40 @@ int main(int argc, char** argv)
                 .AccessMask = DataAccessMask::ReadWrite | DataAccessMask::Overwrite
             });
         }
-        for (uint64_t address : returnMarkers)
+        if (!useKnownPositions)
         {
-            cursor->AddMemoryWatchpoint(MemoryWatchpointData{
-                .Address = GuestAddress{address},
-                .Size = sizeof(LONG),
-                .AccessMask = DataAccessMask::Write | DataAccessMask::Overwrite
-            });
-        }
-        for (uint64_t address : postGcMarkers)
-        {
-            cursor->AddMemoryWatchpoint(MemoryWatchpointData{
-                .Address = GuestAddress{address},
-                .Size = sizeof(LONG),
-                .AccessMask = DataAccessMask::Write | DataAccessMask::Overwrite
-            });
-        }
-        for (uint64_t address : completionEntryMarkers)
-        {
-            cursor->AddMemoryWatchpoint(MemoryWatchpointData{
-                .Address = GuestAddress{address},
-                .Size = sizeof(LONG),
-                .AccessMask = DataAccessMask::Write | DataAccessMask::Overwrite
-            });
-        }
-        for (uint64_t address : completionExitMarkers)
-        {
-            cursor->AddMemoryWatchpoint(MemoryWatchpointData{
-                .Address = GuestAddress{address},
-                .Size = sizeof(LONG),
-                .AccessMask = DataAccessMask::Write | DataAccessMask::Overwrite
-            });
+            for (uint64_t address : returnMarkers)
+            {
+                cursor->AddMemoryWatchpoint(MemoryWatchpointData{
+                    .Address = GuestAddress{address},
+                    .Size = sizeof(LONG),
+                    .AccessMask = DataAccessMask::Write | DataAccessMask::Overwrite
+                });
+            }
+            for (uint64_t address : postGcMarkers)
+            {
+                cursor->AddMemoryWatchpoint(MemoryWatchpointData{
+                    .Address = GuestAddress{address},
+                    .Size = sizeof(LONG),
+                    .AccessMask = DataAccessMask::Write | DataAccessMask::Overwrite
+                });
+            }
+            for (uint64_t address : completionEntryMarkers)
+            {
+                cursor->AddMemoryWatchpoint(MemoryWatchpointData{
+                    .Address = GuestAddress{address},
+                    .Size = sizeof(LONG),
+                    .AccessMask = DataAccessMask::Write | DataAccessMask::Overwrite
+                });
+            }
+            for (uint64_t address : completionExitMarkers)
+            {
+                cursor->AddMemoryWatchpoint(MemoryWatchpointData{
+                    .Address = GuestAddress{address},
+                    .Size = sizeof(LONG),
+                    .AccessMask = DataAccessMask::Write | DataAccessMask::Overwrite
+                });
+            }
         }
 
         ReplayContext context;
@@ -283,13 +315,18 @@ int main(int argc, char** argv)
         cursor->SetEventMask(EventMask::MemoryWatchpoint);
         // Keep sequential ordering, but let TTD filter out segments that cannot access the watched descriptor/marker ranges.
         cursor->SetReplayFlags(ReplayFlags::ReplaySegmentsSequentially);
-        cursor->SetPosition(Position::Min);
+        const Position replayStart = useKnownPositions ? operations.front().returnPosition : Position::Min;
+        const Position replayEnd = useKnownPositions ? operations.front().completionExitPosition : Position::Max;
+        cursor->SetPosition(replayStart);
 
         std::cout << "TTD_REPLAY_BEGIN operations=" << operations.size()
                   << " watchRanges=" << descriptorRanges.size()
-                  << " markers=" << (returnMarkers.size() + postGcMarkers.size() + completionEntryMarkers.size() + completionExitMarkers.size()) << "\n";
+                  << " markers=" << (returnMarkers.size() + postGcMarkers.size() + completionEntryMarkers.size() + completionExitMarkers.size())
+                  << " bounded=" << useKnownPositions << "\n";
 
-        auto const replayResult = cursor->ReplayForward();
+        auto const replayResult = useKnownPositions
+            ? cursor->ReplayForward(replayEnd)
+            : cursor->ReplayForward();
         if (replayResult.StopReason == EventType::Error)
         {
             throw std::runtime_error("TTD Replay API reported an error while replaying the trace.");
@@ -356,14 +393,20 @@ int main(int argc, char** argv)
 
         for (auto& op : operations)
         {
-            auto returnEvents = markerEvents(op.returnMarker);
-            auto postGcEvents = markerEvents(op.postGcMarker);
-            auto completionEntryEvents = markerEvents(op.completionEntryMarker);
-            auto completionExitEvents = markerEvents(op.completionExitMarker);
-            if (returnEvents.empty() || postGcEvents.empty() ||
-                completionEntryEvents.empty() || completionExitEvents.empty()) continue;
+            if (useKnownPositions)
+            {
+                ++completePairs;
+            }
+            else
+            {
+                auto returnEvents = markerEvents(op.returnMarker);
+                auto postGcEvents = markerEvents(op.postGcMarker);
+                auto completionEntryEvents = markerEvents(op.completionEntryMarker);
+                auto completionExitEvents = markerEvents(op.completionExitMarker);
+                if (returnEvents.empty() || postGcEvents.empty() ||
+                    completionEntryEvents.empty() || completionExitEvents.empty()) continue;
 
-            MemoryEvent const* ret = returnEvents.front();
+                MemoryEvent const* ret = returnEvents.front();
 
             MemoryEvent const* postGc = nullptr;
             for (auto const* event : postGcEvents)
@@ -403,7 +446,8 @@ int main(int argc, char** argv)
             op.postGcPosition = postGc->position;
             op.completionEntryPosition = completionEntry->position;
             op.completionExitPosition = completionExit->position;
-            ++completePairs;
+                ++completePairs;
+            }
 
             for (auto const& event : context.events)
             {

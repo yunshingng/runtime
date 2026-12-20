@@ -394,7 +394,7 @@ jobs:
 
           $stackResponseChanged = @('TRUNCATED_ALL_Z','FULL_LENGTH_ALL_Z','MIXED_OR_OTHER') -contains $stackPoisonEffect
           $heapResponseChanged = @('TRUNCATED_ALL_Z','FULL_LENGTH_ALL_Z','MIXED_OR_OTHER') -contains $heapPoisonEffect
-          $nativeModulePattern = '(?i)module=(aspnetcorev2_inprocess|iiscore|w3core|httpapi|ntdll|kernelbase|kernel32|ucrtbase|vcruntime|msvcp)\\d*\\.dll'
+          $nativeModulePattern = '(?i)module=(aspnetcorev2_inprocess|iiscore|w3core|httpapi|ntdll|kernelbase|kernel32|ucrtbase|vcruntime|msvcp)\d*\.dll'
           $stackPoisonSequences = [System.Collections.Generic.List[string]]::new()
           $heapPoisonSequences = [System.Collections.Generic.List[string]]::new()
           foreach ($line in $guardPoisonLines) {

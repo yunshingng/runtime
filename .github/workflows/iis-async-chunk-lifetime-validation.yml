@@ -10,7 +10,7 @@ on:
         description: 'Also capture a Time Travel Debugging trace (slower, optional)'
         type: boolean
         required: false
-        default: true
+        default: false
 
 permissions:
   contents: read
@@ -28,7 +28,7 @@ jobs:
       RUNTIME_VERSION: '11.0.1'
       SOURCE_REF: 'v11.0.1'
       TARGET_FRAMEWORK: 'net11.0'
-      RECORD_TTD: ${{ inputs.record_ttd == true || github.event_name == 'push' }}
+      RECORD_TTD: ${{ inputs.record_ttd == true }}
 
     steps:
       - name: Verify isolated elevated Windows runner
@@ -145,7 +145,7 @@ jobs:
           & (Join-Path $env:GITHUB_WORKSPACE 'iis-managed-only\build-managed-only.ps1') -AspNetCoreRoot $env:ASPNETCORE_SOURCE -RuntimeVersion $env:RUNTIME_VERSION -TargetFramework $env:TARGET_FRAMEWORK
 
       - name: Install Microsoft TTD recorder
-        if: ${{ inputs.record_ttd == true || github.event_name == 'push' }}
+        if: ${{ inputs.record_ttd == true }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -187,8 +187,11 @@ jobs:
           Set-Content -LiteralPath (Join-Path $markerRoot 'enable-force-descriptor-gc') -Value 'Force compacting GC after every captured pending write.'
           $trace = Join-Path $env:RUNNER_TEMP 'iis-stock-ancm-managed-only.run'
           $runArgs = @('-LabRoot',$lab,'-AspNetCoreRoot',$env:ASPNETCORE_SOURCE,'-RuntimeVersion',$env:RUNTIME_VERSION,'-TargetFramework',$env:TARGET_FRAMEWORK,'-Port','8086','-ClientSeconds','30','-EvidenceName','managed-only-ttd')
-          if ($env:RECORD_TTD -ne 'true') { throw 'TTD is required for HTTP descriptor lifetime validation; enable record_ttd.' }
-          $runArgs += @('-TtdExecutablePath',$env:TTD_PATH,'-TtdTracePath',$trace)
+          if ($env:RECORD_TTD -eq 'true') {
+            $runArgs += @('-TtdExecutablePath',$env:TTD_PATH,'-TtdTracePath',$trace)
+          } else {
+            $runArgs += '-PostReturnStackDescriptorPoison'
+          }
 
           $harnessFailure = $null
           try {
@@ -353,7 +356,7 @@ jobs:
           retention-days: 1
 
       - name: Replay exact descriptor ranges
-        if: ${{ always() && (inputs.record_ttd == true || github.event_name == 'push') }}
+        if: ${{ always() && inputs.record_ttd == true }}
         id: ttd_analysis
         shell: pwsh
         run: |

@@ -141,6 +141,19 @@ $heapReplacement = @'
 $heapReplacement = & $normalize $heapReplacement
 $base = $base.Replace($heapAnchor.TrimEnd(),$heapReplacement.TrimEnd())
 
+$writeChunksAnchor = '        return WriteChunks(requestHandler, nChunks, pDataChunks, out fCompletionExpected);'
+if (([regex]::Matches($base,[regex]::Escape($writeChunksAnchor))).Count -ne 1) { throw 'Expected one WriteChunks return in WriteSequence.' }
+$writeChunksReplacement = @'
+        var hr = WriteChunks(requestHandler, nChunks, pDataChunks, out fCompletionExpected);
+        if (fCompletionExpected && DiagnosticSequence > 0 && !DiagnosticHeapArray)
+        {
+            IisManagedTtdMarkers.ArmGuardPageAfterNativeReturn(DiagnosticSequence);
+        }
+        return hr;
+'@
+$writeChunksReplacement = & $normalize $writeChunksReplacement
+$base = $base.Replace($writeChunksAnchor,$writeChunksReplacement.TrimEnd())
+
 $resetAnchor = '        _handles.AsSpan().Clear();'
 if (([regex]::Matches($base,[regex]::Escape($resetAnchor))).Count -ne 1) { throw 'Expected one ResetOperation handle clear.' }
 $base = $base.Replace($resetAnchor,$resetAnchor + $lf +
@@ -300,6 +313,8 @@ internal static class IisManagedTtdMarkers
         internal readonly object Gate = new();
         internal bool Protected;
         internal bool CompletionEntered;
+        internal int ManagedReturnPublished;
+        internal int PreReturnGuardAccessCount;
         internal int GuardAccessCount;
         internal long GuardAccessPc;
         internal long GuardAccessAddress;
@@ -352,11 +367,18 @@ internal static class IisManagedTtdMarkers
             var end = start + (ulong)state.Size;
             if (faultAddress < start || faultAddress >= end) continue;
 
-            if (Interlocked.CompareExchange(ref state.GuardAccessCount, 1, 0) == 0)
+            if (Volatile.Read(ref state.ManagedReturnPublished) == 1)
             {
-                Interlocked.Exchange(ref state.GuardAccessPc, exceptionAddress.ToInt64());
-                Interlocked.Exchange(ref state.GuardAccessAddress, unchecked((long)faultAddress));
-                Volatile.Write(ref state.GuardAccessKind, accessKind);
+                if (Interlocked.CompareExchange(ref state.GuardAccessCount, 1, 0) == 0)
+                {
+                    Interlocked.Exchange(ref state.GuardAccessPc, exceptionAddress.ToInt64());
+                    Interlocked.Exchange(ref state.GuardAccessAddress, unchecked((long)faultAddress));
+                    Volatile.Write(ref state.GuardAccessKind, accessKind);
+                }
+            }
+            else
+            {
+                Interlocked.Increment(ref state.PreReturnGuardAccessCount);
             }
 
             // Windows has already cleared PAGE_GUARD for this one-shot exception.
@@ -456,6 +478,29 @@ internal static class IisManagedTtdMarkers
         return address;
     }
 
+    internal static void ArmGuardPageAfterNativeReturn(int sequence)
+    {
+        if (!GuardPages.TryGetValue(sequence, out var state)) return;
+        lock (state.Gate)
+        {
+            if (!GuardPages.TryGetValue(sequence, out var activeState) ||
+                !System.Object.ReferenceEquals(activeState, state))
+            {
+                return;
+            }
+
+            if (!VirtualProtect(state.Address, state.Size, PageReadWrite | PageGuard, out _))
+            {
+                var error = Marshal.GetLastWin32Error();
+                Log($"IIS-GUARD-DESCRIPTOR-PAGE-EARLY-ARM-FAILED sequence={sequence} address={Hex(state.Address)} win32={error}");
+                throw new System.ComponentModel.Win32Exception(error, "VirtualProtect(PAGE_GUARD) immediately after native API return failed.");
+            }
+
+            state.Protected = true;
+            Log($"IIS-GUARD-DESCRIPTOR-PAGE-EARLY-ARMED sequence={sequence} address={Hex(state.Address)} stage=after-WriteEntityChunks-return-before-InvokeOperation-return");
+        }
+    }
+
     internal static void ProtectGuardPageAfterReturn(int sequence)
     {
         if (!GuardPages.TryGetValue(sequence, out var state)) return;
@@ -471,11 +516,16 @@ internal static class IisManagedTtdMarkers
                 return;
             }
 
+            // Publish the exact managed return boundary before re-arming. If an
+            // earlier guard access happened between the native API return and this
+            // point, that one is counted separately and this re-arm catches the first
+            // access after the stackalloc/fixed scope has actually ended.
+            Volatile.Write(ref state.ManagedReturnPublished, 1);
             if (!VirtualProtect(state.Address, state.Size, PageReadWrite | PageGuard, out _))
             {
                 var error = Marshal.GetLastWin32Error();
                 Log($"IIS-GUARD-DESCRIPTOR-PAGE-PROTECT-FAILED sequence={sequence} address={Hex(state.Address)} win32={error}");
-                throw new System.ComponentModel.Win32Exception(error, "VirtualProtect(PAGE_GUARD) failed.");
+                throw new System.ComponentModel.Win32Exception(error, "VirtualProtect(PAGE_GUARD) after managed return failed.");
             }
 
             state.Protected = true;
@@ -513,12 +563,16 @@ internal static class IisManagedTtdMarkers
                 state.Protected = false;
             }
 
+            if (state.PreReturnGuardAccessCount > 0)
+            {
+                Log($"IIS-GUARD-DESCRIPTOR-PAGE-PRE-RETURN-ACCESS-SUMMARY sequence={sequence} count={state.PreReturnGuardAccessCount} stage=after-WriteEntityChunks-return-before-InvokeOperation-return");
+            }
             if (state.GuardAccessCount > 0)
             {
                 var kind = state.GuardAccessKind == 0 ? "READ" : state.GuardAccessKind == 1 ? "WRITE" : state.GuardAccessKind == 8 ? "EXECUTE" : "OTHER";
                 Log($"IIS-GUARD-DESCRIPTOR-PAGE-ACCESS sequence={sequence} kind={kind} address={Hex((nint)state.GuardAccessAddress)} pc={Hex((nint)state.GuardAccessPc)} stage=after-InvokeOperation-return-before-completion-exit");
             }
-            Log($"IIS-GUARD-DESCRIPTOR-PAGE-ACCESS-SUMMARY sequence={sequence} count={state.GuardAccessCount}");
+            Log($"IIS-GUARD-DESCRIPTOR-PAGE-ACCESS-SUMMARY sequence={sequence} count={state.GuardAccessCount} preReturnCount={state.PreReturnGuardAccessCount}");
             Volatile.Write(ref GuardPageSlots[sequence], null);
 
             var released = VirtualFree(state.Address, 0, MemRelease);

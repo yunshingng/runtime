@@ -19,7 +19,7 @@ New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
 if ($OnlySequence -gt 0) {
     $filteredNativeLog = Join-Path $OutputDirectory ("managed-pending-sequence-$OnlySequence.log")
     $matchingPending = @(Get-Content -LiteralPath $NativeLogPath | Where-Object {
-        $_ -match ("event=PENDING sequence=" + [regex]::Escape([string]$OnlySequence) + '(?:\\s|$)')
+        $_ -match ("event=PENDING sequence=" + [regex]::Escape([string]$OnlySequence) + '(?:\s|$)')
     })
     if ($matchingPending.Count -ne 1) {
         throw "Expected exactly one PENDING record for sequence $OnlySequence; found $($matchingPending.Count)."

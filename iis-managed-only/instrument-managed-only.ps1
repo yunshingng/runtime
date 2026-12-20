@@ -312,7 +312,6 @@ $markerSource = @'
 
 using System.Runtime.InteropServices;
 using System.Runtime.CompilerServices;
-using System.Text;
 using Windows.Win32.Networking.HttpServer;
 
 namespace Microsoft.AspNetCore.Server.IIS.Core.IO;
@@ -362,7 +361,7 @@ internal static class IisManagedTtdMarkers
     private static extern bool GetModuleHandleExW(uint flags, nint address, out nint moduleHandle);
 
     [DllImport("kernel32.dll", EntryPoint = "GetModuleFileNameW", ExactSpelling = true, SetLastError = true)]
-    private static extern uint GetModuleFileNameW(nint moduleHandle, StringBuilder fileName, uint size);
+    private static extern unsafe uint GetModuleFileNameW(nint moduleHandle, char* fileName, uint size);
 
     [DllImport("kernel32.dll", ExactSpelling = true)]
     private static extern uint GetCurrentThreadId();
@@ -458,16 +457,16 @@ internal static class IisManagedTtdMarkers
         return ExceptionContinueSearch;
     }
 
-    private static string ModuleNameForAddress(nint address)
+    private static unsafe string ModuleNameForAddress(nint address)
     {
         if (address == 0 || !GetModuleHandleExW(GetModuleHandleExFlagUnchangedRefCount | GetModuleHandleExFlagFromAddress, address, out var moduleHandle))
         {
             return "<unmapped>";
         }
 
-        var path = new StringBuilder(1024);
-        var length = GetModuleFileNameW(moduleHandle, path, (uint)path.Capacity);
-        return length == 0 ? "<module-name-unavailable>" : System.IO.Path.GetFileName(path.ToString());
+        char* path = stackalloc char[1024];
+        var length = GetModuleFileNameW(moduleHandle, path, 1024);
+        return length == 0 ? "<module-name-unavailable>" : System.IO.Path.GetFileName(new string(path, 0, (int)length));
     }
 
     private static void Log(string message)

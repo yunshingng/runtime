@@ -472,6 +472,17 @@ internal static class IisManagedTtdMarkers
 
     private static void Log(string message)
     {
+        // Emit to IIS stdout as a fallback; the app base-directory log may not be writable
+        // under every in-process hosting identity even when stdout logging is enabled.
+        try
+        {
+            Console.Error.WriteLine(message);
+        }
+        catch
+        {
+            // Diagnostics must never change the tested operation.
+        }
+
         try
         {
             var logPath = System.IO.Path.Combine(AppContext.BaseDirectory, "logs", "iis-lifetime-diagnostics.log");

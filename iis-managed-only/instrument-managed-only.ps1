@@ -323,8 +323,8 @@ using Windows.Win32.Networking.HttpServer;
 namespace Microsoft.AspNetCore.Server.IIS.Core.IO;
 
 // IIS-MANAGED-ONLY-TTD
-// All four marker arrays are pinned managed allocations. No diagnostic P/Invoke,
-// replacement ANCM DLL, ReadProcessMemory, or WriteProcessMemory is used.
+// Marker arrays stay pinned for exact managed lifetime markers. A separate native
+// VEH DLL records PAGE_GUARD accesses; ANCM itself remains unmodified.
 internal static class IisManagedTtdMarkers
 {
 #pragma warning disable SYSLIB1054, IDE0011 // Test-only Win32 guard-page helpers and compact checks.
@@ -518,6 +518,10 @@ internal static class IisManagedTtdMarkers
         }
         state.Protected = true;
 
+        if (System.Runtime.InteropServices.Marshal.SizeOf<NativeGuardEvent>() != 48)
+        {
+            throw new InvalidOperationException("NativeGuardEvent ABI mismatch: expected 48 bytes on the x64 IIS worker.");
+        }
         if (GuardProbeSetSelfTestActive(sequence, 1) == 0)
         {
             throw new InvalidOperationException($"Could not enable native guard self-test for sequence {sequence}.");

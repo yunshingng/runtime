@@ -392,10 +392,36 @@ jobs:
             if ($m.Success) { $guardPreReturnAccessCount += [int]$m.Groups[1].Value }
           }
 
-          $responseChanged = @('TRUNCATED_ALL_Z','FULL_LENGTH_ALL_Z','MIXED_OR_OTHER') -contains $stackPoisonEffect -or
-                             @('TRUNCATED_ALL_Z','FULL_LENGTH_ALL_Z','MIXED_OR_OTHER') -contains $heapPoisonEffect
-          $nativeReadObserved = $guardReadLines.Count -gt 0
-          $proofOutcome = if ($nativeReadObserved -and $responseChanged) {
+          $stackResponseChanged = @('TRUNCATED_ALL_Z','FULL_LENGTH_ALL_Z','MIXED_OR_OTHER') -contains $stackPoisonEffect
+          $heapResponseChanged = @('TRUNCATED_ALL_Z','FULL_LENGTH_ALL_Z','MIXED_OR_OTHER') -contains $heapPoisonEffect
+          $nativeModulePattern = '(?i)module=(aspnetcorev2_inprocess|iiscore|w3core|httpapi|ntdll|kernelbase|kernel32|ucrtbase|vcruntime|msvcp)\\d*\\.dll'
+          $stackPoisonSequences = [System.Collections.Generic.List[string]]::new()
+          $heapPoisonSequences = [System.Collections.Generic.List[string]]::new()
+          foreach ($line in $guardPoisonLines) {
+            $seqMatch = [regex]::Match($line, 'sequence=(\\d+)')
+            $chunkMatch = [regex]::Match($line, 'chunks=(\\d+)')
+            if (-not $seqMatch.Success -or -not $chunkMatch.Success) { continue }
+            if ([int]$chunkMatch.Groups[1].Value -lt 128) {
+              $stackPoisonSequences.Add($seqMatch.Groups[1].Value)
+            } else {
+              $heapPoisonSequences.Add($seqMatch.Groups[1].Value)
+            }
+          }
+          $stackPostPoisonNativeReads = [System.Collections.Generic.List[string]]::new()
+          $heapPostPoisonNativeReads = [System.Collections.Generic.List[string]]::new()
+          foreach ($line in $guardReadLines) {
+            if ($line -notmatch $nativeModulePattern -or $line -notmatch 'descriptorPoisonApplied=true') { continue }
+            $seqMatch = [regex]::Match($line, 'sequence=(\\d+)')
+            if (-not $seqMatch.Success) { continue }
+            $sequence = $seqMatch.Groups[1].Value
+            if ($stackPoisonSequences.Contains($sequence)) { $stackPostPoisonNativeReads.Add($line) }
+            if ($heapPoisonSequences.Contains($sequence)) { $heapPostPoisonNativeReads.Add($line) }
+          }
+          $stackNativeReadObserved = $stackPostPoisonNativeReads.Count -gt 0
+          $heapNativeReadObserved = $heapPostPoisonNativeReads.Count -gt 0
+          $nativeReadObserved = $stackNativeReadObserved -or $heapNativeReadObserved
+          $responseChanged = $stackResponseChanged -or $heapResponseChanged
+          $proofOutcome = if (($stackNativeReadObserved -and $stackResponseChanged) -or ($heapNativeReadObserved -and $heapResponseChanged)) {
             'NATIVE_STALE_DESCRIPTOR_READ_AND_RESPONSE_CORRUPTION_PROVED'
           } elseif ($nativeReadObserved) {
             'NATIVE_STALE_DESCRIPTOR_READ_OBSERVED_RESPONSE_UNCHANGED'
@@ -412,6 +438,8 @@ jobs:
               pendingWrites=$stack.Count
               guardControl=$stackGuardControlOutcome
               postReturnDescriptorEffect=$stackPoisonEffect
+              nativePostPoisonReads=$stackPostPoisonNativeReads.Count
+              readEventDetails=@($stackPostPoisonNativeReads)
               poisonResponse=$stackGuardPoisonOutput.Trim()
             }
             heap=@{
@@ -419,11 +447,14 @@ jobs:
               collectedAfterForcedGc=$heapCollected.Count
               guardControl=$heapGuardControlOutcome
               postReturnDescriptorEffect=$heapPoisonEffect
+              nativePostPoisonReads=$heapPostPoisonNativeReads.Count
+              readEventDetails=@($heapPostPoisonNativeReads)
               poisonResponse=$heapGuardPoisonOutput.Trim()
             }
             nativeDescriptorGuard=@{
               protectedPages=$guardProtectedLines.Count
               readEvents=$guardReadLines.Count
+              postPoisonNativeReadEvents=$stackPostPoisonNativeReads.Count + $heapPostPoisonNativeReads.Count
               writeEvents=$guardWriteLines.Count
               totalEvents=$guardAccessCount
               preReturnEvents=$guardPreReturnAccessCount
@@ -437,7 +468,7 @@ jobs:
             applicationEvents=if ($runnerSummary) { $runnerSummary.w3wpApplicationEvents } else { $null }
             crashEvidenceAvailable=[bool]$runnerSummary
           } | ConvertTo-Json -Depth 10 | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'p0-impact-summary.json')
-          Write-Host "NATIVE_GUARD_PROOF=$proofOutcome READS=$($guardReadLines.Count) STACK_POISON=$stackPoisonEffect HEAP_POISON=$heapPoisonEffect"
+          Write-Host "NATIVE_GUARD_PROOF=$proofOutcome POST_POISON_NATIVE_READS=$($stackPostPoisonNativeReads.Count + $heapPostPoisonNativeReads.Count) STACK_NATIVE_READS=$($stackPostPoisonNativeReads.Count) HEAP_NATIVE_READS=$($heapPostPoisonNativeReads.Count) STACK_POISON=$stackPoisonEffect HEAP_POISON=$heapPoisonEffect"
           Write-Host "P0_NATIVE_GUARD=PROTECTED:$($guardProtectedLines.Count) ACCESS_EVENTS:$($guardAccessLines.Count) ACCESS_COUNT:$guardAccessCount PRE_RETURN:$guardPreReturnAccessCount"
           Write-Host "P0_CRASH_DUMPS=$(if ($runnerSummary) {$runnerSummary.w3wpCrashDumps} else {'UNKNOWN'}) APP_EVENTS=$(if ($runnerSummary) {$runnerSummary.w3wpApplicationEvents} else {'UNKNOWN'})"
 

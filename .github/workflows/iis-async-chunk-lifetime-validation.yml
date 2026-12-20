@@ -251,7 +251,7 @@ jobs:
           }
           $baselineFile = if ($env:RECORD_TTD -eq 'true') { 'ttd-stack-baseline-integrity.txt' } else { 'post-return-stack-baseline-integrity.txt' }
           $baselinePath = Join-Path $evidenceRoot $baselineFile
-          $poisonPath = Join-Path $evidenceRoot 'ttd-stack-post-return-descriptor-poison-integrity.txt'
+          $poisonPath = Join-Path $evidenceRoot 'post-return-stack-guard-poison-integrity.txt'
           if (-not (Test-Path $baselinePath)) { throw 'Stack baseline response evidence missing.' }
           if (-not (Test-Path $poisonPath)) { throw 'Post-return descriptor poison response evidence missing.' }
           $baselineOutput = Get-Content -Raw $baselinePath

@@ -23,6 +23,9 @@ namespace
         LONG Reserved2;
     };
 
+    static_assert(sizeof(void*) == 8, "IisGuardProbe requires an x64 IIS worker.");
+    static_assert(sizeof(NativeEvent) == 48, "NativeGuardEvent ABI must be 48 bytes.");
+
     struct NativeSlot
     {
         volatile LONG Active;
@@ -168,8 +171,8 @@ extern "C" __declspec(dllexport) int __stdcall GuardProbeRegister(
     InterlockedExchange(&slot.SelfTestActive, 0);
     InterlockedExchange(&slot.SelfTestCount, 0);
     InterlockedExchange(&slot.PreReturnCount, 0);
-    ZeroMemory(const_cast<NativeEvent*>(&slot.PrePoison), sizeof(NativeEvent));
-    ZeroMemory(const_cast<NativeEvent*>(&slot.PostPoison), sizeof(NativeEvent));
+    ZeroMemory(&slot.PrePoison, sizeof(NativeEvent));
+    ZeroMemory(&slot.PostPoison, sizeof(NativeEvent));
     MemoryBarrier();
     InterlockedExchange(&slot.Active, 1);
     return 1;

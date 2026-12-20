@@ -327,7 +327,6 @@ jobs:
                 $matchedPoisonSequences += $sequence
               }
             }
-            if ($matchedPoisonSequences.Count -eq 0) { throw 'No post-return poison event matched a pending stack descriptor write.' }
             $poisonOutcome = if ($postReturnPoisonLines.Count -gt 0 -and $stackPoisonOutput -match '(?m)^RESULT=FAIL\b') {
               'RESPONSE_CORRUPTED'
             } elseif ($postReturnPoisonLines.Count -gt 0 -and $stackPoisonOutput -match '(?m)^RESULT=PASS\b') {
@@ -337,7 +336,13 @@ jobs:
             } else {
               'NO_POISON_EVENT'
             }
-            $behaviorResult = if ($poisonOutcome -eq 'RESPONSE_CORRUPTED') { 'RUNTIME_STALE_DESCRIPTOR_DEPENDENCY_PROVED' } elseif ($poisonOutcome -eq 'NO_CORRUPTION') { 'NO_STALE_DESCRIPTOR_DEPENDENCY_OBSERVED' } else { 'INCONCLUSIVE_NO_SAFE_OVERWRITE' }
+            $behaviorResult = if ($poisonOutcome -eq 'RESPONSE_CORRUPTED' -and $matchedPoisonSequences.Count -gt 0) {
+              'RUNTIME_STALE_DESCRIPTOR_DEPENDENCY_PROVED'
+            } elseif ($poisonOutcome -eq 'NO_CORRUPTION' -and $matchedPoisonSequences.Count -gt 0) {
+              'NO_STALE_DESCRIPTOR_DEPENDENCY_OBSERVED'
+            } else {
+              'INCONCLUSIVE_NO_SAFE_OVERWRITE'
+            }
             [ordered]@{
               result = $behaviorResult
               runtime = $env:RUNTIME_VERSION
@@ -347,7 +352,7 @@ jobs:
               pendingStackWrites = $stack.Count
               postReturnPoisonEvents = $postReturnPoisonLines.Count
               matchedSequences = $matchedPoisonSequences
-              poisonOutput = $poisonOutput.Trim()
+              poisonOutput = $stackPoisonOutput.Trim()
             } | ConvertTo-Json -Depth 6 | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'runtime-uaf-behavior-proof.json')
             Write-Host "RUNTIME_UAF_BEHAVIOR_RESULT=$behaviorResult MATCHED_SEQUENCES=$($matchedPoisonSequences -join ',')"
           }

@@ -342,7 +342,7 @@ int main(int argc, char** argv)
 
         std::ofstream output(outputPath, std::ios::out | std::ios::trunc);
         if (!output) throw std::runtime_error("Cannot create output CSV: " + outputPath);
-        output << "sequence,branch,chunks,return_sequence,return_step,post_gc_sequence,post_gc_step,completion_entry_sequence,completion_entry_step,completion_exit_sequence,completion_exit_step,access_sequence,access_step,address,size,access,phase,pc,instruction_bytes,thread_id,module\n";
+        output << "sequence,branch,chunks,return_sequence,return_step,post_gc_sequence,post_gc_step,completion_entry_sequence,completion_entry_step,completion_exit_sequence,completion_exit_step,access_sequence,access_step,address,size,access,phase,pc,instruction_bytes,descriptor_bytes_at_access,thread_id,module\n";
         UniqueCursor pcCursor{ engine->NewCursor() };
         if (!pcCursor) throw std::runtime_error("Failed to create TTD cursor for instruction attribution.");
 
@@ -410,20 +410,37 @@ int main(int argc, char** argv)
                 // after replay, using an independent cursor positioned at this event.
                 pcCursor->SetPosition(event.position);
                 const uint64_t pc = static_cast<uint64_t>(pcCursor->GetProgramCounter());
+                auto FormatBytes = [](uint8_t const* data, size_t count)
+                {
+                    std::ostringstream byteStream;
+                    byteStream << std::hex << std::setfill('0');
+                    for (size_t byteIndex = 0; byteIndex < count; ++byteIndex)
+                    {
+                        if (byteIndex != 0) byteStream << " ";
+                        byteStream << std::setw(2) << static_cast<unsigned>(data[byteIndex]);
+                    }
+                    return byteStream.str();
+                };
+
                 std::string instructionBytes;
                 const auto codeRange = pcCursor->QueryMemoryRange(GuestAddress{pc}, QueryMemoryPolicy::GloballyAggressive);
                 if (codeRange.Memory.Size > 0 && codeRange.Memory.BaseAddress != nullptr)
                 {
                     auto const* bytes = static_cast<uint8_t const*>(codeRange.Memory.BaseAddress);
                     const size_t byteCount = static_cast<size_t>(std::min<uint64_t>(16, static_cast<uint64_t>(codeRange.Memory.Size)));
-                    std::ostringstream byteStream;
-                    byteStream << std::hex << std::setfill('0');
-                    for (size_t byteIndex = 0; byteIndex < byteCount; ++byteIndex)
-                    {
-                        if (byteIndex != 0) byteStream << " ";
-                        byteStream << std::setw(2) << static_cast<unsigned>(bytes[byteIndex]);
-                    }
-                    instructionBytes = byteStream.str();
+                    instructionBytes = FormatBytes(bytes, byteCount);
+                }
+
+                // Preserve descriptor contents at the precise access position so reused
+                // addresses can be distinguished from unchanged stale descriptor bytes.
+                std::string descriptorBytesAtAccess;
+                const auto descriptorRange = pcCursor->QueryMemoryRange(GuestAddress{event.address}, QueryMemoryPolicy::GloballyAggressive);
+                if (descriptorRange.Memory.Size > 0 && descriptorRange.Memory.BaseAddress != nullptr)
+                {
+                    auto const* bytes = static_cast<uint8_t const*>(descriptorRange.Memory.BaseAddress);
+                    const size_t byteCount = static_cast<size_t>(std::min<uint64_t>(
+                        16, static_cast<uint64_t>(descriptorRange.Memory.Size)));
+                    descriptorBytesAtAccess = FormatBytes(bytes, byteCount);
                 }
                 const auto module = ModuleForPc(*engine, pc, event.position);
                 const std::wstring moduleName = module;
@@ -454,6 +471,7 @@ int main(int argc, char** argv)
                        << event.size << "," << AccessName(event.access) << "," << phase << ","
                        << "0x" << std::hex << pc << std::dec << ","
                        << "\"" << instructionBytes << "\","
+                       << "\"" << descriptorBytesAtAccess << "\","
                        << event.threadId << "," << narrowModule << "\n";
 
                 ++totalDescriptorAccesses;

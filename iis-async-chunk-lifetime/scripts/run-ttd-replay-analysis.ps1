@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory=$true)][string]$LabRoot,
     [Parameter(Mandatory=$true)][string]$TracePath,
     [Parameter(Mandatory=$true)][string]$NativeLogPath,
-    [Parameter(Mandatory=$true)][string]$OutputDirectory
+    [Parameter(Mandatory=$true)][string]$OutputDirectory,
+    [int]$OnlySequence = 0
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -14,6 +15,19 @@ foreach ($path in @($TracePath,$NativeLogPath)) {
     }
 }
 New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
+
+if ($OnlySequence -gt 0) {
+    $filteredNativeLog = Join-Path $OutputDirectory ("managed-pending-sequence-$OnlySequence.log")
+    $matchingPending = @(Get-Content -LiteralPath $NativeLogPath | Where-Object {
+        $_ -match ("event=PENDING sequence=" + [regex]::Escape([string]$OnlySequence) + '(?:\\s|$)')
+    })
+    if ($matchingPending.Count -ne 1) {
+        throw "Expected exactly one PENDING record for sequence $OnlySequence; found $($matchingPending.Count)."
+    }
+    $matchingPending | Set-Content -LiteralPath $filteredNativeLog -Encoding UTF8
+    $NativeLogPath = $filteredNativeLog
+    Write-Host "TTD_ONLY_SEQUENCE=$OnlySequence"
+}
 
 $repo = Join-Path $env:RUNNER_TEMP 'WinDbg-Samples'
 if (Test-Path $repo) { Remove-Item -LiteralPath $repo -Recurse -Force }

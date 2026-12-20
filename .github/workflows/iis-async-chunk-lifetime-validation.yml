@@ -7,10 +7,10 @@ on:
   workflow_dispatch:
     inputs:
       record_ttd:
-        description: 'Also capture a Time Travel Debugging trace (slower, optional)'
+        description: 'Capture a Time Travel Debugging trace for native descriptor reads'
         type: boolean
         required: false
-        default: false
+        default: true
 
 permissions:
   contents: read
@@ -28,7 +28,7 @@ jobs:
       RUNTIME_VERSION: '10.0.16'
       SOURCE_REF: 'v10.0.16'
       TARGET_FRAMEWORK: 'net10.0'
-      RECORD_TTD: ${{ inputs.record_ttd == true }}
+      RECORD_TTD: ${{ github.event_name == 'push' || inputs.record_ttd == true }}
 
     steps:
       - name: Verify isolated elevated Windows runner
@@ -145,7 +145,7 @@ jobs:
           & (Join-Path $env:GITHUB_WORKSPACE 'iis-managed-only\build-managed-only.ps1') -AspNetCoreRoot $env:ASPNETCORE_SOURCE -RuntimeVersion $env:RUNTIME_VERSION -TargetFramework $env:TARGET_FRAMEWORK
 
       - name: Install Microsoft TTD recorder
-        if: ${{ inputs.record_ttd == true }}
+        if: ${{ env.RECORD_TTD == 'true' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'

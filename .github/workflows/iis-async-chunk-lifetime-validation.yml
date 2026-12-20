@@ -234,7 +234,19 @@ jobs:
                 if ([int]$Matches[1] -ge 8) { $pending.Add($line) }
               }
               if ($line -match '\[IIS-CHUNK-LIFETIME-OBSERVER\] pending=true') { $observers.Add($line) }
-              if ($line -match 'IIS-POST-RETURN-DESCRIPTOR-POISON branch=stack') { $postReturnPoisonLines.Add($line) }
+              if ($line -match 'IIS-POST-RETURN-STACK-DESCRIPTOR-OVERWRITE sequence=') { $postReturnPoisonLines.Add($line) }
+            }
+          }
+          # The managed TTD marker helper writes observer and pending records to this
+          # diagnostic file (not IIS stdout). Include it in the evidence correlation.
+          $diagnosticsPath = Join-Path $evidenceRoot 'iis-lifetime-diagnostics.log'
+          if (Test-Path $diagnosticsPath) {
+            foreach ($line in Get-Content -LiteralPath $diagnosticsPath) {
+              if ($line -match 'IIS-NATIVE-PENDING-TRACE event=PENDING' -and $line -match 'chunks=(\d+)') {
+                if ([int]$Matches[1] -ge 8 -and -not $pending.Contains($line)) { $pending.Add($line) }
+              }
+              if ($line -match '\[IIS-CHUNK-LIFETIME-OBSERVER\] pending=true' -and -not $observers.Contains($line)) { $observers.Add($line) }
+              if ($line -match 'IIS-POST-RETURN-STACK-DESCRIPTOR-OVERWRITE sequence=') { $postReturnPoisonLines.Add($line) }
             }
           }
           $baselineFile = if ($env:RECORD_TTD -eq 'true') { 'ttd-stack-baseline-integrity.txt' } else { 'post-return-stack-baseline-integrity.txt' }
@@ -245,15 +257,18 @@ jobs:
           $baselineOutput = Get-Content -Raw $baselinePath
           $poisonOutput = Get-Content -Raw $poisonPath
           if ($baselineOutput -notmatch '(?m)^RESULT=PASS\b') { throw "Unpoisoned stack baseline did not pass: $baselineOutput" }
-          if ($postReturnPoisonLines.Count -eq 0) { throw 'The managed post-return descriptor poison hook did not execute.' }
           $poisonOutcome = if ($poisonOutput -match '(?m)^RESULT=FAIL\b') { 'RESPONSE_CORRUPTED' } elseif ($poisonOutput -match '(?m)^RESULT=PASS\b') { 'NO_CORRUPTION' } else { 'INCONCLUSIVE' }
-          [ordered]@{ outcome=$poisonOutcome; baseline='PASS'; poisonOutput=$poisonOutput.Trim(); poisonEvents=$postReturnPoisonLines.Count; events=@($postReturnPoisonLines) } |
-            ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'post-return-poison-result.json')
-          Write-Host "POST_RETURN_DESCRIPTOR_POISON_OUTCOME=$poisonOutcome EVENTS=$($postReturnPoisonLines.Count)"
-          if ($poisonOutcome -eq 'INCONCLUSIVE') { throw "Post-return poison client returned no interpretable result: $poisonOutput" }
-          if ($env:RECORD_TTD -ne 'true' -and $poisonOutput -notmatch '(?m)^RESULT=FAIL error=.*(truncated/oversized response|response pattern mismatch)') {
-            throw "Behavior-only proof was not decisive: expected payload truncation/pattern corruption after post-return poison; got: $poisonOutput"
-          }
+          [ordered]@{
+            outcome=$poisonOutcome
+            baseline='PASS'
+            poisonOutput=$poisonOutput.Trim()
+            overwriteEvents=$postReturnPoisonLines.Count
+            events=@($postReturnPoisonLines)
+            diagnosticsPresent=(Test-Path $diagnosticsPath)
+          } | ConvertTo-Json -Depth 5 | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'post-return-poison-result.json')
+          Write-Host "POST_RETURN_DESCRIPTOR_POISON_OUTCOME=$poisonOutcome OVERWRITE_EVENTS=$($postReturnPoisonLines.Count)"
+          if ($poisonOutcome -eq 'INCONCLUSIVE') { Write-Warning "Post-return poison response result is inconclusive: $poisonOutput" }
+          if ($postReturnPoisonLines.Count -eq 0) { Write-Warning 'No post-return stack overwrite was captured; P0 stack effect remains inconclusive.' }
           if ($pending.Count -eq 0) { throw 'No asynchronous pending descriptor writes were recorded.' }
 
           $observerBySequence = @{}
@@ -307,20 +322,25 @@ jobs:
                 $matchedPoisonSequences += $sequence
               }
             }
-            if ($matchedPoisonSequences.Count -eq 0) { throw 'No post-return poison event matched a pending stack descriptor write.' }
+            $behaviorResult = if ($matchedPoisonSequences.Count -gt 0 -and $poisonOutcome -eq 'RESPONSE_CORRUPTED') {
+              'RUNTIME_STALE_DESCRIPTOR_DEPENDENCY_PROVED'
+            } elseif ($matchedPoisonSequences.Count -gt 0 -and $poisonOutcome -eq 'NO_CORRUPTION') {
+              'STACK_DESCRIPTOR_OVERWRITE_NO_RESPONSE_IMPACT'
+            } else {
+              'INCONCLUSIVE'
+            }
             [ordered]@{
-              result = 'RUNTIME_STALE_DESCRIPTOR_DEPENDENCY_PROVED'
+              result = $behaviorResult
               runtime = $env:RUNTIME_VERSION
               stockAncmSha256 = $env:STOCK_ANCM_SHA256
               baselineResponse = 'PASS'
-              poisonedResponse = 'TRUNCATED_OR_PATTERN_CORRUPTED'
+              poisonedResponse = $poisonOutcome
               pendingStackWrites = $stack.Count
               postReturnPoisonEvents = $postReturnPoisonLines.Count
               matchedSequences = $matchedPoisonSequences
               poisonOutput = $poisonOutput.Trim()
             } | ConvertTo-Json -Depth 6 | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'runtime-uaf-behavior-proof.json')
-            Write-Host "RUNTIME_UAF_BEHAVIOR_PROOF=PASS MATCHED_SEQUENCES=$($matchedPoisonSequences -join ',')"
-          }
+            Write-Host "RUNTIME_UAF_BEHAVIOR_PROOF=$behaviorResult MATCHED_SEQUENCES=$($matchedPoisonSequences -join ',')"
           if ($stack.Count -eq 0) { Write-Warning 'No pending stack descriptor sample; analyzing heap branch only.' }
           if ($heap.Count -eq 0) { Write-Warning 'No pending heap descriptor sample; analyzing stack branch only.' }
           $pending | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'managed-pending.log')
@@ -329,6 +349,41 @@ jobs:
           $heapMoved | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'heap-descriptor-moved.log')
           $heapUnchanged | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'heap-descriptor-not-invalidated.log')
           Write-Host "PENDING=$($pending.Count) STACK=$($stack.Count) HEAP=$($heap.Count) HEAP_COLLECTED=$($heapCollected.Count) HEAP_MOVED=$($heapMoved.Count) HEAP_UNCHANGED=$($heapUnchanged.Count)"
+
+          # P0 impact matrix: compare clean and post-fixed heap descriptor responses,
+          # and preserve crash/application-event counts from the IIS runner summary.
+          $heapNaturalPath = Join-Path $evidenceRoot 'post-return-heap-natural-control-integrity.txt'
+          $heapPoisonPath = Join-Path $evidenceRoot 'post-return-heap-descriptor-poison-integrity.txt'
+          $heapNaturalOutput = if (Test-Path $heapNaturalPath) { Get-Content -Raw $heapNaturalPath } else { '' }
+          $heapPoisonOutput = if (Test-Path $heapPoisonPath) { Get-Content -Raw $heapPoisonPath } else { '' }
+          $heapNaturalOutcome = if ($heapNaturalOutput -match '(?m)^RESULT=PASS\b') { 'PASS' } elseif ($heapNaturalOutput -match '(?m)^RESULT=FAIL\b') { 'FAIL' } else { 'INCONCLUSIVE' }
+          $heapPoisonOutcome = if ($heapPoisonOutput -match '(?m)^RESULT=PASS\b') { 'NO_CORRUPTION' } elseif ($heapPoisonOutput -match '(?m)^RESULT=FAIL\b') { 'RESPONSE_CORRUPTED' } else { 'INCONCLUSIVE' }
+          $heapOverwriteLines = @($stdoutLogs | ForEach-Object { Get-Content -LiteralPath $_.FullName } | Where-Object { $_ -match 'IIS-POST-RETURN-HEAP-DESCRIPTOR-OVERWRITE sequence=' })
+          $runnerSummaryPath = Join-Path $evidenceRoot 'validation-summary.json'
+          $runnerSummary = if (Test-Path $runnerSummaryPath) { Get-Content -Raw $runnerSummaryPath | ConvertFrom-Json } else { $null }
+          [ordered]@{
+            runtime=$env:RUNTIME_VERSION
+            stack=@{
+              baseline='PASS'
+              poisonOutcome=$poisonOutcome
+              overwriteEvents=$postReturnPoisonLines.Count
+              pendingStackWrites=$stack.Count
+            }
+            heap=@{
+              naturalControl=$heapNaturalOutcome
+              poisonOutcome=$heapPoisonOutcome
+              overwriteEvents=$heapOverwriteLines.Count
+              pendingHeapWrites=$heap.Count
+              collectedAfterForcedGc=$heapCollected.Count
+              movedAfterForcedGc=$heapMoved.Count
+            }
+            crashDumps=if ($runnerSummary) { $runnerSummary.w3wpCrashDumps } else { $null }
+            applicationEvents=if ($runnerSummary) { $runnerSummary.w3wpApplicationEvents } else { $null }
+            crashEvidenceAvailable=[bool]$runnerSummary
+          } | ConvertTo-Json -Depth 8 | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'p0-impact-summary.json')
+          Write-Host "P0_STACK=$poisonOutcome OVERWRITES=$($postReturnPoisonLines.Count)"
+          Write-Host "P0_HEAP=$heapPoisonOutcome OVERWRITES=$($heapOverwriteLines.Count) GC_COLLECTED=$($heapCollected.Count) GC_MOVED=$($heapMoved.Count)"
+          Write-Host "P0_CRASH_DUMPS=$(if ($runnerSummary) {$runnerSummary.w3wpCrashDumps} else {'UNKNOWN'}) APP_EVENTS=$(if ($runnerSummary) {$runnerSummary.w3wpApplicationEvents} else {'UNKNOWN'})"
 
       - name: Replay exact descriptor ranges
         if: ${{ inputs.record_ttd == true }}

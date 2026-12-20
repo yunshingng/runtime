@@ -120,6 +120,7 @@ $heapAnchor = @'
 $heapAnchor = & $normalize $heapAnchor
 if (([regex]::Matches($base,[regex]::Escape($heapAnchor.TrimEnd()))).Count -ne 1) { throw 'Expected one heap descriptor allocation.' }
 $heapReplacement = @'
+            var poisonHeapDescriptors = System.IO.File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-poison-heap-descriptors");
             var chunks = new HTTP_DATA_CHUNK[chunkCount];
             DiagnosticDescriptorArray = new WeakReference(chunks);
             fixed (HTTP_DATA_CHUNK* pDataChunks = chunks)
@@ -131,17 +132,21 @@ $heapReplacement = @'
                     DiagnosticChunkCount = chunkCount;
                     DiagnosticDescriptorSize = sizeof(HTTP_DATA_CHUNK);
                     DiagnosticHeapArray = true;
-                    if (System.IO.File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-poison-heap-descriptors"))
-                    {
-                        var descriptorByteCount = checked(chunkCount * sizeof(HTTP_DATA_CHUNK));
-                        DiagnosticSequence = IisManagedTtdMarkers.AllocateSequence();
-                        new Span<byte>((void*)pDataChunks, descriptorByteCount).Fill(0xA5);
-                        DiagnosticPoisonApplied = true;
-                        Console.Error.WriteLine(
-                            $"IIS-PENDING-HEAP-DESCRIPTOR-POISON sequence={DiagnosticSequence} descriptors=0x{unchecked((ulong)DiagnosticDescriptorAddress):X} bytes={descriptorByteCount} stage=after-WriteEntityChunks-return-before-fixed-scope-exit pattern=0xA5");
-                    }
                 }
             }
+            // Poison immediately after fixed() has ended. The array remains strongly
+            // rooted by this local until KeepAlive, but the original address is no
+            // longer pinned, matching the lifetime boundary under investigation.
+            if (completionExpected && poisonHeapDescriptors)
+            {
+                var descriptorByteCount = checked(chunkCount * sizeof(HTTP_DATA_CHUNK));
+                DiagnosticSequence = IisManagedTtdMarkers.AllocateSequence();
+                new Span<byte>((void*)DiagnosticDescriptorAddress, descriptorByteCount).Fill(0xA5);
+                DiagnosticPoisonApplied = true;
+                Console.Error.WriteLine(
+                    $"IIS-POST-RETURN-HEAP-DESCRIPTOR-OVERWRITE sequence={DiagnosticSequence} descriptors=0x{unchecked((ulong)DiagnosticDescriptorAddress):X} bytes={descriptorByteCount} stage=after-fixed-scope-exit-before-InvokeOperation-return pattern=0xA5");
+            }
+            GC.KeepAlive(chunks);
 '@
 $heapReplacement = & $normalize $heapReplacement
 $base = $base.Replace($heapAnchor.TrimEnd(),$heapReplacement.TrimEnd())

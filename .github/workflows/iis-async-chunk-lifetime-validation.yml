@@ -428,11 +428,12 @@ jobs:
           Write-Host "P0_CRASH_DUMPS=$(if ($runnerSummary) {$runnerSummary.w3wpCrashDumps} else {'UNKNOWN'}) APP_EVENTS=$(if ($runnerSummary) {$runnerSummary.w3wpApplicationEvents} else {'UNKNOWN'})"
 
       - name: Replay exact descriptor ranges
-        if: ${{ always() && env.RECORD_TTD == 'true' }}
+        if: always()
         id: ttd_analysis
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          if ($env:RECORD_TTD -ne 'true') { Write-Host 'TTD replay was not requested.'; exit 0 }
           $lab = Join-Path $env:GITHUB_WORKSPACE 'iis-async-chunk-lifetime'
           $evidence = Join-Path $lab 'evidence\managed-only-ttd'
           $trace = Join-Path $evidence 'iis-worker.ttd.run'

@@ -438,7 +438,7 @@ try {
             $failure = "${Name}: $($_.Exception.Message)"
             if ($Name -eq 'ttd-stack-post-return-descriptor-poison') {
                 $poisonOutput = if (Test-Path $out) { Get-Content -Raw $out } else { '' }
-                $guardLog = Join-Path $evidenceRoot 'iis-lifetime-diagnostics.log'
+                $guardLog = Join-Path $logs 'iis-lifetime-diagnostics.log'
                 $guardProtected = if (Test-Path $guardLog) { (Select-String -Path $guardLog -Pattern 'IIS-GUARD-DESCRIPTOR-PAGE-PROTECTED').Count } else { 0 }
                 $guardUnprotected = if (Test-Path $guardLog) { (Select-String -Path $guardLog -Pattern 'IIS-GUARD-DESCRIPTOR-PAGE-UNPROTECTED').Count } else { 0 }
                 if ($poisonOutput -match '(?m)^RESULT=FAIL\b' -or ($guardProtected -gt $guardUnprotected)) {
@@ -490,8 +490,8 @@ try {
         Say "STAGE=$stage"
         Run-IntegrityCase 'post-return-stack-baseline' '/stream-segments?segments=7&segmentSize=458752' 'segments' 1 65536 128 7 458752
 
-        $postReturnStackPoisonMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors'
-        'Overwrite stack descriptors with 0xA5 immediately after async native API return.' | Set-Content -Encoding UTF8 $postReturnStackPoisonMarkerPath
+        $postReturnStackPoisonMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-guard-page-descriptors'
+        'Protect descriptor page with PAGE_NOACCESS after managed return until async completion.' | Set-Content -Encoding UTF8 $postReturnStackPoisonMarkerPath
         try {
             $stage = 'post-return-poison-stack-request'
             Say "STAGE=$stage"
@@ -611,8 +611,9 @@ try {
         }
     $diagnosticLogPath = Join-Path $logs 'iis-lifetime-diagnostics.log'
     if (Test-Path -LiteralPath $diagnosticLogPath) {
+        Copy-Item -LiteralPath $diagnosticLogPath -Destination (Join-Path $evidenceRoot 'iis-lifetime-diagnostics.log') -Force
         foreach ($line in Get-Content -LiteralPath $diagnosticLogPath) {
-            if ($line -match 'IIS-CHUNK-LIFETIME') { $markerLines.Add($line) }
+            $markerLines.Add($line)
         }
     }
     $markerLines | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'instrumentation-markers.txt')

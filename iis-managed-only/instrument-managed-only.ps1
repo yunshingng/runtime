@@ -192,8 +192,10 @@ $writeChunksAnchor = '        return WriteChunks(requestHandler, nChunks, pDataC
 if (([regex]::Matches($base,[regex]::Escape($writeChunksAnchor))).Count -ne 1) { throw 'Expected one WriteChunks return in WriteSequence.' }
 $writeChunksReplacement = @'
         var hr = WriteChunks(requestHandler, nChunks, pDataChunks, out fCompletionExpected);
-        if (fCompletionExpected && DiagnosticSequence > 0 && !DiagnosticHeapArray)
+        if (fCompletionExpected && DiagnosticSequence > 0)
         {
+            // Arm both stack and heap guard backing immediately after the native API
+            // returns; managed-return markers separately classify this pre-return window.
             IisManagedTtdMarkers.ArmGuardPageAfterNativeReturn(DiagnosticSequence);
         }
         return hr;

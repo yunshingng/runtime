@@ -482,41 +482,42 @@ try {
         $stage = 'post-return-poison-baseline'
         Say "STAGE=$stage"
         Run-IntegrityCase 'post-return-stack-baseline' '/stream-segments?segments=19&segmentSize=1048576' 'segments' 1 65536 128 19 1048576
-        $postReturnStackPoisonMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors'
-        'Clear expired stack descriptor bytes after managed return.' | Set-Content -Encoding UTF8 $postReturnStackPoisonMarkerPath
-        try {
-            $stage = 'post-return-poison-stack-request'
-            Say "STAGE=$stage"
-            Run-IntegrityCase 'ttd-stack-post-return-descriptor-poison' '/stream-segments?segments=19&segmentSize=1048576' 'segments' 1 65536 128 19 1048576
-        } finally {
-            Remove-Item $postReturnStackPoisonMarkerPath -Force -ErrorAction SilentlyContinue
-        }
-
-        # Native read watchpoint for stack descriptors: after InvokeOperation returns,
-        # guard the descriptor backing until the async completion callback exits.
+        # Use dedicated descriptor pages so the exact pointer passed to IIS remains mapped
+        # while PAGE_GUARD captures any native read after the managed InvokeOperation return.
         $stackGuardMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-guard-page-descriptors'
-        'Use PAGE_GUARD for stack descriptor memory after the native call returns.' | Set-Content -Encoding UTF8 $stackGuardMarkerPath
+        $heapGuardMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-guard-page-heap-descriptors'
+        $guardPoisonMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-guard-page-descriptor-poison'
+
         try {
-            $stage = 'post-return-stack-guard-page'
+            'Use a dedicated guarded descriptor backing for the stack branch.' | Set-Content -Encoding UTF8 $stackGuardMarkerPath
+            $stage = 'post-return-stack-guard-control'
             Say "STAGE=$stage"
-            Run-IntegrityCase 'post-return-stack-guard-page' '/stream-segments?segments=19&segmentSize=1048576' 'segments' 1 65536 128 19 1048576
+            Run-IntegrityCase 'post-return-stack-guard-control' '/stream-segments?segments=19&segmentSize=1048576' 'segments' 1 65536 128 19 1048576
+
+            'Replace returned descriptors with safe Z-backed descriptors after managed return.' | Set-Content -Encoding UTF8 $guardPoisonMarkerPath
+            $stage = 'post-return-stack-guard-poison'
+            Say "STAGE=$stage"
+            Run-IntegrityCase 'post-return-stack-guard-poison' '/stream-segments?segments=19&segmentSize=1048576' 'structure-poison-segments' 1 65536 128 19 1048576
         } finally {
-            Remove-Item $stackGuardMarkerPath -Force -ErrorAction SilentlyContinue
+            Remove-Item $stackGuardMarkerPath,$guardPoisonMarkerPath -Force -ErrorAction SilentlyContinue
         }
 
-        $stage = 'post-return-poison-heap-control'
+        $stage = 'post-return-heap-natural-control'
         Say "STAGE=$stage"
         Run-IntegrityCase 'post-return-heap-natural-control' '/stream-segments?segments=243&segmentSize=65536' 'segments' 1 65536 128 243 65536
 
-        # Poison heap descriptors immediately after the fixed() scope has ended.
-        $heapPoisonMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-poison-heap-descriptors'
-        'Overwrite the former fixed-array descriptor address after fixed() exits.' | Set-Content -Encoding UTF8 $heapPoisonMarkerPath
         try {
-            $stage = 'post-return-poison-heap-request'
+            'Use a dedicated guarded descriptor backing for the heap branch.' | Set-Content -Encoding UTF8 $heapGuardMarkerPath
+            $stage = 'post-return-heap-guard-control'
             Say "STAGE=$stage"
-            Run-IntegrityCase 'post-return-heap-descriptor-poison' '/stream-segments?segments=243&segmentSize=65536' 'segments' 1 65536 128 243 65536
+            Run-IntegrityCase 'post-return-heap-guard-control' '/stream-segments?segments=243&segmentSize=65536' 'segments' 1 65536 128 243 65536
+
+            'Replace returned descriptors with safe Z-backed descriptors after managed return.' | Set-Content -Encoding UTF8 $guardPoisonMarkerPath
+            $stage = 'post-return-heap-guard-poison'
+            Say "STAGE=$stage"
+            Run-IntegrityCase 'post-return-heap-guard-poison' '/stream-segments?segments=243&segmentSize=65536' 'structure-poison-segments' 1 65536 128 243 65536
         } finally {
-            Remove-Item $heapPoisonMarkerPath -Force -ErrorAction SilentlyContinue
+            Remove-Item $heapGuardMarkerPath,$guardPoisonMarkerPath -Force -ErrorAction SilentlyContinue
         }
     } elseif ($TtdTracePath) {
         # Establish a clean response baseline against the stock ANCM before poisoning.

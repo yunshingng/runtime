@@ -728,7 +728,7 @@ internal static class IisManagedTtdMarkers
             throw new System.InvalidOperationException($"Guard-page sequence {sequence} already exists.");
         }
 
-        if (GuardProbeRegister(sequence, address, (nuint)allocationBytes) == 0)
+        if (GuardProbeRegister(sequence, address, (nuint)descriptorBytes) == 0)
         {
             GuardPages.TryRemove(sequence, out _);
             UnmapViewOfFile(writableAlias);

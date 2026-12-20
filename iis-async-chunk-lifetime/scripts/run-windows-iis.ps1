@@ -484,14 +484,14 @@ try {
         Run-IntegrityCase 'delayed-structure-poison-stack-descriptor' '/stream-segments?segments=19&segmentSize=1048576' 'structure-poison-segments' 1 65536 128 19 1048576
         Run-IntegrityCase 'delayed-structure-poison-heap-descriptor' '/stream-segments?segments=243&segmentSize=65536' 'structure-poison-segments' 1 65536 128 243 65536
     } elseif ($PostReturnStackDescriptorPoison) {
-        # Guard-page lifetime oracle: preserve the same sub-128 descriptor count,
-        # but use a dedicated page that becomes PAGE_NOACCESS after method return.
-        # A stale native dereference will fault at the exact descriptor address.
+        # Immediate descriptor mutation directly after async WriteEntityChunks returns.
+        # The stack case exercises 112 descriptors (<128); the heap case exercises 224 (>=128).
         $stage = 'post-return-poison-baseline'
         Say "STAGE=$stage"
         Run-IntegrityCase 'post-return-stack-baseline' '/stream-segments?segments=7&segmentSize=458752' 'segments' 1 65536 128 7 458752
-        $postReturnStackPoisonMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-guard-page-descriptors'
-        'Protect descriptor page with PAGE_NOACCESS after managed return until async completion.' | Set-Content -Encoding UTF8 $postReturnStackPoisonMarkerPath
+
+        $postReturnStackPoisonMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors'
+        'Overwrite stack descriptors with 0xA5 immediately after async native API return.' | Set-Content -Encoding UTF8 $postReturnStackPoisonMarkerPath
         try {
             $stage = 'post-return-poison-stack-request'
             Say "STAGE=$stage"
@@ -499,9 +499,20 @@ try {
         } finally {
             Remove-Item $postReturnStackPoisonMarkerPath -Force -ErrorAction SilentlyContinue
         }
-        $stage = 'post-return-poison-heap-control'
+
+        $stage = 'post-return-heap-natural-control'
         Say "STAGE=$stage"
         Run-IntegrityCase 'post-return-heap-natural-control' '/stream-segments?segments=243&segmentSize=65536' 'segments' 1 65536 128 243 65536
+
+        $heapPoisonMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-poison-heap-descriptors'
+        'Overwrite pinned heap descriptors with 0xA5 immediately after async native API return.' | Set-Content -Encoding UTF8 $heapPoisonMarkerPath
+        try {
+            $stage = 'post-return-poison-heap-request'
+            Say "STAGE=$stage"
+            Run-IntegrityCase 'post-return-heap-descriptor-poison' '/stream-segments?segments=243&segmentSize=65536' 'segments' 1 65536 128 243 65536
+        } finally {
+            Remove-Item $heapPoisonMarkerPath -Force -ErrorAction SilentlyContinue
+        }
     } elseif ($WebSocketAsyncWriteProbe) {
         # Exercise the separate WebSocketsAsyncIOEngine -> HttpWebsocketsWriteBytes ->
         # IHttpResponse2::WriteEntityChunks path with the same post-return descriptor poison.

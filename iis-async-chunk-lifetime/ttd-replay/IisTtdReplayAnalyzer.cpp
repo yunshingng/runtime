@@ -3,6 +3,7 @@
 #define DBG_ASSERT(cond) assert(cond)
 #include <Formatters.h>
 #include <TTD/IReplayEngineStl.h>
+#include <TTD/IReplayEngineRegisters.h>
 #include <ReplayHelpers.h>
 #include <algorithm>
 #include <cctype>
@@ -349,7 +350,7 @@ int main(int argc, char** argv)
 
         std::ofstream output(outputPath, std::ios::out | std::ios::trunc);
         if (!output) throw std::runtime_error("Cannot create output CSV: " + outputPath);
-        output << "sequence,operation_type,branch,chunks,return_sequence,return_step,post_gc_sequence,post_gc_step,completion_entry_sequence,completion_entry_step,completion_exit_sequence,completion_exit_step,access_sequence,access_step,address,size,access,phase,pc,instruction_bytes,stack_pointer,frame_pointer,stack_snapshot,thread_id,module\n";
+        output << "sequence,operation_type,branch,chunks,return_sequence,return_step,post_gc_sequence,post_gc_step,completion_entry_sequence,completion_entry_step,completion_exit_sequence,completion_exit_step,access_sequence,access_step,address,size,access,phase,pc,instruction_bytes,stack_pointer,frame_pointer,stack_snapshot,thread_id,module,rdi,rcx,rdi_plus_rcx,rax,rdx,rsi,r8,r9,rsp,rbp,descriptor_slot_index,descriptor_slot_start,descriptor_bytes_at_return,descriptor_bytes_at_post_gc,descriptor_bytes_at_access\n";
         UniqueCursor pcCursor{ engine->NewCursor() };
         if (!pcCursor) throw std::runtime_error("Failed to create TTD cursor for instruction attribution.");
 
@@ -436,6 +437,14 @@ int main(int argc, char** argv)
                 std::string stackSnapshot;
                 uint64_t stackPointer = 0;
                 uint64_t framePointer = 0;
+                uint64_t rdi = 0, rcx = 0, rdiPlusRcx = 0;
+                uint64_t rax = 0, rdx = 0, rsi = 0, r8 = 0, r9 = 0;
+                uint64_t rsp = 0, rbp = 0;
+                uint64_t descriptorSlotIndex = UINT64_MAX;
+                uint64_t descriptorSlotStart = 0;
+                std::string descriptorBytesAtReturn;
+                std::string descriptorBytesAtPostGc;
+                std::string descriptorBytesAtAccess;
                 if (event.access == DataAccessType::Read &&
                     (narrowModule.find("ntdll") != std::string::npos ||
                      narrowModule.find("kernelbase") != std::string::npos ||
@@ -458,6 +467,56 @@ int main(int argc, char** argv)
 
                     stackPointer = static_cast<uint64_t>(pcCursor->GetStackPointer());
                     framePointer = static_cast<uint64_t>(pcCursor->GetFramePointer());
+
+                    // Capture the real x64 operand registers at each native read.
+                    // This is essential for distinguishing a descriptor dereference
+                    // (e.g. [rdi+rcx]) from an unrelated stack-frame reuse at the same address.
+                    if (narrowModule.find("iiscore") != std::string::npos ||
+                        narrowModule.find("aspnetcorev2_inprocess") != std::string::npos)
+                    {
+                        RegisterContext registerBuffer = pcCursor->GetCrossPlatformContext();
+                        auto const* amd64 = reinterpret_cast<AMD64_CONTEXT const*>(&registerBuffer);
+                        rdi = amd64->Rdi;
+                        rcx = amd64->Rcx;
+                        rdiPlusRcx = rdi + rcx;
+                        rax = amd64->Rax;
+                        rdx = amd64->Rdx;
+                        rsi = amd64->Rsi;
+                        r8 = amd64->R8;
+                        r9 = amd64->R9;
+                        rsp = amd64->Rsp;
+                        rbp = amd64->Rbp;
+
+                        const uint64_t elementSize = op.chunkCount == 0 ? 0 : op.descriptorBytes / op.chunkCount;
+                        if (elementSize != 0 && event.address >= op.descriptors &&
+                            event.address < op.descriptors + op.descriptorBytes)
+                        {
+                            descriptorSlotIndex = (event.address - op.descriptors) / elementSize;
+                            descriptorSlotStart = op.descriptors + descriptorSlotIndex * elementSize;
+
+                            auto readHexAt = [&](Position const& position, uint64_t address, size_t byteCount)
+                            {
+                                if (!pcCursor->SetPosition(position)) return std::string{};
+                                std::vector<uint8_t> bytes(byteCount);
+                                auto memoryResult = pcCursor->QueryMemoryBuffer(
+                                    GuestAddress{address}, BufferView{bytes.data(), bytes.size()});
+                                const size_t valid = std::min(bytes.size(), memoryResult.Memory.Size);
+                                std::ostringstream stream;
+                                stream << std::hex << std::setfill('0');
+                                for (size_t i = 0; i < valid; ++i)
+                                {
+                                    if (i) stream << " ";
+                                    stream << std::setw(2) << static_cast<unsigned>(bytes[i]);
+                                }
+                                return stream.str();
+                            };
+
+                            descriptorBytesAtReturn = readHexAt(op.returnPosition, descriptorSlotStart, static_cast<size_t>(elementSize));
+                            descriptorBytesAtPostGc = readHexAt(op.postGcPosition, descriptorSlotStart, static_cast<size_t>(elementSize));
+                            descriptorBytesAtAccess = readHexAt(event.position, descriptorSlotStart, static_cast<size_t>(elementSize));
+                            (void)pcCursor->SetPosition(event.position);
+                        }
+                    }
                     if (stackPointer != 0)
                     {
                         uint8_t stack[64]{};
@@ -495,7 +554,22 @@ int main(int argc, char** argv)
                        << "0x" << std::hex << stackPointer << std::dec << ","
                        << "0x" << std::hex << framePointer << std::dec << ","
                        << "\"" << stackSnapshot << "\","
-                       << event.threadId << "," << narrowModule << "\n";
+                       << event.threadId << "," << narrowModule << ","
+                       << "0x" << std::hex << rdi << ","
+                       << "0x" << rcx << ","
+                       << "0x" << rdiPlusRcx << ","
+                       << "0x" << rax << ","
+                       << "0x" << rdx << ","
+                       << "0x" << rsi << ","
+                       << "0x" << r8 << ","
+                       << "0x" << r9 << ","
+                       << "0x" << rsp << ","
+                       << "0x" << rbp << std::dec << ","
+                       << (descriptorSlotIndex == UINT64_MAX ? std::string{} : std::to_string(descriptorSlotIndex)) << ","
+                       << (descriptorSlotStart == 0 ? std::string{} : ("0x" + [&] { std::ostringstream v; v << std::hex << descriptorSlotStart; return v.str(); }())) << ","
+                       << "\"" << descriptorBytesAtReturn << "\","
+                       << "\"" << descriptorBytesAtPostGc << "\","
+                       << "\"" << descriptorBytesAtAccess << "\"\n";
 
                 ++totalDescriptorAccesses;
                 const bool isRead = event.access == DataAccessType::Read;

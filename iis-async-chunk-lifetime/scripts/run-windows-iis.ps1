@@ -500,14 +500,14 @@ try {
         # The stack case exercises 112 descriptors (<128); the heap case exercises 224 (>=128).
         $stage = 'post-return-poison-baseline'
         Say "STAGE=$stage"
-        Run-IntegrityCase 'post-return-stack-baseline' '/stream-segments?segments=7&segmentSize=458752' 'segments' 1 65536 128 7 458752
+        Run-IntegrityCase 'post-return-stack-baseline' '/stream-segments?segments=21&segmentSize=458752&batchSegments=7' 'segments' 1 65536 128 21 458752
 
         $postReturnStackPoisonMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-guard-page-descriptors'
         'Protect descriptor page with PAGE_NOACCESS after managed return until async completion.' | Set-Content -Encoding UTF8 $postReturnStackPoisonMarkerPath
         try {
             $stage = 'post-return-poison-stack-request'
             Say "STAGE=$stage"
-            Run-IntegrityCase 'ttd-stack-post-return-descriptor-poison' '/stream-segments?segments=7&segmentSize=458752' 'segments' 1 65536 128 7 458752
+            Run-IntegrityCase 'ttd-stack-post-return-descriptor-poison' '/stream-segments?segments=21&segmentSize=458752&batchSegments=7' 'segments' 1 65536 128 21 458752
         } finally {
             Remove-Item $postReturnStackPoisonMarkerPath -Force -ErrorAction SilentlyContinue
         }
@@ -592,7 +592,7 @@ try {
         try {
             $stage = 'run-post-return-stack-poison'
             Say "STAGE=$stage"
-            Run-IntegrityCase 'ttd-stack-post-return-descriptor-poison' '/stream-segments?segments=7&segmentSize=458752' 'segments' 1 65536 128 7 458752
+            Run-IntegrityCase 'ttd-stack-post-return-descriptor-poison' '/stream-segments?segments=21&segmentSize=458752&batchSegments=7' 'segments' 1 65536 128 21 458752
         } finally {
             Remove-Item $postReturnStackPoisonMarkerPath -Force -ErrorAction SilentlyContinue
         }

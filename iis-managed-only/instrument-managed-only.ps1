@@ -120,38 +120,70 @@ $heapAnchor = @'
 $heapAnchor = & $normalize $heapAnchor
 if (([regex]::Matches($base,[regex]::Escape($heapAnchor.TrimEnd()))).Count -ne 1) { throw 'Expected one heap descriptor allocation.' }
 $heapReplacement = @'
-            var poisonHeapDescriptors = System.IO.File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-poison-heap-descriptors");
-            if (poisonHeapDescriptors)
-            {
-                // Allocate the test sequence before fixed() exits so no managed call
-                // can trigger GC/move the array between unpinning and the poison write.
-                DiagnosticSequence = IisManagedTtdMarkers.AllocateSequence();
-            }
-            var chunks = new HTTP_DATA_CHUNK[chunkCount];
-            DiagnosticDescriptorArray = new WeakReference(chunks);
-            fixed (HTTP_DATA_CHUNK* pDataChunks = chunks)
-            {
-                hr = WriteSequence(_requestHandler, chunkCount, _buffer, pDataChunks, out completionExpected);
-                if (completionExpected)
-                {
-                    DiagnosticDescriptorAddress = (nint)pDataChunks;
-                    DiagnosticChunkCount = chunkCount;
-                    DiagnosticDescriptorSize = sizeof(HTTP_DATA_CHUNK);
-                    DiagnosticHeapArray = true;
-                }
-            }
-            // Poison immediately after fixed() has ended. The array remains strongly
-            // rooted by this local until KeepAlive, but the original address is no
-            // longer pinned, matching the lifetime boundary under investigation.
-            if (completionExpected && poisonHeapDescriptors)
+            var guardPageHeapMode = System.IO.File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-guard-page-heap-descriptors");
+            if (guardPageHeapMode)
             {
                 var descriptorByteCount = checked(chunkCount * sizeof(HTTP_DATA_CHUNK));
-                new Span<byte>((void*)DiagnosticDescriptorAddress, descriptorByteCount).Fill(0xA5);
-                DiagnosticPoisonApplied = true;
-                Console.Error.WriteLine(
-                    $"IIS-POST-RETURN-HEAP-DESCRIPTOR-OVERWRITE sequence={DiagnosticSequence} descriptors=0x{unchecked((ulong)DiagnosticDescriptorAddress):X} bytes={descriptorByteCount} stage=after-fixed-scope-exit-before-InvokeOperation-return pattern=0xA5");
+                DiagnosticSequence = IisManagedTtdMarkers.AllocateSequence();
+                var guardedChunks = (HTTP_DATA_CHUNK*)IisManagedTtdMarkers.AllocateGuardPage(DiagnosticSequence, descriptorByteCount);
+                try
+                {
+                    hr = WriteSequence(_requestHandler, chunkCount, _buffer, guardedChunks, out completionExpected);
+                    if (completionExpected)
+                    {
+                        DiagnosticDescriptorAddress = (nint)guardedChunks;
+                        DiagnosticChunkCount = chunkCount;
+                        DiagnosticDescriptorSize = sizeof(HTTP_DATA_CHUNK);
+                        DiagnosticHeapArray = true;
+                        Console.Error.WriteLine(
+                            $"IIS-GUARD-HEAP-DESCRIPTOR-PAGE-PENDING sequence={DiagnosticSequence} descriptors=0x{unchecked((ulong)DiagnosticDescriptorAddress):X} bytes={descriptorByteCount} chunks={chunkCount}");
+                    }
+                    else
+                    {
+                        IisManagedTtdMarkers.ReleaseGuardPage(DiagnosticSequence, "synchronous-heap-completion");
+                    }
+                }
+                catch
+                {
+                    IisManagedTtdMarkers.ReleaseGuardPage(DiagnosticSequence, "heap-invoke-threw");
+                    throw;
+                }
             }
-            GC.KeepAlive(chunks);
+            else
+            {
+                var poisonHeapDescriptors = System.IO.File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-poison-heap-descriptors");
+                if (poisonHeapDescriptors)
+                {
+                    // Allocate the test sequence before fixed() exits so no managed call
+                    // can trigger GC/move the array between unpinning and the poison write.
+                    DiagnosticSequence = IisManagedTtdMarkers.AllocateSequence();
+                }
+                var chunks = new HTTP_DATA_CHUNK[chunkCount];
+                DiagnosticDescriptorArray = new WeakReference(chunks);
+                fixed (HTTP_DATA_CHUNK* pDataChunks = chunks)
+                {
+                    hr = WriteSequence(_requestHandler, chunkCount, _buffer, pDataChunks, out completionExpected);
+                    if (completionExpected)
+                    {
+                        DiagnosticDescriptorAddress = (nint)pDataChunks;
+                        DiagnosticChunkCount = chunkCount;
+                        DiagnosticDescriptorSize = sizeof(HTTP_DATA_CHUNK);
+                        DiagnosticHeapArray = true;
+                    }
+                }
+                // Poison immediately after fixed() has ended. The array remains strongly
+                // rooted by this local until KeepAlive, but the original address is no
+                // longer pinned, matching the lifetime boundary under investigation.
+                if (completionExpected && poisonHeapDescriptors)
+                {
+                    var descriptorByteCount = checked(chunkCount * sizeof(HTTP_DATA_CHUNK));
+                    new Span<byte>((void*)DiagnosticDescriptorAddress, descriptorByteCount).Fill(0xA5);
+                    DiagnosticPoisonApplied = true;
+                    Console.Error.WriteLine(
+                        $"IIS-POST-RETURN-HEAP-DESCRIPTOR-OVERWRITE sequence={DiagnosticSequence} descriptors=0x{unchecked((ulong)DiagnosticDescriptorAddress):X} bytes={descriptorByteCount} stage=after-fixed-scope-exit-before-InvokeOperation-return pattern=0xA5");
+                }
+                GC.KeepAlive(chunks);
+            }
 '@
 $heapReplacement = & $normalize $heapReplacement
 $base = $base.Replace($heapAnchor.TrimEnd(),$heapReplacement.TrimEnd())
@@ -468,20 +500,23 @@ internal static class IisManagedTtdMarkers
     internal static nint AllocateGuardPage(int sequence, int descriptorBytes)
     {
         var pageSize = System.Environment.SystemPageSize;
-        if (sequence <= 0 || descriptorBytes <= 0 || descriptorBytes > pageSize)
+        if (sequence <= 0 || descriptorBytes <= 0 || descriptorBytes > 1024 * 1024)
         {
             throw new System.ArgumentOutOfRangeException(nameof(descriptorBytes),
-                $"Guard-page test requires 1..{pageSize} bytes; got {descriptorBytes}.");
+                $"Guard-page test requires 1..1048576 bytes; got {descriptorBytes}.");
         }
+        // The heap descriptor branch can exceed a single 4 KiB page. Reserve and
+        // commit a page-rounded span so every descriptor byte is guarded together.
+        var allocationBytes = checked(((descriptorBytes + pageSize - 1) / pageSize) * pageSize);
 
-        var address = VirtualAlloc(0, (nuint)pageSize, MemReserve | MemCommit, PageReadWrite);
+        var address = VirtualAlloc(0, (nuint)allocationBytes, MemReserve | MemCommit, PageReadWrite);
         if (address == 0)
         {
             throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "VirtualAlloc for descriptor guard page failed.");
         }
 
         EnsureGuardPageExceptionHandler();
-        var state = new GuardPageState(address, (nuint)pageSize);
+        var state = new GuardPageState(address, (nuint)allocationBytes);
         if (!GuardPages.TryAdd(sequence, state))
         {
             VirtualFree(address, 0, MemRelease);
@@ -489,7 +524,7 @@ internal static class IisManagedTtdMarkers
         }
 
         Volatile.Write(ref GuardPageSlots[sequence], state);
-        Log($"IIS-GUARD-DESCRIPTOR-PAGE-ALLOCATED sequence={sequence} address={Hex(address)} pageBytes={pageSize} descriptorBytes={descriptorBytes}");
+        Log($"IIS-GUARD-DESCRIPTOR-PAGE-ALLOCATED sequence={sequence} address={Hex(address)} allocationBytes={allocationBytes} pageBytes={pageSize} descriptorBytes={descriptorBytes}");
         return address;
     }
 

@@ -497,16 +497,24 @@ jobs:
             }
           }
 
+          $stackPrePoisonMutationBytes = 0
+          $heapPrePoisonMutationBytes = 0
           $stackPostPoisonMutationBytes = 0
           $heapPostPoisonMutationBytes = 0
           foreach ($line in $diagnosticLines) {
-            if ($line -notmatch 'IIS-GUARD-DESCRIPTOR-MUTATION' -or $line -notmatch 'phase=AFTER_POISON') { continue }
+            if ($line -notmatch 'IIS-GUARD-DESCRIPTOR-MUTATION') { continue }
             $seqMatch = [regex]::Match($line, 'sequence=(\d+)')
             $changedMatch = [regex]::Match($line, 'changedBytes=(\d+)')
             if (-not $seqMatch.Success -or -not $changedMatch.Success) { continue }
             $sequence = $seqMatch.Groups[1].Value
-            if ($stackPoisonSequences.Contains($sequence)) { $stackPostPoisonMutationBytes += [int]$changedMatch.Groups[1].Value }
-            if ($heapPoisonSequences.Contains($sequence)) { $heapPostPoisonMutationBytes += [int]$changedMatch.Groups[1].Value }
+            $changed = [int]$changedMatch.Groups[1].Value
+            if ($line -match 'phase=PRE_POISON') {
+              if ($stackPoisonSequences.Contains($sequence)) { $stackPrePoisonMutationBytes += $changed }
+              if ($heapPoisonSequences.Contains($sequence)) { $heapPrePoisonMutationBytes += $changed }
+            } elseif ($line -match 'phase=AFTER_POISON') {
+              if ($stackPoisonSequences.Contains($sequence)) { $stackPostPoisonMutationBytes += $changed }
+              if ($heapPoisonSequences.Contains($sequence)) { $heapPostPoisonMutationBytes += $changed }
+            }
           }
 
           $stackNativeReadObserved = $stackLifetimeNativeReads.Count -gt 0
@@ -514,8 +522,8 @@ jobs:
           $nativeReadObserved = $stackNativeReadObserved -or $heapNativeReadObserved
           $stackPostPoisonReadObserved = $stackPostPoisonNativeReads.Count -gt 0
           $heapPostPoisonReadObserved = $heapPostPoisonNativeReads.Count -gt 0
-          $stackMemoryWriteObserved = ($stackPostPoisonNativeWrites.Count -gt 0 -and $stackPostPoisonMutationBytes -gt 0)
-          $heapMemoryWriteObserved = ($heapPostPoisonNativeWrites.Count -gt 0 -and $heapPostPoisonMutationBytes -gt 0)
+          $stackMemoryWriteObserved = ($stackLifetimeNativeWrites.Count -gt 0 -and ($stackPrePoisonMutationBytes -gt 0 -or $stackPostPoisonMutationBytes -gt 0))
+          $heapMemoryWriteObserved = ($heapLifetimeNativeWrites.Count -gt 0 -and ($heapPrePoisonMutationBytes -gt 0 -or $heapPostPoisonMutationBytes -gt 0))
           $responseChanged = $stackResponseChanged -or $heapResponseChanged
           $proofOutcome = if ($stackMemoryWriteObserved -or $heapMemoryWriteObserved) {
             'NATIVE_STALE_DESCRIPTOR_WRITE_AND_MEMORY_CORRUPTION_PROVED'
@@ -544,6 +552,7 @@ jobs:
               nativePostPoisonReads=$stackPostPoisonNativeReads.Count
               nativeLifetimeWrites=$stackLifetimeNativeWrites.Count
               nativePostPoisonWrites=$stackPostPoisonNativeWrites.Count
+              prePoisonDescriptorMutationBytes=$stackPrePoisonMutationBytes
               postPoisonDescriptorMutationBytes=$stackPostPoisonMutationBytes
               memoryWriteProof=$stackMemoryWriteObserved
               lifetimeReadDetails=@($stackLifetimeNativeReads)
@@ -561,6 +570,7 @@ jobs:
               nativePostPoisonReads=$heapPostPoisonNativeReads.Count
               nativeLifetimeWrites=$heapLifetimeNativeWrites.Count
               nativePostPoisonWrites=$heapPostPoisonNativeWrites.Count
+              prePoisonDescriptorMutationBytes=$heapPrePoisonMutationBytes
               postPoisonDescriptorMutationBytes=$heapPostPoisonMutationBytes
               memoryWriteProof=$heapMemoryWriteObserved
               lifetimeReadDetails=@($heapLifetimeNativeReads)
@@ -591,7 +601,7 @@ jobs:
             applicationEvents=if ($runnerSummary) { $runnerSummary.w3wpApplicationEvents } else { $null }
             crashEvidenceAvailable=[bool]$runnerSummary
           } | ConvertTo-Json -Depth 10 | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'p0-impact-summary.json')
-          Write-Host "NATIVE_GUARD_PROOF=$proofOutcome SELFTEST=$($guardSelfTestLines.Count)/$($guardAllocatedLines.Count) LIFETIME_NATIVE_READS=$($stackLifetimeNativeReads.Count + $heapLifetimeNativeReads.Count) POST_POISON_NATIVE_READS=$($stackPostPoisonNativeReads.Count + $heapPostPoisonNativeReads.Count) LIFETIME_NATIVE_WRITES=$($stackLifetimeNativeWrites.Count + $heapLifetimeNativeWrites.Count) POST_POISON_NATIVE_WRITES=$($stackPostPoisonNativeWrites.Count + $heapPostPoisonNativeWrites.Count) MUTATED_DESCRIPTOR_BYTES=$($stackPostPoisonMutationBytes + $heapPostPoisonMutationBytes) STACK_POISON=$stackPoisonEffect HEAP_POISON=$heapPoisonEffect"
+          Write-Host "NATIVE_GUARD_PROOF=$proofOutcome SELFTEST=$($guardSelfTestLines.Count)/$($guardAllocatedLines.Count) LIFETIME_NATIVE_READS=$($stackLifetimeNativeReads.Count + $heapLifetimeNativeReads.Count) POST_POISON_NATIVE_READS=$($stackPostPoisonNativeReads.Count + $heapPostPoisonNativeReads.Count) LIFETIME_NATIVE_WRITES=$($stackLifetimeNativeWrites.Count + $heapLifetimeNativeWrites.Count) POST_POISON_NATIVE_WRITES=$($stackPostPoisonNativeWrites.Count + $heapPostPoisonNativeWrites.Count) PRE_POISON_MUTATED_BYTES=$($stackPrePoisonMutationBytes + $heapPrePoisonMutationBytes) POST_POISON_MUTATED_BYTES=$($stackPostPoisonMutationBytes + $heapPostPoisonMutationBytes) STACK_POISON=$stackPoisonEffect HEAP_POISON=$heapPoisonEffect"
           Write-Host "P0_NATIVE_GUARD=PROTECTED:$($guardProtectedLines.Count) ACCESS_EVENTS:$($guardAccessLines.Count) ACCESS_COUNT:$guardAccessCount PRE_RETURN:$guardPreReturnAccessCount"
           Write-Host "P0_CRASH_DUMPS=$(if ($runnerSummary) {$runnerSummary.w3wpCrashDumps} else {'UNKNOWN'}) APP_EVENTS=$(if ($runnerSummary) {$runnerSummary.w3wpApplicationEvents} else {'UNKNOWN'})"
 

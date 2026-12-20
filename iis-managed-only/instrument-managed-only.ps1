@@ -558,6 +558,38 @@ internal static class IisManagedTtdMarkers
         }
     }
 
+    private static unsafe void VerifyGuardPageExceptionHandler(int sequence, GuardPageState state, int pageSize)
+    {
+        if (!VirtualProtect(state.Address, state.Size, PageReadWrite | PageGuard, out _))
+        {
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "VirtualProtect before PAGE_GUARD self-test failed.");
+        }
+        state.Protected = true;
+
+        var expectedPages = checked((int)(state.Size / (nuint)pageSize));
+        for (var pageIndex = 0; pageIndex < expectedPages; pageIndex++)
+        {
+            var address = (byte*)state.Address + (pageIndex * pageSize);
+            var observedByte = *((volatile byte*)address);
+            GC.KeepAlive(observedByte);
+        }
+
+        var observedFaults = Interlocked.Exchange(ref state.PreReturnGuardAccessCount, 0);
+        if (observedFaults < expectedPages)
+        {
+            throw new InvalidOperationException($"PAGE_GUARD self-test failed for sequence {sequence}: expected {expectedPages} guard faults, observed {observedFaults}.");
+        }
+
+        // Each self-test read consumes that page's one-shot guard. Re-arm all pages
+        // before any descriptor is populated or passed to IIS.
+        if (!VirtualProtect(state.Address, state.Size, PageReadWrite | PageGuard, out _))
+        {
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "VirtualProtect after PAGE_GUARD self-test failed.");
+        }
+        state.Protected = true;
+        Log($"IIS-GUARD-DESCRIPTOR-PAGE-SELFTEST sequence={sequence} expectedPages={expectedPages} observedFaults={observedFaults} result=PASS");
+    }
+
     internal static nint AllocateGuardPage(int sequence, int descriptorBytes)
     {
         var pageSize = System.Environment.SystemPageSize;
@@ -585,6 +617,7 @@ internal static class IisManagedTtdMarkers
         }
 
         Volatile.Write(ref GuardPageSlots[sequence], state);
+        VerifyGuardPageExceptionHandler(sequence, state, pageSize);
         Log($"IIS-GUARD-DESCRIPTOR-PAGE-ALLOCATED sequence={sequence} address={Hex(address)} allocationBytes={allocationBytes} pageBytes={pageSize} descriptorBytes={descriptorBytes}");
         return address;
     }

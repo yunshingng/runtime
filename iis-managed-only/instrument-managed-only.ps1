@@ -128,6 +128,15 @@ $heapReplacement = @'
                     DiagnosticChunkCount = chunkCount;
                     DiagnosticDescriptorSize = sizeof(HTTP_DATA_CHUNK);
                     DiagnosticHeapArray = true;
+                    if (System.IO.File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-poison-heap-descriptors"))
+                    {
+                        var descriptorByteCount = checked(chunkCount * sizeof(HTTP_DATA_CHUNK));
+                        DiagnosticSequence = IisManagedTtdMarkers.AllocateSequence();
+                        new Span<byte>((void*)pDataChunks, descriptorByteCount).Fill(0xA5);
+                        DiagnosticPoisonApplied = true;
+                        Console.Error.WriteLine(
+                            $"IIS-PENDING-HEAP-DESCRIPTOR-POISON sequence={DiagnosticSequence} descriptors=0x{unchecked((ulong)DiagnosticDescriptorAddress):X} bytes={descriptorByteCount} stage=after-WriteEntityChunks-return-before-fixed-scope-exit pattern=0xA5");
+                    }
                 }
             }
 '@

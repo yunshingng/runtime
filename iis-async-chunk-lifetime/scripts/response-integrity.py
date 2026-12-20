@@ -65,14 +65,17 @@ def verify_one(url, mode, size, iterations, segments, segment_size, delay_ms, re
                 raise RuntimeError(f"response pattern mismatch at absolute offset {received + mismatch}")
             received += len(part)
             digest.update(part)
+            if mode == "structure-poison-segments" and received >= expected_length * 2:
+                # The guarded descriptor probe is diagnostic: cap a pathological response
+                # at 2x the expected body size, then classify it as a changed response.
+                break
             if delay_ms:
                 time.sleep(delay_ms / 1000.0)
 
         if mode == "structure-poison-segments":
-            if received > expected_length:
-                raise RuntimeError(f"oversized structure-poison response: maximum {expected_length}, received {received}")
-            if other_bytes:
-                raise RuntimeError(f"unexpected response bytes during structure poison probe: Z={poison_bytes}, original-S={original_bytes}, other={other_bytes}")
+            # Preserve malformed, mixed, and oversized output as evidence instead of
+            # raising before DESCRIPTOR_STRUCTURE_POISON_EFFECT can be emitted.
+            pass
         else:
             if received != expected_length:
                 raise RuntimeError(f"truncated/oversized response: expected {expected_length}, received {received}")
@@ -82,12 +85,13 @@ def verify_one(url, mode, size, iterations, segments, segment_size, delay_ms, re
             "status": response.status,
             "bytes": received,
             "sha256": digest.hexdigest(),
-            "integrity": "PASS",
+            "integrity": "PROBE_COMPLETE" if mode == "structure-poison-segments" else "PASS",
             "mode": mode,
             "poisonBytes": poison_bytes,
             "originalBytes": original_bytes,
             "otherBytes": other_bytes,
             "expectedBytes": expected_length,
+            "oversized": received > expected_length,
         }
     finally:
         conn.close()

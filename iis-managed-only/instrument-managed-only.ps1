@@ -819,7 +819,7 @@ internal static class IisManagedTtdMarkers
 '@
 
 # Persist every marker in the app-pool-writable logs directory as well as console.
-$markerSource = $markerSource.Replace('Console.Error.WriteLine(', 'Log(')
+# Keep diagnostic records on stderr; IIS stdout logging captures them under the app-pool-writable logs directory.
 
 if (Test-Path $markerPath) { throw "Refusing to overwrite existing managed marker source: $markerPath" }
 [IO.File]::WriteAllText($markerPath,$markerSource,[Text.UTF8Encoding]::new($false))

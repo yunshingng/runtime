@@ -172,6 +172,19 @@ try {
     }
     if ($publishExitCode -ne 0) { throw "dotnet publish failed with exit code $publishExitCode" }
 
+    if (-not $env:IIS_GUARD_PROBE_DLL -or -not (Test-Path -LiteralPath $env:IIS_GUARD_PROBE_DLL)) {
+        throw 'Native IIS guard-probe DLL is missing; refusing to run the PAGE_GUARD validation without the native VEH.'
+    }
+    $guardProbeDestination = Join-Path $publish 'IisGuardProbe.dll'
+    Copy-Item -LiteralPath $env:IIS_GUARD_PROBE_DLL -Destination $guardProbeDestination -Force
+    $guardProbeHash = (Get-FileHash -LiteralPath $guardProbeDestination -Algorithm SHA256).Hash
+    if ($env:IIS_GUARD_PROBE_SHA256 -and $guardProbeHash -ne $env:IIS_GUARD_PROBE_SHA256) {
+        throw 'Native IIS guard-probe DLL SHA-256 mismatch after publishing.'
+    }
+    [ordered]@{ path=$guardProbeDestination; sha256=$guardProbeHash; nativeVeh=$true } |
+        ConvertTo-Json | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'native-guard-probe.json')
+    Say "NATIVE_GUARD_PROBE_COPIED=$guardProbeDestination SHA256=$guardProbeHash"
+
     New-Item -ItemType Directory -Force -Path $logs | Out-Null
     $stage = 'configure-web-config'
     Say "STAGE=$stage"

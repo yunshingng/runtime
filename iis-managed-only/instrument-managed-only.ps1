@@ -354,36 +354,133 @@ internal static class IisManagedTtdMarkers
         public int Reserved2;
     }
 
-    [DllImport("IisGuardProbe.dll", EntryPoint = "GuardProbeInstall", CallingConvention = CallingConvention.StdCall, ExactSpelling = true)]
-    private static extern int GuardProbeInstall();
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int GuardProbeInstallDelegate();
 
-    [DllImport("IisGuardProbe.dll", EntryPoint = "GuardProbeRegister", CallingConvention = CallingConvention.StdCall, ExactSpelling = true)]
-    private static extern int GuardProbeRegister(int sequence, nint address, nuint size);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int GuardProbeRegisterDelegate(int sequence, nint address, nuint size);
 
-    [DllImport("IisGuardProbe.dll", EntryPoint = "GuardProbeSetLifetimeEnded", CallingConvention = CallingConvention.StdCall, ExactSpelling = true)]
-    private static extern int GuardProbeSetLifetimeEnded(int sequence, int value);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int GuardProbeSetPhaseDelegate(int sequence, int value);
 
-    [DllImport("IisGuardProbe.dll", EntryPoint = "GuardProbeSetPoisonApplied", CallingConvention = CallingConvention.StdCall, ExactSpelling = true)]
-    private static extern int GuardProbeSetPoisonApplied(int sequence, int value);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int GuardProbeGetCountDelegate(int sequence);
 
-    [DllImport("IisGuardProbe.dll", EntryPoint = "GuardProbeSetCompletionEntered", CallingConvention = CallingConvention.StdCall, ExactSpelling = true)]
-    private static extern int GuardProbeSetCompletionEntered(int sequence, int value);
-
-    [DllImport("IisGuardProbe.dll", EntryPoint = "GuardProbeSetSelfTestActive", CallingConvention = CallingConvention.StdCall, ExactSpelling = true)]
-    private static extern int GuardProbeSetSelfTestActive(int sequence, int value);
-
-    [DllImport("IisGuardProbe.dll", EntryPoint = "GuardProbeGetSelfTestCount", CallingConvention = CallingConvention.StdCall, ExactSpelling = true)]
-    private static extern int GuardProbeGetSelfTestCount(int sequence);
-
-    [DllImport("IisGuardProbe.dll", EntryPoint = "GuardProbeGetPreReturnCount", CallingConvention = CallingConvention.StdCall, ExactSpelling = true)]
-    private static extern int GuardProbeGetPreReturnCount(int sequence);
-
-    [DllImport("IisGuardProbe.dll", EntryPoint = "GuardProbeGetEvent", CallingConvention = CallingConvention.StdCall, ExactSpelling = true)]
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool GuardProbeGetEvent(int sequence, int phase, out NativeGuardEvent destination);
+    private delegate bool GuardProbeGetEventDelegate(int sequence, int phase, out NativeGuardEvent destination);
 
-    [DllImport("IisGuardProbe.dll", EntryPoint = "GuardProbeUnregister", CallingConvention = CallingConvention.StdCall, ExactSpelling = true)]
-    private static extern int GuardProbeUnregister(int sequence);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int GuardProbeUnregisterDelegate(int sequence);
+
+    private static readonly object GuardProbeLoadGate = new();
+    private static nint _guardProbeModule;
+    private static GuardProbeInstallDelegate? _guardProbeInstall;
+    private static GuardProbeRegisterDelegate? _guardProbeRegister;
+    private static GuardProbeSetPhaseDelegate? _guardProbeSetLifetimeEnded;
+    private static GuardProbeSetPhaseDelegate? _guardProbeSetPoisonApplied;
+    private static GuardProbeSetPhaseDelegate? _guardProbeSetCompletionEntered;
+    private static GuardProbeSetPhaseDelegate? _guardProbeSetSelfTestActive;
+    private static GuardProbeGetCountDelegate? _guardProbeGetSelfTestCount;
+    private static GuardProbeGetCountDelegate? _guardProbeGetPreReturnCount;
+    private static GuardProbeGetEventDelegate? _guardProbeGetEvent;
+    private static GuardProbeUnregisterDelegate? _guardProbeUnregister;
+
+    private static void EnsureNativeGuardProbeLoaded()
+    {
+        if (_guardProbeModule != 0) return;
+        lock (GuardProbeLoadGate)
+        {
+            if (_guardProbeModule != 0) return;
+            var fullPath = System.IO.Path.Combine(AppContext.BaseDirectory, "IisGuardProbe.dll");
+            if (!System.IO.File.Exists(fullPath))
+            {
+                throw new DllNotFoundException($"Native guard-probe DLL does not exist in the IIS app base directory: {fullPath}");
+            }
+
+            var module = NativeLibrary.Load(fullPath);
+            try
+            {
+                _guardProbeInstall = Marshal.GetDelegateForFunctionPointer<GuardProbeInstallDelegate>(NativeLibrary.GetExport(module, "GuardProbeInstall"));
+                _guardProbeRegister = Marshal.GetDelegateForFunctionPointer<GuardProbeRegisterDelegate>(NativeLibrary.GetExport(module, "GuardProbeRegister"));
+                _guardProbeSetLifetimeEnded = Marshal.GetDelegateForFunctionPointer<GuardProbeSetPhaseDelegate>(NativeLibrary.GetExport(module, "GuardProbeSetLifetimeEnded"));
+                _guardProbeSetPoisonApplied = Marshal.GetDelegateForFunctionPointer<GuardProbeSetPhaseDelegate>(NativeLibrary.GetExport(module, "GuardProbeSetPoisonApplied"));
+                _guardProbeSetCompletionEntered = Marshal.GetDelegateForFunctionPointer<GuardProbeSetPhaseDelegate>(NativeLibrary.GetExport(module, "GuardProbeSetCompletionEntered"));
+                _guardProbeSetSelfTestActive = Marshal.GetDelegateForFunctionPointer<GuardProbeSetPhaseDelegate>(NativeLibrary.GetExport(module, "GuardProbeSetSelfTestActive"));
+                _guardProbeGetSelfTestCount = Marshal.GetDelegateForFunctionPointer<GuardProbeGetCountDelegate>(NativeLibrary.GetExport(module, "GuardProbeGetSelfTestCount"));
+                _guardProbeGetPreReturnCount = Marshal.GetDelegateForFunctionPointer<GuardProbeGetCountDelegate>(NativeLibrary.GetExport(module, "GuardProbeGetPreReturnCount"));
+                _guardProbeGetEvent = Marshal.GetDelegateForFunctionPointer<GuardProbeGetEventDelegate>(NativeLibrary.GetExport(module, "GuardProbeGetEvent"));
+                _guardProbeUnregister = Marshal.GetDelegateForFunctionPointer<GuardProbeUnregisterDelegate>(NativeLibrary.GetExport(module, "GuardProbeUnregister"));
+                _guardProbeModule = module;
+                Log($"IIS-GUARD-NATIVE-LOADED path={fullPath} result=PASS");
+            }
+            catch
+            {
+                NativeLibrary.Free(module);
+                throw;
+            }
+        }
+    }
+
+    private static int GuardProbeInstall()
+    {
+        EnsureNativeGuardProbeLoaded();
+        return _guardProbeInstall!();
+    }
+
+    private static int GuardProbeRegister(int sequence, nint address, nuint size)
+    {
+        EnsureNativeGuardProbeLoaded();
+        return _guardProbeRegister!(sequence, address, size);
+    }
+
+    private static int GuardProbeSetLifetimeEnded(int sequence, int value)
+    {
+        EnsureNativeGuardProbeLoaded();
+        return _guardProbeSetLifetimeEnded!(sequence, value);
+    }
+
+    private static int GuardProbeSetPoisonApplied(int sequence, int value)
+    {
+        EnsureNativeGuardProbeLoaded();
+        return _guardProbeSetPoisonApplied!(sequence, value);
+    }
+
+    private static int GuardProbeSetCompletionEntered(int sequence, int value)
+    {
+        EnsureNativeGuardProbeLoaded();
+        return _guardProbeSetCompletionEntered!(sequence, value);
+    }
+
+    private static int GuardProbeSetSelfTestActive(int sequence, int value)
+    {
+        EnsureNativeGuardProbeLoaded();
+        return _guardProbeSetSelfTestActive!(sequence, value);
+    }
+
+    private static int GuardProbeGetSelfTestCount(int sequence)
+    {
+        EnsureNativeGuardProbeLoaded();
+        return _guardProbeGetSelfTestCount!(sequence);
+    }
+
+    private static int GuardProbeGetPreReturnCount(int sequence)
+    {
+        EnsureNativeGuardProbeLoaded();
+        return _guardProbeGetPreReturnCount!(sequence);
+    }
+
+    private static bool GuardProbeGetEvent(int sequence, int phase, out NativeGuardEvent destination)
+    {
+        EnsureNativeGuardProbeLoaded();
+        return _guardProbeGetEvent!(sequence, phase, out destination);
+    }
+
+    private static int GuardProbeUnregister(int sequence)
+    {
+        EnsureNativeGuardProbeLoaded();
+        return _guardProbeUnregister!(sequence);
+    }
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern nint VirtualAlloc(nint address, nuint size, uint allocationType, uint protect);

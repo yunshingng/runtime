@@ -278,8 +278,8 @@ internal static class IisManagedTtdMarkers
     private static extern nint AddVectoredExceptionHandler(uint first, VectoredExceptionHandler handler);
 
     private static readonly VectoredExceptionHandler GuardPageExceptionHandlerDelegate = HandleGuardPageException;
+    private static readonly object GuardPageHandlerGate = new();
     private static nint _guardPageExceptionHandler;
-    private static int _guardPageExceptionHandlerInstalled;
     private static readonly GuardPageState[] GuardPageSlots = new GuardPageState[4097];
 
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -316,14 +316,16 @@ internal static class IisManagedTtdMarkers
 
     private static void EnsureGuardPageExceptionHandler()
     {
-        if (Volatile.Read(ref _guardPageExceptionHandlerInstalled) == 1) return;
-        var handle = AddVectoredExceptionHandler(1, GuardPageExceptionHandlerDelegate);
-        if (handle == 0)
+        lock (GuardPageHandlerGate)
         {
-            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "AddVectoredExceptionHandler failed.");
+            if (_guardPageExceptionHandler != 0) return;
+            var handle = AddVectoredExceptionHandler(1, GuardPageExceptionHandlerDelegate);
+            if (handle == 0)
+            {
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "AddVectoredExceptionHandler failed.");
+            }
+            _guardPageExceptionHandler = handle;
         }
-        _guardPageExceptionHandler = handle;
-        Volatile.Write(ref _guardPageExceptionHandlerInstalled, 1);
     }
 
     private static unsafe int HandleGuardPageException(nint exceptionPointers)
@@ -352,7 +354,7 @@ internal static class IisManagedTtdMarkers
 
             if (Interlocked.CompareExchange(ref state.GuardAccessCount, 1, 0) == 0)
             {
-                Interlocked.Exchange(ref state.GuardAccessPc, exceptionAddress);
+                Interlocked.Exchange(ref state.GuardAccessPc, exceptionAddress.ToInt64());
                 Interlocked.Exchange(ref state.GuardAccessAddress, unchecked((long)faultAddress));
                 Volatile.Write(ref state.GuardAccessKind, accessKind);
             }

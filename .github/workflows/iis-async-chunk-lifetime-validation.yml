@@ -359,6 +359,22 @@ jobs:
           $heapNaturalOutcome = if ($heapNaturalOutput -match '(?m)^RESULT=PASS\b') { 'PASS' } elseif ($heapNaturalOutput -match '(?m)^RESULT=FAIL\b') { 'FAIL' } else { 'INCONCLUSIVE' }
           $heapPoisonOutcome = if ($heapPoisonOutput -match '(?m)^RESULT=PASS\b') { 'NO_CORRUPTION' } elseif ($heapPoisonOutput -match '(?m)^RESULT=FAIL\b') { 'RESPONSE_CORRUPTED' } else { 'INCONCLUSIVE' }
           $heapOverwriteLines = @($stdoutLogs | ForEach-Object { Get-Content -LiteralPath $_.FullName } | Where-Object { $_ -match 'IIS-POST-RETURN-HEAP-DESCRIPTOR-OVERWRITE sequence=' })
+          $heapGuardPath = Join-Path $evidenceRoot 'post-return-heap-guard-page-integrity.txt'
+          $heapGuardOutput = if (Test-Path $heapGuardPath) { Get-Content -Raw $heapGuardPath } else { '' }
+          $heapGuardOutcome = if ($heapGuardOutput -match '(?m)^RESULT=PASS\b') { 'PASS' } elseif ($heapGuardOutput -match '(?m)^RESULT=FAIL\b') { 'FAIL' } else { 'INCONCLUSIVE' }
+          $diagnosticLogPath = Join-Path $evidenceRoot 'iis-lifetime-diagnostics.log'
+          $diagnosticLines = if (Test-Path $diagnosticLogPath) { @(Get-Content -LiteralPath $diagnosticLogPath) } else { @() }
+          $guardProtectedLines = @($diagnosticLines | Where-Object { $_ -match 'IIS-GUARD-DESCRIPTOR-PAGE-PROTECTED sequence=' })
+          $guardAccessLines = @($diagnosticLines | Where-Object { $_ -match 'IIS-GUARD-DESCRIPTOR-PAGE-ACCESS sequence=' })
+          $guardAccessSummaryLines = @($diagnosticLines | Where-Object { $_ -match 'IIS-GUARD-DESCRIPTOR-PAGE-ACCESS-SUMMARY sequence=' })
+          $guardAccessCount = 0
+          $guardPreReturnAccessCount = 0
+          foreach ($line in $guardAccessSummaryLines) {
+            $m = [regex]::Match($line, 'count=(\d+)')
+            if ($m.Success) { $guardAccessCount += [int]$m.Groups[1].Value }
+            $m = [regex]::Match($line, 'preReturnCount=(\d+)')
+            if ($m.Success) { $guardPreReturnAccessCount += [int]$m.Groups[1].Value }
+          }
           $runnerSummaryPath = Join-Path $evidenceRoot 'validation-summary.json'
           $runnerSummary = if (Test-Path $runnerSummaryPath) { Get-Content -Raw $runnerSummaryPath | ConvertFrom-Json } else { $null }
           [ordered]@{
@@ -376,13 +392,22 @@ jobs:
               pendingHeapWrites=$heap.Count
               collectedAfterForcedGc=$heapCollected.Count
               movedAfterForcedGc=$heapMoved.Count
+              guardPageIntegrity=$heapGuardOutcome
+            }
+            nativeDescriptorGuard=@{
+              protectedPages=$guardProtectedLines.Count
+              accessEvents=$guardAccessLines.Count
+              accessCount=$guardAccessCount
+              preReturnAccessCount=$guardPreReturnAccessCount
+              accessSummaries=$guardAccessSummaryLines
             }
             crashDumps=if ($runnerSummary) { $runnerSummary.w3wpCrashDumps } else { $null }
             applicationEvents=if ($runnerSummary) { $runnerSummary.w3wpApplicationEvents } else { $null }
             crashEvidenceAvailable=[bool]$runnerSummary
           } | ConvertTo-Json -Depth 8 | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'p0-impact-summary.json')
           Write-Host "P0_STACK=$poisonOutcome OVERWRITES=$($postReturnPoisonLines.Count)"
-          Write-Host "P0_HEAP=$heapPoisonOutcome OVERWRITES=$($heapOverwriteLines.Count) GC_COLLECTED=$($heapCollected.Count) GC_MOVED=$($heapMoved.Count)"
+          Write-Host "P0_HEAP=$heapPoisonOutcome OVERWRITES=$($heapOverwriteLines.Count) GC_COLLECTED=$($heapCollected.Count) GC_MOVED=$($heapMoved.Count) GUARD=$heapGuardOutcome"
+          Write-Host "P0_NATIVE_GUARD=PROTECTED:$($guardProtectedLines.Count) ACCESS_EVENTS:$($guardAccessLines.Count) ACCESS_COUNT:$guardAccessCount PRE_RETURN:$guardPreReturnAccessCount"
           Write-Host "P0_CRASH_DUMPS=$(if ($runnerSummary) {$runnerSummary.w3wpCrashDumps} else {'UNKNOWN'}) APP_EVENTS=$(if ($runnerSummary) {$runnerSummary.w3wpApplicationEvents} else {'UNKNOWN'})"
 
       - name: Replay exact descriptor ranges

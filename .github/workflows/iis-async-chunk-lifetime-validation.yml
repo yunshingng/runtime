@@ -368,7 +368,15 @@ jobs:
           $heapPoisonEffect = if ($heapPoisonMatch.Success) { $heapPoisonMatch.Groups[1].Value } else { 'INCONCLUSIVE' }
 
           $diagnosticLogPath = Join-Path $evidenceRoot 'iis-lifetime-diagnostics.log'
-          $diagnosticLines = if (Test-Path $diagnosticLogPath) { @(Get-Content -LiteralPath $diagnosticLogPath) } else { @() }
+          $diagnosticLines = @()
+          if (Test-Path $diagnosticLogPath) {
+            $diagnosticLines += @(Get-Content -LiteralPath $diagnosticLogPath)
+          }
+          # Guard events are also mirrored to stdout so evidence survives when the
+          # application-base diagnostics file is not writable by the app-pool identity.
+          foreach ($file in $stdoutLogs) {
+            $diagnosticLines += @(Get-Content -LiteralPath $file.FullName | Where-Object { $_ -match 'IIS-GUARD-DESCRIPTOR' })
+          }
           $guardProtectedLines = @($diagnosticLines | Where-Object { $_ -match 'IIS-GUARD-DESCRIPTOR-PAGE-PROTECTED sequence=' })
           $guardAccessLines = @($diagnosticLines | Where-Object { $_ -match 'IIS-GUARD-DESCRIPTOR-PAGE-ACCESS sequence=' })
           $guardReadLines = @($guardAccessLines | Where-Object { $_ -match 'kind=READ' })

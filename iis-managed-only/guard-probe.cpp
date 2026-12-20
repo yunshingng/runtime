@@ -39,13 +39,12 @@ namespace
     };
 
     NativeSlot g_slots[kMaxSequences]{};
-    PVOID g_vectoredHandler = nullptr;
+    PVOID volatile g_vectoredHandler = nullptr;
 
     void RecordEvent(NativeEvent& event, NativeSlot& slot, LONG accessKind,
                      ULONG_PTR faultAddress, ULONG_PTR instructionPointer)
     {
-        const LONG count = InterlockedIncrement(&event.Count);
-        if (count == 1)
+        if (InterlockedCompareExchange(&event.Count, -1, 0) == 0)
         {
             event.AccessKind = accessKind;
             event.ThreadId = GetCurrentThreadId();
@@ -55,6 +54,7 @@ namespace
             event.LifetimeEnded = InterlockedCompareExchange(&slot.LifetimeEnded, 0, 0);
             event.PoisonApplied = InterlockedCompareExchange(&slot.PoisonApplied, 0, 0);
             MemoryBarrier();
+            InterlockedExchange(&event.Count, 1);
         }
     }
 

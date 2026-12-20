@@ -126,6 +126,10 @@ $returnReplacement = @'
         // after AsyncWriteOperationBase.InvokeOperation has returned to its caller.
         DiagnosticPoisonMarkerExists = completionExpected && !DiagnosticHeapArray &&
             System.IO.File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors");
+        if (DiagnosticPoisonMarkerExists)
+        {
+            IisManagedTtdMarkers.SchedulePostReturnStackPoison(this);
+        }
         return !completionExpected;
 '@
 $returnReplacement = & $normalize $returnReplacement
@@ -273,6 +277,8 @@ internal static class IisManagedTtdMarkers
         internal readonly AsyncWriteOperationBase Operation;
         internal readonly byte[] Snapshot;
         internal readonly object Gate = new();
+        internal readonly System.Threading.ManualResetEventSlim ReturnBoundary = new(false);
+        internal readonly System.Threading.ManualResetEventSlim Finished = new(false);
 
         internal StackPoisonRequest(nint address, int byteCount, int sequence, AsyncWriteOperationBase operation, byte[] snapshot)
         {
@@ -288,10 +294,16 @@ internal static class IisManagedTtdMarkers
     {
         if (operation.DiagnosticHeapArray || !operation.DiagnosticPoisonMarkerExists ||
             operation.DiagnosticDescriptorAddress == 0 || operation.DiagnosticChunkCount <= 0 ||
-            operation.DiagnosticDescriptorSize <= 0 || operation.DiagnosticSequence <= 0 ||
-            operation.DiagnosticDescriptorSnapshot is null)
+            operation.DiagnosticDescriptorSize <= 0 || operation.DiagnosticDescriptorSnapshot is null)
         {
             return;
+        }
+
+        if (operation.DiagnosticSequence <= 0)
+        {
+            var sequence = Interlocked.Increment(ref _sequence);
+            if (sequence > MaxOperations) throw new InvalidOperationException("Diagnostic marker capacity exhausted.");
+            operation.DiagnosticSequence = sequence;
         }
 
         var byteCount = checked(operation.DiagnosticChunkCount * operation.DiagnosticDescriptorSize);
@@ -316,35 +328,43 @@ internal static class IisManagedTtdMarkers
 
     private static void PoisonExpiredStackWorker(StackPoisonRequest request)
     {
-        // This worker is queued only after InvokeOperation returned and MarkPendingReturn
-        // ran on its caller. Do not delay: maximize the chance to overwrite the expired
-        // stack range before that caller reuses it. The byte snapshot guards reuse.
-        lock (request.Gate)
+        // The worker is queued before InvokeOperation returns, but it cannot touch
+        // the descriptor range until the caller publishes the return-boundary marker.
+        request.ReturnBoundary.Wait();
+        try
         {
-            unsafe
+            lock (request.Gate)
             {
-                var completionSlots = (int*)CompletionEntryPin.AddrOfPinnedObject().ToPointer();
-                if (System.Threading.Volatile.Read(ref completionSlots[request.Sequence]) == request.Sequence)
+                unsafe
                 {
-                    Console.Error.WriteLine(
-                        $"IIS-POST-RETURN-STACK-DESCRIPTOR-POISON-SKIPPED sequence={request.Sequence} reason=completion-already-entered");
-                    return;
-                }
+                    var completionSlots = (int*)CompletionEntryPin.AddrOfPinnedObject().ToPointer();
+                    if (System.Threading.Volatile.Read(ref completionSlots[request.Sequence]) == request.Sequence)
+                    {
+                        Console.Error.WriteLine(
+                            $"IIS-POST-RETURN-STACK-DESCRIPTOR-POISON-SKIPPED sequence={request.Sequence} reason=completion-already-entered");
+                        return;
+                    }
 
-                var expiredRange = new Span<byte>((void*)request.Address, request.ByteCount);
-                if (!expiredRange.SequenceEqual(request.Snapshot))
-                {
-                    Console.Error.WriteLine(
-                        $"IIS-POST-RETURN-STACK-DESCRIPTOR-POISON-SKIPPED sequence={request.Sequence} reason=stack-range-reused");
-                    return;
+                    var expiredRange = new Span<byte>((void*)request.Address, request.ByteCount);
+                    if (!expiredRange.SequenceEqual(request.Snapshot))
+                    {
+                        Console.Error.WriteLine(
+                            $"IIS-POST-RETURN-STACK-DESCRIPTOR-POISON-SKIPPED sequence={request.Sequence} reason=stack-range-reused");
+                        return;
+                    }
+                    expiredRange.Fill(0xA5);
                 }
-                expiredRange.Fill(0xA5);
+                request.Operation.DiagnosticPoisonApplied = true;
+                request.Finished.Set();
+                Console.Error.WriteLine(
+                    $"IIS-POST-RETURN-STACK-DESCRIPTOR-OVERWRITE sequence={request.Sequence} descriptors={Hex(request.Address)} bytes={request.ByteCount} pattern=0xA5 workerThread={Environment.CurrentManagedThreadId}");
+                Console.Error.WriteLine(
+                    $"IIS-PENDING-STACK-DESCRIPTOR-POISON sequence={request.Sequence} descriptors={Hex(request.Address)} bytes={request.ByteCount} stage=after-invokeoperation-return-before-completion-callback");
             }
-            request.Operation.DiagnosticPoisonApplied = true;
-            Console.Error.WriteLine(
-                $"IIS-POST-RETURN-STACK-DESCRIPTOR-OVERWRITE sequence={request.Sequence} descriptors={Hex(request.Address)} bytes={request.ByteCount} pattern=0xA5 workerThread={Environment.CurrentManagedThreadId}");
-            Console.Error.WriteLine(
-                $"IIS-PENDING-STACK-DESCRIPTOR-POISON sequence={request.Sequence} descriptors={Hex(request.Address)} bytes={request.ByteCount} stage=after-invokeoperation-return-before-completion-callback");
+        }
+        finally
+        {
+            request.Finished.Set();
         }
     }
 
@@ -370,14 +390,17 @@ internal static class IisManagedTtdMarkers
             return;
         }
 
-        var sequence = Interlocked.Increment(ref _sequence);
+        var sequence = operation.DiagnosticSequence;
+        if (sequence <= 0)
+        {
+            sequence = Interlocked.Increment(ref _sequence);
+            operation.DiagnosticSequence = sequence;
+        }
         if (sequence > MaxOperations)
         {
             Console.Error.WriteLine("[IIS-MANAGED-TTD] marker capacity exhausted.");
             return;
         }
-
-        operation.DiagnosticSequence = sequence;
         var returnMarker = SlotAddress(ReturnPin, sequence);
         var postGcMarker = SlotAddress(PostGcPin, sequence);
         var completionEntryMarker = SlotAddress(CompletionEntryPin, sequence);
@@ -385,9 +408,13 @@ internal static class IisManagedTtdMarkers
 
         // First observable instruction boundary after InvokeOperation returned false.
         Store(ReturnPin, sequence);
-        // Queue the stack-range snapshot check immediately, before GC or diagnostic
-        // logging can reuse the expired stackalloc region.
-        SchedulePostReturnStackPoison(operation);
+        if (PendingPoisonRequests.TryGetValue(sequence, out var preparedPoisonRequest))
+        {
+            preparedPoisonRequest.ReturnBoundary.Set();
+            // The test holds the operation path briefly so the prepared worker can
+            // compare and, where safe, overwrite the expired range before GC/logging.
+            preparedPoisonRequest.Finished.Wait(System.TimeSpan.FromSeconds(1));
+        }
 
         // InvokeOperation has now returned false; its stackalloc lifetime has ended.
         // Overwrite the expired stack storage from another thread so the test does not

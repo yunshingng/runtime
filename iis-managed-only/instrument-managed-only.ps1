@@ -412,22 +412,11 @@ internal static class IisManagedTtdMarkers
         if (!GuardPages.TryGetValue(sequence, out var state)) return;
         lock (state.Gate)
         {
+            // Completion entry is not completion: IIS may still unwind or consult
+            // the descriptors in this callback. Keep PAGE_NOACCESS until the
+            // complete managed completion continuation has returned.
             state.CompletionEntered = true;
-            if (state.Protected)
-            {
-                if (!VirtualProtect(state.Address, state.Size, PageReadWrite, out _))
-                {
-                    var error = Marshal.GetLastWin32Error();
-                    Log($"IIS-GUARD-DESCRIPTOR-PAGE-UNPROTECT-FAILED sequence={sequence} address={Hex(state.Address)} win32={error}");
-                    throw new System.ComponentModel.Win32Exception(error, "VirtualProtect(PAGE_READWRITE) at completion entry failed.");
-                }
-                state.Protected = false;
-                Log($"IIS-GUARD-DESCRIPTOR-PAGE-UNPROTECTED sequence={sequence} address={Hex(state.Address)} stage=completion-entry");
-            }
-            else
-            {
-                Log($"IIS-GUARD-DESCRIPTOR-PAGE-COMPLETION-ENTERED sequence={sequence} address={Hex(state.Address)} protected=false");
-            }
+            Log($"IIS-GUARD-DESCRIPTOR-PAGE-COMPLETION-ENTERED sequence={sequence} address={Hex(state.Address)} protected={state.Protected.ToString().ToLowerInvariant()}");
         }
     }
 
@@ -442,6 +431,10 @@ internal static class IisManagedTtdMarkers
                 {
                     var error = Marshal.GetLastWin32Error();
                     Log($"IIS-GUARD-DESCRIPTOR-PAGE-RESTORE-FAILED sequence={sequence} address={Hex(state.Address)} win32={error}");
+                }
+                else
+                {
+                    Log($"IIS-GUARD-DESCRIPTOR-PAGE-UNPROTECTED sequence={sequence} address={Hex(state.Address)} stage=completion-exit");
                 }
                 state.Protected = false;
             }

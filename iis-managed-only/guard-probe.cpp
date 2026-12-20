@@ -229,7 +229,18 @@ extern "C" __declspec(dllexport) int __stdcall GuardProbeGetEvent(
     }
 
     const NativeEvent& source = phase == kPhasePostPoison ? slot->PostPoison : slot->PrePoison;
-    destination->Count = InterlockedCompareExchange(const_cast<volatile LONG*>(&source.Count), 0, 0);
+    LONG count = InterlockedCompareExchange(const_cast<volatile LONG*>(&source.Count), 0, 0);
+    while (count == -1)
+    {
+        YieldProcessor();
+        count = InterlockedCompareExchange(const_cast<volatile LONG*>(&source.Count), 0, 0);
+    }
+    destination->Count = count;
+    if (count == 0)
+    {
+        ZeroMemory(destination, sizeof(NativeEvent));
+        return 1;
+    }
     destination->AccessKind = source.AccessKind;
     destination->ThreadId = source.ThreadId;
     destination->Reserved = 0;

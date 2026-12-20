@@ -21,7 +21,6 @@ $fieldAnchor = '    private MemoryHandle[]? _handles;'
 if (([regex]::Matches($base,[regex]::Escape($fieldAnchor))).Count -ne 1) { throw 'Expected one MemoryHandle field.' }
 $fieldBlock = @'
     private MemoryHandle[]? _handles;
-    private static int _diagnosticSequence;
 
     // IIS-MANAGED-ONLY-TTD: retain only scalar address/length metadata and a weak reference.
     // The descriptor array itself is deliberately NOT rooted by the operation.
@@ -71,7 +70,7 @@ $stackReplacement = @'
                 if (System.IO.File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors"))
                 {
                     var descriptorByteCount = checked(chunkCount * sizeof(HTTP_DATA_CHUNK));
-                    DiagnosticSequence = System.Threading.Interlocked.Increment(ref _diagnosticSequence);
+                    DiagnosticSequence = IisManagedTtdMarkers.AllocateSequence();
                     DiagnosticDescriptorSnapshot = new ReadOnlySpan<byte>((void*)chunks, descriptorByteCount).ToArray();
 
                     // The native async WriteEntityChunks call has returned with
@@ -398,6 +397,9 @@ internal static class IisManagedTtdMarkers
             preparedPoisonRequest.Finished.Wait(System.TimeSpan.FromSeconds(1));
         }
     }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static int AllocateSequence() => Interlocked.Increment(ref _sequence);
 
     internal static void MarkPendingReturn(AsyncWriteOperationBase operation)
     {

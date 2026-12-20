@@ -1,0 +1,127 @@
+name: IIS TTD targeted descriptor effective-address verification
+
+on:
+  push:
+    branches:
+      - research/iis-ttd-reg-context-seq21
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  replay-sequence-21:
+    name: Replay prior IIS trace and capture native operand registers
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - name: Checkout targeted TTD analyzer
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            iis-async-chunk-lifetime/ttd-replay
+            iis-async-chunk-lifetime/scripts/run-ttd-replay-analysis.ps1
+          sparse-checkout-cone-mode: false
+
+      - name: Download original raw TTD trace
+        uses: actions/download-artifact@v4
+        with:
+          name: iis-managed-only-stock-ancm-raw-ttd
+          repository: ${{ github.repository }}
+          run-id: 50620543009
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: ${{ runner.temp }}/prior-ttd-raw
+
+      - name: Download managed pending and observer metadata
+        uses: actions/download-artifact@v4
+        with:
+          name: iis-managed-only-stock-ancm-summary
+          repository: ${{ github.repository }}
+          run-id: 50620543009
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: ${{ runner.temp }}/prior-ttd-summary
+
+      - name: Replay only sequence 21 and capture RDI plus RCX
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $lab = Join-Path $env:GITHUB_WORKSPACE 'iis-async-chunk-lifetime'
+          $rawRoot = Join-Path $env:RUNNER_TEMP 'prior-ttd-raw'
+          $summaryRoot = Join-Path $env:RUNNER_TEMP 'prior-ttd-summary'
+          $traces = @(Get-ChildItem -LiteralPath $rawRoot -Filter '*.run' -File -Recurse)
+          $pendingFiles = @(Get-ChildItem -LiteralPath $summaryRoot -Filter 'managed-pending.log' -File -Recurse)
+          if ($traces.Count -ne 1) { throw "Expected one prior TTD trace; found $($traces.Count)." }
+          if ($pendingFiles.Count -ne 1) { throw "Expected one managed-pending.log; found $($pendingFiles.Count)." }
+
+          $out = Join-Path $env:RUNNER_TEMP 'iis-sequence21-register-evidence'
+          $analysis = Join-Path $lab 'scripts\run-ttd-replay-analysis.ps1'
+          & $analysis -LabRoot $lab -TracePath $traces[0].FullName -NativeLogPath $pendingFiles[0].FullName -OutputDirectory $out -OnlySequence 21
+
+          $csv = Join-Path $out 'descriptor-accesses.csv'
+          if (-not (Test-Path -LiteralPath $csv)) { throw 'Targeted descriptor access CSV missing.' }
+          $rows = @(Import-Csv -LiteralPath $csv)
+          $iisCoreReads = @($rows | Where-Object {
+            $_.sequence -eq '21' -and $_.access -eq 'READ' -and $_.module -match 'iiscore\.dll'
+          })
+          $operandMatches = @($iisCoreReads | Where-Object {
+            $_.rdi_plus_rcx -and $_.address -and $_.rdi_plus_rcx -ieq $_.address
+          })
+          $pending = Get-Content -LiteralPath $pendingFiles[0].FullName | Where-Object {
+            $_ -match 'event=PENDING sequence=21(?:\s|$)'
+          } | Select-Object -First 1
+          if (-not $pending) { throw 'Sequence 21 pending metadata missing.' }
+          $descriptorMatch = [regex]::Match($pending,'descriptors=0x([0-9A-Fa-f]+)')
+          $chunksMatch = [regex]::Match($pending,'chunks=(\d+)')
+          $sizeMatch = [regex]::Match($pending,'descriptorSize=(\d+)')
+          if (-not $descriptorMatch.Success -or -not $chunksMatch.Success -or -not $sizeMatch.Success) {
+            throw "Could not parse descriptor metadata: $pending"
+          }
+          $descriptorBase = [Convert]::ToUInt64($descriptorMatch.Groups[1].Value,16)
+          $chunks = [int]$chunksMatch.Groups[1].Value
+          $elementSize = [int]$sizeMatch.Groups[1].Value
+          $samples = @($iisCoreReads | Select-Object -First 100 | ForEach-Object {
+            [ordered]@{
+              address = $_.address
+              size = $_.size
+              pc = $_.pc
+              instructionBytes = $_.instruction_bytes
+              rdi = $_.rdi
+              rcx = $_.rcx
+              rdiPlusRcx = $_.rdi_plus_rcx
+              operandMatchesWatchpointAddress = ([string]$_.rdi_plus_rcx -ieq [string]$_.address)
+              slotIndex = $_.descriptor_slot_index
+              slotStart = $_.descriptor_slot_start
+              bytesAtManagedReturn = $_.descriptor_bytes_at_return
+              bytesAfterForcedGc = $_.descriptor_bytes_at_post_gc
+              bytesAtNativeRead = $_.descriptor_bytes_at_access
+              phase = $_.phase
+              threadId = $_.thread_id
+            }
+          })
+          $result = [ordered]@{
+            sourceRun = 50620543009
+            runtime = '11.0.1'
+            sequence = 21
+            descriptorBase = ('0x{0:X}' -f $descriptorBase)
+            descriptorBytes = $chunks * $elementSize
+            chunks = $chunks
+            descriptorSize = $elementSize
+            descriptorEndExclusive = ('0x{0:X}' -f ($descriptorBase + [uint64]($chunks * $elementSize)))
+            iisCoreReadEvents = $iisCoreReads.Count
+            operandAddressMatches = $operandMatches.Count
+            result = $(if ($operandMatches.Count -gt 0) { 'IISCORE_EFFECTIVE_ADDRESS_MATCHES_DESCRIPTOR_WATCHPOINT' } else { 'NO_RDI_PLUS_RCX_MATCH_IN_IISCORE_READS' })
+            samples = $samples
+          }
+          $result | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $out 'sequence21-effective-address-evidence.json') -Encoding UTF8
+          Write-Host "IISCORE_READS=$($iisCoreReads.Count) RDI_PLUS_RCX_ADDRESS_MATCHES=$($operandMatches.Count)"
+          Get-Content -Raw (Join-Path $out 'sequence21-effective-address-evidence.json')
+
+      - name: Upload register and descriptor byte evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: iis-sequence21-effective-address-evidence
+          path: |
+            ${{ runner.temp }}/iis-sequence21-register-evidence/**
+          if-no-files-found: warn
+          retention-days: 7

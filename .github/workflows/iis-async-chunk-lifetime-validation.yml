@@ -150,7 +150,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
           if (-not (Test-Path -LiteralPath $vswhere)) { throw "vswhere.exe not found: $vswhere" }
-          $vsInstall = & $vswhere -latest -products '*' -property installationPath
+          $vsInstall = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           if (-not $vsInstall) { throw 'Visual Studio installation with C++ tools was not found.' }
           $vcvars = Join-Path $vsInstall 'VC\Auxiliary\Build\vcvars64.bat'
           if (-not (Test-Path -LiteralPath $vcvars)) { throw "vcvars64.bat not found: $vcvars" }
@@ -159,7 +159,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
           $dll = Join-Path $outDir 'IisGuardProbe.dll'
           if (-not (Test-Path -LiteralPath $source)) { throw "Native guard-probe source missing: $source" }
-          $command = 'call "' + $vcvars + '" && cl.exe /nologo /LD /EHsc /std:c++17 /O2 /W4 "' + $source + '" /link /OUT:"' + $dll + '"'
+          $command = 'call "' + $vcvars + '" && cl.exe /nologo /LD /MT /EHsc /std:c++17 /O2 /W4 "' + $source + '" /link /OUT:"' + $dll + '"'
           & $env:ComSpec /d /s /c $command
           if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $dll)) { throw "Native guard-probe build failed with exit code $LASTEXITCODE." }
           $hash = (Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash

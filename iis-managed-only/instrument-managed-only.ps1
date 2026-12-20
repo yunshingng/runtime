@@ -379,17 +379,21 @@ internal static class IisManagedTtdMarkers
 
     private static string Hex(nint value) => $"0x{unchecked((ulong)value):X}";
 
-    internal static unsafe void MarkPendingReturn(AsyncWriteOperationBase operation)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void PublishReturnBoundary(int sequence)
     {
-        var address = operation.DiagnosticDescriptorAddress;
-        var chunks = operation.DiagnosticChunkCount;
-        var elementSize = operation.DiagnosticDescriptorSize;
-        if (address == 0 || chunks <= 0 || elementSize <= 0)
+        // Keep this the smallest possible post-return path: the stackalloc region
+        // must be checked before the caller executes diagnostic work or GC.
+        Store(ReturnPin, sequence);
+        if (PendingPoisonRequests.TryGetValue(sequence, out var preparedPoisonRequest))
         {
-            Console.Error.WriteLine("[IIS-MANAGED-TTD] pending operation lacked descriptor metadata.");
-            return;
+            preparedPoisonRequest.ReturnBoundary.Set();
+            preparedPoisonRequest.Finished.Wait(System.TimeSpan.FromSeconds(1));
         }
+    }
 
+    internal static void MarkPendingReturn(AsyncWriteOperationBase operation)
+    {
         var sequence = operation.DiagnosticSequence;
         if (sequence <= 0)
         {
@@ -401,28 +405,33 @@ internal static class IisManagedTtdMarkers
             Console.Error.WriteLine("[IIS-MANAGED-TTD] marker capacity exhausted.");
             return;
         }
+
+        // Publish the return marker and release a pre-queued worker before this
+        // method performs any other descriptor-related diagnostics.
+        PublishReturnBoundary(sequence);
+        MarkPendingReturnDiagnostics(operation, sequence);
+    }
+
+    private static unsafe void MarkPendingReturnDiagnostics(AsyncWriteOperationBase operation, int sequence)
+    {
+        var address = operation.DiagnosticDescriptorAddress;
+        var chunks = operation.DiagnosticChunkCount;
+        var elementSize = operation.DiagnosticDescriptorSize;
+        if (address == 0 || chunks <= 0 || elementSize <= 0)
+        {
+            Console.Error.WriteLine("[IIS-MANAGED-TTD] pending operation lacked descriptor metadata.");
+            return;
+        }
+
         var returnMarker = SlotAddress(ReturnPin, sequence);
         var postGcMarker = SlotAddress(PostGcPin, sequence);
         var completionEntryMarker = SlotAddress(CompletionEntryPin, sequence);
         var completionExitMarker = SlotAddress(CompletionExitPin, sequence);
 
-        // First observable instruction boundary after InvokeOperation returned false.
-        Store(ReturnPin, sequence);
-        if (PendingPoisonRequests.TryGetValue(sequence, out var preparedPoisonRequest))
-        {
-            preparedPoisonRequest.ReturnBoundary.Set();
-            // The test holds the operation path briefly so the prepared worker can
-            // compare and, where safe, overwrite the expired range before GC/logging.
-            preparedPoisonRequest.Finished.Wait(System.TimeSpan.FromSeconds(1));
-        }
-
-        // InvokeOperation has now returned false; its stackalloc lifetime has ended.
-        // Overwrite the expired stack storage from another thread so the test does not
-        // reuse the current caller's active stack frame for the write itself.
         if (!operation.DiagnosticHeapArray)
         {
             Console.Error.WriteLine(
-                $"IIS-PENDING-STACK-PROBE sequence={sequence} chunks={chunks} bufferBytes={operation.DiagnosticBufferLength} markerExists={operation.DiagnosticPoisonMarkerExists.ToString().ToLowerInvariant()} poisonApplied=false descriptors={Hex(address)}");
+                $"IIS-PENDING-STACK-PROBE sequence={sequence} chunks={chunks} bufferBytes={operation.DiagnosticBufferLength} markerExists={operation.DiagnosticPoisonMarkerExists.ToString().ToLowerInvariant()} poisonApplied={operation.DiagnosticPoisonApplied.ToString().ToLowerInvariant()} descriptors={Hex(address)}");
         }
         Console.Error.WriteLine(
             $"IIS-NATIVE-PENDING-TRACE event=PENDING sequence={sequence} operationType={operation.GetType().FullName} handler=0x0 descriptors={Hex(address)} chunks={chunks} descriptorSize={elementSize} returnMarker={Hex(returnMarker)} postGcMarker={Hex(postGcMarker)} completionEntryMarker={Hex(completionEntryMarker)} completionExitMarker={Hex(completionExitMarker)} tick={Environment.TickCount64} hr=0x00000000");

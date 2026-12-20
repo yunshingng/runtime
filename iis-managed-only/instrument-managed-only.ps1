@@ -394,6 +394,13 @@ internal static class IisManagedTtdMarkers
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool VirtualFree(nint address, nuint size, uint freeType);
 
+    [DllImport("kernel32.dll", EntryPoint = "GetModuleHandleExW", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetModuleHandleExW(uint flags, nint address, out nint moduleHandle);
+
+    [DllImport("kernel32.dll", EntryPoint = "GetModuleFileNameW", ExactSpelling = true, SetLastError = true)]
+    private static extern unsafe uint GetModuleFileNameW(nint moduleHandle, char* fileName, uint size);
+
     private sealed class GuardPageState
     {
         internal readonly nint Address;

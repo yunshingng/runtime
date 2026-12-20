@@ -99,6 +99,11 @@ $stackReplacement = @'
                     DiagnosticChunkCount = chunkCount;
                     DiagnosticDescriptorSize = sizeof(HTTP_DATA_CHUNK);
                     DiagnosticHeapArray = false;
+                    if (System.IO.File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors"))
+                    {
+                        var descriptorByteCount = checked(chunkCount * sizeof(HTTP_DATA_CHUNK));
+                        DiagnosticDescriptorSnapshot = new ReadOnlySpan<byte>((void*)chunks, descriptorByteCount).ToArray();
+                    }
                 }
             }
 '@
@@ -702,9 +707,13 @@ internal static class IisManagedTtdMarkers
             return;
         }
 
-        // Protect the independent descriptor page as soon as the managed
-        // InvokeOperation frame has returned. A stale native access now faults.
+        // Protect independent descriptor pages and, when explicitly requested,
+        // schedule a one-shot overwrite of the original expired stack descriptors.
         ProtectGuardPageAfterReturn(sequence);
+        if (!operation.DiagnosticHeapArray && operation.DiagnosticPoisonMarkerExists)
+        {
+            SchedulePostReturnStackPoison(operation);
+        }
         PublishReturnBoundary(sequence);
         MarkPendingReturnDiagnostics(operation, sequence);
     }

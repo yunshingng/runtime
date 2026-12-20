@@ -491,6 +491,19 @@ try {
         } finally {
             Remove-Item $postReturnStackPoisonMarkerPath -Force -ErrorAction SilentlyContinue
         }
+
+        # Native read watchpoint for stack descriptors: after InvokeOperation returns,
+        # guard the descriptor backing until the async completion callback exits.
+        $stackGuardMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-guard-page-descriptors'
+        'Use PAGE_GUARD for stack descriptor memory after the native call returns.' | Set-Content -Encoding UTF8 $stackGuardMarkerPath
+        try {
+            $stage = 'post-return-stack-guard-page'
+            Say "STAGE=$stage"
+            Run-IntegrityCase 'post-return-stack-guard-page' '/stream-segments?segments=19&segmentSize=1048576' 'segments' 1 65536 128 19 1048576
+        } finally {
+            Remove-Item $stackGuardMarkerPath -Force -ErrorAction SilentlyContinue
+        }
+
         $stage = 'post-return-poison-heap-control'
         Say "STAGE=$stage"
         Run-IntegrityCase 'post-return-heap-natural-control' '/stream-segments?segments=243&segmentSize=65536' 'segments' 1 65536 128 243 65536

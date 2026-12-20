@@ -4,7 +4,15 @@ param(
     [Parameter(Mandatory=$true)][string]$TracePath,
     [Parameter(Mandatory=$true)][string]$NativeLogPath,
     [Parameter(Mandatory=$true)][string]$OutputDirectory,
-    [int]$OnlySequence = 0
+    [int]$OnlySequence = 0,
+    [int]$ReturnSequence = 0,
+    [int]$ReturnStep = 0,
+    [int]$PostGcSequence = 0,
+    [int]$PostGcStep = 0,
+    [int]$CompletionEntrySequence = 0,
+    [int]$CompletionEntryStep = 0,
+    [int]$CompletionExitSequence = 0,
+    [int]$CompletionExitStep = 0
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -139,6 +147,14 @@ $csv = Join-Path $OutputDirectory 'descriptor-accesses.csv'
 $stdout = Join-Path $OutputDirectory 'ttd-replay-stdout.txt'
 $stderr = Join-Path $OutputDirectory 'ttd-replay-stderr.txt'
 $arguments = @($TracePath,$NativeLogPath,$csv)
+$knownPositionValues = @($ReturnSequence,$ReturnStep,$PostGcSequence,$PostGcStep,$CompletionEntrySequence,$CompletionEntryStep,$CompletionExitSequence,$CompletionExitStep)
+if (@($knownPositionValues | Where-Object { $_ -gt 0 }).Count -gt 0) {
+    if (@($knownPositionValues | Where-Object { $_ -le 0 }).Count -gt 0) {
+        throw 'All eight known TTD marker coordinates must be supplied together.'
+    }
+    $arguments += @($knownPositionValues | ForEach-Object { [string]$_ })
+    Write-Host ("TTD_BOUNDED_REPLAY=return:{0}:{1} completionExit:{2}:{3}" -f $ReturnSequence,$ReturnStep,$CompletionExitSequence,$CompletionExitStep)
+}
 $process = Start-Process -FilePath $exe -ArgumentList $arguments -PassThru -Wait -NoNewWindow -RedirectStandardOutput $stdout -RedirectStandardError $stderr
 if ($process.ExitCode -ne 0) {
     $out = if (Test-Path $stdout) { Get-Content -Raw $stdout } else { '' }

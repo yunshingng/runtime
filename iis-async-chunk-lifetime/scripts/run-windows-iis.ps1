@@ -413,7 +413,19 @@ try {
             throw "Response integrity test failed: $Name. $integrityOutput $integrityError"
         }
         if ($Name -eq 'ttd-stack-post-return-descriptor-poison') {
-            [void]$poisonCaseResults.Add('ttd-stack-post-return-descriptor-poison=NO_CORRUPTION')
+            $guardLog = Join-Path $logs 'iis-lifetime-diagnostics.log'
+            $guardAllocated = if (Test-Path $guardLog) { (Select-String -Path $guardLog -Pattern 'IIS-GUARD-DESCRIPTOR-PAGE-ALLOCATED').Count } else { 0 }
+            $guardProtected = if (Test-Path $guardLog) { (Select-String -Path $guardLog -Pattern 'IIS-GUARD-DESCRIPTOR-PAGE-PROTECTED').Count } else { 0 }
+            $guardEntered = if (Test-Path $guardLog) { (Select-String -Path $guardLog -Pattern 'IIS-GUARD-DESCRIPTOR-PAGE-COMPLETION-ENTERED').Count } else { 0 }
+            $guardUnprotected = if (Test-Path $guardLog) { (Select-String -Path $guardLog -Pattern 'IIS-GUARD-DESCRIPTOR-PAGE-UNPROTECTED').Count } else { 0 }
+            $guardReleased = if (Test-Path $guardLog) { (Select-String -Path $guardLog -Pattern 'IIS-GUARD-DESCRIPTOR-PAGE-RELEASED').Count } else { 0 }
+            if ($guardProtected -gt 0 -and $guardUnprotected -gt 0 -and $guardReleased -gt 0) {
+                [void]$poisonCaseResults.Add('ttd-stack-post-return-descriptor-poison=NO_GUARD_PAGE_FAULT_OBSERVED')
+            } elseif ($guardProtected -gt $guardUnprotected) {
+                [void]$poisonCaseResults.Add('ttd-stack-post-return-descriptor-poison=GUARD_PAGE_REMAINS_PROTECTED_CALLBACK_DID_NOT_COMPLETE')
+            } else {
+                [void]$poisonCaseResults.Add("ttd-stack-post-return-descriptor-poison=INCONCLUSIVE allocated=$guardAllocated protected=$guardProtected completionEntered=$guardEntered unprotected=$guardUnprotected released=$guardReleased")
+            }
         }
         if ($Mode -eq 'poison-segments') {
             $poisonEffectMatch = [regex]::Match($integrityOutput,'(?m)^DESCRIPTOR_POISON_EFFECT=(ALL_Z|PARTIAL_Z|NONE_ORIGINAL_S)\b')
@@ -441,12 +453,12 @@ try {
                 $guardLog = Join-Path $logs 'iis-lifetime-diagnostics.log'
                 $guardProtected = if (Test-Path $guardLog) { (Select-String -Path $guardLog -Pattern 'IIS-GUARD-DESCRIPTOR-PAGE-PROTECTED').Count } else { 0 }
                 $guardUnprotected = if (Test-Path $guardLog) { (Select-String -Path $guardLog -Pattern 'IIS-GUARD-DESCRIPTOR-PAGE-UNPROTECTED').Count } else { 0 }
-                if ($poisonOutput -match '(?m)^RESULT=FAIL\b' -or ($guardProtected -gt $guardUnprotected)) {
-                    [void]$poisonCaseResults.Add('ttd-stack-post-return-descriptor-poison=GUARD_PAGE_FAULT_OR_RESPONSE_FAILURE')
-                    Write-Warning "POST_RETURN_GUARD_PAGE_PROBE_TRIGGERED: protected=$guardProtected unprotected=$guardUnprotected output=$poisonOutput"
+                if ($guardProtected -gt $guardUnprotected) {
+                    [void]$poisonCaseResults.Add('ttd-stack-post-return-descriptor-poison=GUARD_PAGE_REMAINS_PROTECTED_CALLBACK_OR_PROCESS_ABORTED')
+                    Write-Warning "POST_RETURN_GUARD_PAGE_WINDOW_DID_NOT_CLOSE: protected=$guardProtected unprotected=$guardUnprotected output=$poisonOutput"
                 } elseif ($guardProtected -gt 0 -and $guardUnprotected -gt 0) {
-                    [void]$poisonCaseResults.Add('ttd-stack-post-return-descriptor-poison=NO_GUARD_PAGE_FAULT_OBSERVED')
-                    Write-Warning "GUARD_PAGE_PROBE_COMPLETED_WITHOUT_OBSERVED_FAULT: $poisonOutput"
+                    [void]$poisonCaseResults.Add('ttd-stack-post-return-descriptor-poison=NO_GUARD_PAGE_FAULT_OBSERVED_CLIENT_FAILED')
+                    Write-Warning "GUARD_PAGE_WAS_RESTORED_BUT_CLIENT_FAILED: $poisonOutput"
                 } else {
                     [void]$caseFailures.Add("Guard-page probe did not establish a protected pending interval: protected=$guardProtected unprotected=$guardUnprotected output=$poisonOutput $($_.Exception.Message)")
                     Write-Warning $caseFailures[$caseFailures.Count - 1]
@@ -622,6 +634,8 @@ try {
         Where-Object { $_.Id -in @(1000,1001) -and $_.Message -match 'w3wp' }
     $events | Select-Object TimeCreated,Id,ProviderName,Message | Format-List |
         Out-File (Join-Path $evidenceRoot 'w3wp-application-events.txt')
+    $events | ForEach-Object { $_.ToXml() } |
+        Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'w3wp-application-events.xml')
     Get-ChildItem $dumps -Filter '*.dmp' -ErrorAction SilentlyContinue |
         Select-Object Name,Length,LastWriteTime |
         Export-Csv -NoTypeInformation (Join-Path $evidenceRoot 'dumps.csv')
@@ -804,7 +818,8 @@ try {
         stackSamplesBelow128 = $stackSmall.Count
         heapSamplesAtLeast128 = $heapLarge.Count
         descriptorElementSizes = $descriptorSizes
-        pointerReadAfterReturn = $false
+        managedDiagnosticPointerReadAfterReturn = $false
+        guardPageTestEnabled = [bool]$PostReturnStackDescriptorPoison
         heapPending = $heap.Count
         heapArrayCollectedWhilePending = $heapCollected.Count
         w3wpCrashDumps = $dmp.Count

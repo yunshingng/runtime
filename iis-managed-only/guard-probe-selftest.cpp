@@ -19,7 +19,7 @@ T Resolve(HMODULE module, const char* name)
     return proc;
 }
 
-int wmain(int argc, wchar_t** argv)
+int main(int argc, char** argv)
 {
     if (argc != 2)
     {
@@ -27,11 +27,10 @@ int wmain(int argc, wchar_t** argv)
         return 2;
     }
 
-    HMODULE module = LoadLibraryW(argv[1]);
+    HMODULE module = LoadLibraryA(argv[1]);
     if (module == nullptr)
     {
-        printf("SELFTEST=FAIL LoadLibraryW win32=%lu path=", GetLastError());
-        wprintf(L"%ls\n", argv[1]);
+        printf("SELFTEST=FAIL LoadLibraryA win32=%lu path=%s\n", GetLastError(), argv[1]);
         return 3;
     }
 

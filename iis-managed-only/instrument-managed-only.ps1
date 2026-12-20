@@ -135,6 +135,7 @@ $heapReplacement = @'
                         DiagnosticChunkCount = chunkCount;
                         DiagnosticDescriptorSize = sizeof(HTTP_DATA_CHUNK);
                         DiagnosticHeapArray = true;
+                        IisManagedTtdMarkers.MarkHeapDescriptorScopeExit(DiagnosticSequence);
                         Console.Error.WriteLine(
                             $"IIS-GUARD-HEAP-DESCRIPTOR-PAGE-PENDING sequence={DiagnosticSequence} descriptors=0x{unchecked((ulong)DiagnosticDescriptorAddress):X} bytes={descriptorByteCount} chunks={chunkCount}");
                     }
@@ -375,7 +376,7 @@ internal static class IisManagedTtdMarkers
         internal readonly object Gate = new();
         internal bool Protected;
         internal bool CompletionEntered;
-        internal int ManagedReturnPublished;
+        internal int DescriptorLifetimeEnded;
         internal int PreReturnGuardAccessCount;
         internal int GuardAccessCount;
         internal long GuardAccessPc;
@@ -384,6 +385,7 @@ internal static class IisManagedTtdMarkers
         internal int GuardAccessThreadId;
         internal int GuardAccessAfterCompletionEntry;
         internal int GuardAccessAfterPoison;
+        internal int GuardAccessAfterLifetimeEnded;
         internal GCHandle ReplacementPayloadPin;
         internal bool DescriptorPoisonApplied;
         internal int DescriptorPoisonChunks;
@@ -436,7 +438,7 @@ internal static class IisManagedTtdMarkers
             var end = start + (ulong)state.Size;
             if (faultAddress < start || faultAddress >= end) continue;
 
-            if (Volatile.Read(ref state.ManagedReturnPublished) == 1)
+            if (Volatile.Read(ref state.DescriptorLifetimeEnded) == 1)
             {
                 if (Interlocked.CompareExchange(ref state.GuardAccessCount, 1, 0) == 0)
                 {
@@ -446,6 +448,7 @@ internal static class IisManagedTtdMarkers
                     Volatile.Write(ref state.GuardAccessThreadId, unchecked((int)GetCurrentThreadId()));
                     Volatile.Write(ref state.GuardAccessAfterCompletionEntry, state.CompletionEntered ? 1 : 0);
                     Volatile.Write(ref state.GuardAccessAfterPoison, Volatile.Read(ref state.DescriptorPoisonApplied) ? 1 : 0);
+                    Volatile.Write(ref state.GuardAccessAfterLifetimeEnded, Volatile.Read(ref state.DescriptorLifetimeEnded));
                 }
             }
             else
@@ -599,6 +602,33 @@ internal static class IisManagedTtdMarkers
         }
     }
 
+    internal static void MarkHeapDescriptorScopeExit(int sequence)
+    {
+        if (!GuardPages.TryGetValue(sequence, out var state)) return;
+        lock (state.Gate)
+        {
+            if (!GuardPages.TryGetValue(sequence, out var activeState) ||
+                !System.Object.ReferenceEquals(activeState, state))
+            {
+                return;
+            }
+
+            // In the production heap branch, the fixed block ends immediately after
+            // WriteSequence returns. Record that earlier lifetime boundary rather than
+            // waiting for the containing InvokeOperation method to return.
+            Volatile.Write(ref state.DescriptorLifetimeEnded, 1);
+            if (!VirtualProtect(state.Address, state.Size, PageReadWrite | PageGuard, out _))
+            {
+                var error = Marshal.GetLastWin32Error();
+                Log($"IIS-GUARD-DESCRIPTOR-PAGE-HEAP-SCOPE-PROTECT-FAILED sequence={sequence} address={Hex(state.Address)} win32={error}");
+                throw new System.ComponentModel.Win32Exception(error, "VirtualProtect(PAGE_GUARD) after heap fixed-scope exit failed.");
+            }
+
+            state.Protected = true;
+            Log($"IIS-GUARD-DESCRIPTOR-PAGE-HEAP-SCOPE-EXIT sequence={sequence} address={Hex(state.Address)} stage=after-fixed-scope-exit");
+        }
+    }
+
     internal static void ProtectGuardPageAfterReturn(int sequence)
     {
         if (!GuardPages.TryGetValue(sequence, out var state)) return;
@@ -618,7 +648,7 @@ internal static class IisManagedTtdMarkers
             // earlier guard access happened between the native API return and this
             // point, that one is counted separately and this re-arm catches the first
             // access after the stackalloc/fixed scope has actually ended.
-            Volatile.Write(ref state.ManagedReturnPublished, 1);
+            Volatile.Write(ref state.DescriptorLifetimeEnded, 1);
             if (!VirtualProtect(state.Address, state.Size, PageReadWrite | PageGuard, out _))
             {
                 var error = Marshal.GetLastWin32Error();
@@ -701,6 +731,7 @@ internal static class IisManagedTtdMarkers
                 Interlocked.Exchange(ref state.GuardAccessPc, 0);
                 Interlocked.Exchange(ref state.GuardAccessAddress, 0);
                 Volatile.Write(ref state.GuardAccessAfterPoison, 0);
+                Volatile.Write(ref state.GuardAccessAfterLifetimeEnded, 0);
                 if (!VirtualProtect(state.Address, state.Size, PageReadWrite | PageGuard, out _))
                 {
                     state.Protected = false;
@@ -751,7 +782,7 @@ internal static class IisManagedTtdMarkers
             {
                 var kind = state.GuardAccessKind == 0 ? "READ" : state.GuardAccessKind == 1 ? "WRITE" : state.GuardAccessKind == 8 ? "EXECUTE" : "OTHER";
                 var module = ModuleNameForAddress((nint)state.GuardAccessPc).Replace(' ', '_');
-            Log($"IIS-GUARD-DESCRIPTOR-PAGE-ACCESS sequence={sequence} kind={kind} address={Hex((nint)state.GuardAccessAddress)} pc={Hex((nint)state.GuardAccessPc)} module={module} threadId={state.GuardAccessThreadId} completionEntered={state.GuardAccessAfterCompletionEntry == 1} descriptorPoisonApplied={state.GuardAccessAfterPoison == 1} stage=after-InvokeOperation-return-before-completion-exit");
+            Log($"IIS-GUARD-DESCRIPTOR-PAGE-ACCESS sequence={sequence} kind={kind} address={Hex((nint)state.GuardAccessAddress)} pc={Hex((nint)state.GuardAccessPc)} module={module} threadId={state.GuardAccessThreadId} completionEntered={state.GuardAccessAfterCompletionEntry == 1} descriptorLifetimeEnded={state.GuardAccessAfterLifetimeEnded == 1} descriptorPoisonApplied={state.GuardAccessAfterPoison == 1} stage=after-descriptor-lifetime-end-before-completion-exit");
             }
             Log($"IIS-GUARD-DESCRIPTOR-PAGE-ACCESS-SUMMARY sequence={sequence} count={state.GuardAccessCount} preReturnCount={state.PreReturnGuardAccessCount} descriptorPoisonApplied={state.DescriptorPoisonApplied} poisonedChunks={state.DescriptorPoisonChunks} poisonedBytes={state.DescriptorPoisonBytes}");
             if (state.ReplacementPayloadPin.IsAllocated)

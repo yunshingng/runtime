@@ -381,6 +381,7 @@ internal static class IisManagedTtdMarkers
         internal int GuardAccessKind;
         internal int GuardAccessThreadId;
         internal int GuardAccessAfterCompletionEntry;
+        internal int GuardAccessAfterPoison;
         internal GCHandle ReplacementPayloadPin;
         internal bool DescriptorPoisonApplied;
         internal int DescriptorPoisonChunks;
@@ -442,6 +443,7 @@ internal static class IisManagedTtdMarkers
                     Volatile.Write(ref state.GuardAccessKind, accessKind);
                     Volatile.Write(ref state.GuardAccessThreadId, unchecked((int)GetCurrentThreadId()));
                     Volatile.Write(ref state.GuardAccessAfterCompletionEntry, state.CompletionEntered ? 1 : 0);
+                    Volatile.Write(ref state.GuardAccessAfterPoison, Volatile.Read(ref state.DescriptorPoisonApplied) ? 1 : 0);
                 }
             }
             else
@@ -691,6 +693,12 @@ internal static class IisManagedTtdMarkers
             }
             finally
             {
+                // The next guard event must be a post-poison access, not an earlier
+                // access that happened before we replaced the descriptor payloads.
+                Interlocked.Exchange(ref state.GuardAccessCount, 0);
+                Interlocked.Exchange(ref state.GuardAccessPc, 0);
+                Interlocked.Exchange(ref state.GuardAccessAddress, 0);
+                Volatile.Write(ref state.GuardAccessAfterPoison, 0);
                 if (!VirtualProtect(state.Address, state.Size, PageReadWrite | PageGuard, out _))
                 {
                     state.Protected = false;
@@ -699,7 +707,7 @@ internal static class IisManagedTtdMarkers
                 state.Protected = true;
             }
 
-            Log($"IIS-GUARD-DESCRIPTOR-POISON sequence={sequence} chunks={state.DescriptorPoisonChunks} bytes={state.DescriptorPoisonBytes} pattern=0x5A stage=after-InvokeOperation-return");
+            Log($"IIS-GUARD-DESCRIPTOR-POISON sequence={sequence} chunks={state.DescriptorPoisonChunks} bytes={state.DescriptorPoisonBytes} pattern=0x5A stage=after-InvokeOperation-return descriptorPoisonApplied=true");
         }
     }
 
@@ -741,7 +749,7 @@ internal static class IisManagedTtdMarkers
             {
                 var kind = state.GuardAccessKind == 0 ? "READ" : state.GuardAccessKind == 1 ? "WRITE" : state.GuardAccessKind == 8 ? "EXECUTE" : "OTHER";
                 var module = ModuleNameForAddress((nint)state.GuardAccessPc).Replace(' ', '_');
-            Log($"IIS-GUARD-DESCRIPTOR-PAGE-ACCESS sequence={sequence} kind={kind} address={Hex((nint)state.GuardAccessAddress)} pc={Hex((nint)state.GuardAccessPc)} module={module} threadId={state.GuardAccessThreadId} completionEntered={state.GuardAccessAfterCompletionEntry == 1} stage=after-InvokeOperation-return-before-completion-exit");
+            Log($"IIS-GUARD-DESCRIPTOR-PAGE-ACCESS sequence={sequence} kind={kind} address={Hex((nint)state.GuardAccessAddress)} pc={Hex((nint)state.GuardAccessPc)} module={module} threadId={state.GuardAccessThreadId} completionEntered={state.GuardAccessAfterCompletionEntry == 1} descriptorPoisonApplied={state.GuardAccessAfterPoison == 1} stage=after-InvokeOperation-return-before-completion-exit");
             }
             Log($"IIS-GUARD-DESCRIPTOR-PAGE-ACCESS-SUMMARY sequence={sequence} count={state.GuardAccessCount} preReturnCount={state.PreReturnGuardAccessCount} descriptorPoisonApplied={state.DescriptorPoisonApplied} poisonedChunks={state.DescriptorPoisonChunks} poisonedBytes={state.DescriptorPoisonBytes}");
             if (state.ReplacementPayloadPin.IsAllocated)

@@ -570,7 +570,7 @@ internal static class IisManagedTtdMarkers
         for (var pageIndex = 0; pageIndex < expectedPages; pageIndex++)
         {
             var address = (byte*)state.Address + (pageIndex * pageSize);
-            var observedByte = *((volatile byte*)address);
+            var observedByte = System.Threading.Volatile.Read(ref address[0]);
             GC.KeepAlive(observedByte);
         }
 

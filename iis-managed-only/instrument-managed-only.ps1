@@ -59,7 +59,8 @@ $stackAnchor = @'
 $stackAnchor = & $normalize $stackAnchor
 if (([regex]::Matches($base,[regex]::Escape($stackAnchor.TrimEnd()))).Count -ne 1) { throw 'Expected one stack descriptor allocation.' }
 $stackReplacement = @'
-            var guardPageMode = System.IO.File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-guard-page-descriptors");
+            var guardPageMode = System.IO.File.Exists(System.IO.Path.Combine(AppContext.BaseDirectory, "enable-guard-page-descriptors"));
+            Console.Error.WriteLine($"IIS-GUARD-MARKER-CHECK kind=stack path={AppContext.BaseDirectory} exists={guardPageMode}");
             if (guardPageMode)
             {
                 var descriptorByteCount = checked(chunkCount * sizeof(HTTP_DATA_CHUNK));
@@ -120,7 +121,8 @@ $heapAnchor = @'
 $heapAnchor = & $normalize $heapAnchor
 if (([regex]::Matches($base,[regex]::Escape($heapAnchor.TrimEnd()))).Count -ne 1) { throw 'Expected one heap descriptor allocation.' }
 $heapReplacement = @'
-            var guardPageHeapMode = System.IO.File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-guard-page-heap-descriptors");
+            var guardPageHeapMode = System.IO.File.Exists(System.IO.Path.Combine(AppContext.BaseDirectory, "enable-guard-page-heap-descriptors"));
+            Console.Error.WriteLine($"IIS-GUARD-MARKER-CHECK kind=heap path={AppContext.BaseDirectory} exists={guardPageHeapMode}");
             if (guardPageHeapMode)
             {
                 var descriptorByteCount = checked(chunkCount * sizeof(HTTP_DATA_CHUNK));
@@ -686,7 +688,7 @@ internal static class IisManagedTtdMarkers
 
     internal static unsafe void PoisonGuardPageDescriptors(int sequence, AsyncWriteOperationBase operation)
     {
-        if (!File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-guard-page-descriptor-poison")) return;
+        if (!File.Exists(System.IO.Path.Combine(AppContext.BaseDirectory, "enable-guard-page-descriptor-poison"))) return;
         if (!GuardPages.TryGetValue(sequence, out var state)) return;
 
         lock (state.Gate)

@@ -334,22 +334,54 @@ internal static class IisManagedTtdMarkers
     private const uint MemRelease = 0x8000;
     private const uint PageReadWrite = 0x04;
     private const uint PageGuard = 0x100;
-    private const uint StatusGuardPageViolation = 0x80000001;
     private const uint GetModuleHandleExFlagUnchangedRefCount = 0x2;
     private const uint GetModuleHandleExFlagFromAddress = 0x4;
-    private const int ExceptionContinueSearch = 0;
-    private const int ExceptionContinueExecution = -1;
 
-    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
-    private delegate int VectoredExceptionHandler(nint exceptionPointers);
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeGuardEvent
+    {
+        public int Count;
+        public int AccessKind;
+        public uint ThreadId;
+        public uint Reserved;
+        public nuint FaultAddress;
+        public nuint InstructionPointer;
+        public int CompletionEntered;
+        public int LifetimeEnded;
+        public int PoisonApplied;
+        public int Reserved2;
+    }
 
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern nint AddVectoredExceptionHandler(uint first, VectoredExceptionHandler handler);
+    [DllImport("IisGuardProbe.dll", EntryPoint = "GuardProbeInstall", CallingConvention = CallingConvention.StdCall, ExactSpelling = true)]
+    private static extern int GuardProbeInstall();
 
-    private static readonly VectoredExceptionHandler GuardPageExceptionHandlerDelegate = HandleGuardPageException;
-    private static readonly object GuardPageHandlerGate = new();
-    private static nint _guardPageExceptionHandler;
-    private static readonly GuardPageState?[] GuardPageSlots = new GuardPageState?[4097];
+    [DllImport("IisGuardProbe.dll", EntryPoint = "GuardProbeRegister", CallingConvention = CallingConvention.StdCall, ExactSpelling = true)]
+    private static extern int GuardProbeRegister(int sequence, nint address, nuint size);
+
+    [DllImport("IisGuardProbe.dll", EntryPoint = "GuardProbeSetLifetimeEnded", CallingConvention = CallingConvention.StdCall, ExactSpelling = true)]
+    private static extern int GuardProbeSetLifetimeEnded(int sequence, int value);
+
+    [DllImport("IisGuardProbe.dll", EntryPoint = "GuardProbeSetPoisonApplied", CallingConvention = CallingConvention.StdCall, ExactSpelling = true)]
+    private static extern int GuardProbeSetPoisonApplied(int sequence, int value);
+
+    [DllImport("IisGuardProbe.dll", EntryPoint = "GuardProbeSetCompletionEntered", CallingConvention = CallingConvention.StdCall, ExactSpelling = true)]
+    private static extern int GuardProbeSetCompletionEntered(int sequence, int value);
+
+    [DllImport("IisGuardProbe.dll", EntryPoint = "GuardProbeSetSelfTestActive", CallingConvention = CallingConvention.StdCall, ExactSpelling = true)]
+    private static extern int GuardProbeSetSelfTestActive(int sequence, int value);
+
+    [DllImport("IisGuardProbe.dll", EntryPoint = "GuardProbeGetSelfTestCount", CallingConvention = CallingConvention.StdCall, ExactSpelling = true)]
+    private static extern int GuardProbeGetSelfTestCount(int sequence);
+
+    [DllImport("IisGuardProbe.dll", EntryPoint = "GuardProbeGetPreReturnCount", CallingConvention = CallingConvention.StdCall, ExactSpelling = true)]
+    private static extern int GuardProbeGetPreReturnCount(int sequence);
+
+    [DllImport("IisGuardProbe.dll", EntryPoint = "GuardProbeGetEvent", CallingConvention = CallingConvention.StdCall, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GuardProbeGetEvent(int sequence, int phase, out NativeGuardEvent destination);
+
+    [DllImport("IisGuardProbe.dll", EntryPoint = "GuardProbeUnregister", CallingConvention = CallingConvention.StdCall, ExactSpelling = true)]
+    private static extern int GuardProbeUnregister(int sequence);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern nint VirtualAlloc(nint address, nuint size, uint allocationType, uint protect);
@@ -362,16 +394,6 @@ internal static class IisManagedTtdMarkers
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool VirtualFree(nint address, nuint size, uint freeType);
 
-    [DllImport("kernel32.dll", EntryPoint = "GetModuleHandleExW", ExactSpelling = true, SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool GetModuleHandleExW(uint flags, nint address, out nint moduleHandle);
-
-    [DllImport("kernel32.dll", EntryPoint = "GetModuleFileNameW", ExactSpelling = true, SetLastError = true)]
-    private static extern unsafe uint GetModuleFileNameW(nint moduleHandle, char* fileName, uint size);
-
-    [DllImport("kernel32.dll", ExactSpelling = true)]
-    private static extern uint GetCurrentThreadId();
-
     private sealed class GuardPageState
     {
         internal readonly nint Address;
@@ -380,22 +402,6 @@ internal static class IisManagedTtdMarkers
         internal bool Protected;
         internal bool CompletionEntered;
         internal int DescriptorLifetimeEnded;
-        internal int PreReturnGuardAccessCount;
-        internal int GuardAccessCount;
-        internal long GuardAccessPc;
-        internal long GuardAccessAddress;
-        internal int GuardAccessKind;
-        internal int GuardAccessThreadId;
-        internal int GuardAccessAfterCompletionEntry;
-        internal int GuardAccessAfterPoison;
-        internal int GuardAccessAfterLifetimeEnded;
-        internal int PrePoisonGuardAccessCount;
-        internal long PrePoisonGuardAccessPc;
-        internal long PrePoisonGuardAccessAddress;
-        internal int PrePoisonGuardAccessKind;
-        internal int PrePoisonGuardAccessThreadId;
-        internal int PrePoisonGuardAccessAfterCompletionEntry;
-        internal int PrePoisonGuardAccessAfterLifetimeEnded;
         internal GCHandle ReplacementPayloadPin;
         internal bool DescriptorPoisonApplied;
         internal int DescriptorPoisonChunks;
@@ -412,66 +418,12 @@ internal static class IisManagedTtdMarkers
 
     private static void EnsureGuardPageExceptionHandler()
     {
-        lock (GuardPageHandlerGate)
+        // The VEH itself is implemented in native C++; it never calls into the CLR
+        // during Windows exception dispatch. This is intentionally not a managed delegate.
+        if (GuardProbeInstall() == 0)
         {
-            if (_guardPageExceptionHandler != 0) return;
-            var handle = AddVectoredExceptionHandler(1, GuardPageExceptionHandlerDelegate);
-            if (handle == 0)
-            {
-                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "AddVectoredExceptionHandler failed.");
-            }
-            _guardPageExceptionHandler = handle;
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "Native GuardProbeInstall failed.");
         }
-    }
-
-    private static unsafe int HandleGuardPageException(nint exceptionPointers)
-    {
-        if (exceptionPointers == 0) return ExceptionContinueSearch;
-        var pointers = (nint*)exceptionPointers;
-        var record = (byte*)pointers[0];
-        if (record == null || *(uint*)record != StatusGuardPageViolation) return ExceptionContinueSearch;
-
-        // x64 EXCEPTION_RECORD: ExceptionAddress at +16, NumberParameters at +24,
-        // ExceptionInformation[0..1] at +32 (access kind, faulting virtual address).
-        var exceptionAddress = *(nint*)(record + 16);
-        var parameterCount = *(uint*)(record + 24);
-        if (parameterCount < 2) return ExceptionContinueSearch;
-        var information = (ulong*)(record + 32);
-        var accessKind = (int)information[0]; // 0=read, 1=write, 8=execute
-        var faultAddress = information[1];
-
-        for (var i = 1; i < GuardPageSlots.Length; i++)
-        {
-            var state = Volatile.Read(ref GuardPageSlots[i]);
-            if (state is null) continue;
-            var start = unchecked((ulong)state.Address);
-            var end = start + (ulong)state.Size;
-            if (faultAddress < start || faultAddress >= end) continue;
-
-            if (Volatile.Read(ref state.DescriptorLifetimeEnded) == 1)
-            {
-                if (Interlocked.CompareExchange(ref state.GuardAccessCount, 1, 0) == 0)
-                {
-                    Interlocked.Exchange(ref state.GuardAccessPc, exceptionAddress.ToInt64());
-                    Interlocked.Exchange(ref state.GuardAccessAddress, unchecked((long)faultAddress));
-                    Volatile.Write(ref state.GuardAccessKind, accessKind);
-                    Volatile.Write(ref state.GuardAccessThreadId, unchecked((int)GetCurrentThreadId()));
-                    Volatile.Write(ref state.GuardAccessAfterCompletionEntry, state.CompletionEntered ? 1 : 0);
-                    Volatile.Write(ref state.GuardAccessAfterPoison, Volatile.Read(ref state.DescriptorPoisonApplied) ? 1 : 0);
-                    Volatile.Write(ref state.GuardAccessAfterLifetimeEnded, Volatile.Read(ref state.DescriptorLifetimeEnded));
-                }
-            }
-            else
-            {
-                Interlocked.Increment(ref state.PreReturnGuardAccessCount);
-            }
-
-            // Windows has already cleared PAGE_GUARD for this one-shot exception.
-            // Continue the faulting instruction after recording its first access.
-            return ExceptionContinueExecution;
-        }
-
-        return ExceptionContinueSearch;
     }
 
     private static unsafe string ModuleNameForAddress(nint address)
@@ -566,28 +518,38 @@ internal static class IisManagedTtdMarkers
         }
         state.Protected = true;
 
-        var expectedPages = checked((int)(state.Size / (nuint)pageSize));
-        for (var pageIndex = 0; pageIndex < expectedPages; pageIndex++)
+        if (GuardProbeSetSelfTestActive(sequence, 1) == 0)
         {
-            var address = (byte*)state.Address + (pageIndex * pageSize);
-            var observedByte = System.Threading.Volatile.Read(ref address[0]);
-            GC.KeepAlive(observedByte);
+            throw new InvalidOperationException($"Could not enable native guard self-test for sequence {sequence}.");
         }
 
-        var observedFaults = Interlocked.Exchange(ref state.PreReturnGuardAccessCount, 0);
+        var expectedPages = checked((int)(state.Size / (nuint)pageSize));
+        try
+        {
+            for (var pageIndex = 0; pageIndex < expectedPages; pageIndex++)
+            {
+                var address = (byte*)state.Address + (pageIndex * pageSize);
+                var observedByte = System.Threading.Volatile.Read(ref address[0]);
+                GC.KeepAlive(observedByte);
+            }
+        }
+        finally
+        {
+            GuardProbeSetSelfTestActive(sequence, 0);
+        }
+
+        var observedFaults = GuardProbeGetSelfTestCount(sequence);
         if (observedFaults < expectedPages)
         {
-            throw new InvalidOperationException($"PAGE_GUARD self-test failed for sequence {sequence}: expected {expectedPages} guard faults, observed {observedFaults}.");
+            throw new InvalidOperationException($"Native PAGE_GUARD self-test failed for sequence {sequence}: expected {expectedPages} guard faults, observed {observedFaults}.");
         }
 
-        // Each self-test read consumes that page's one-shot guard. Re-arm all pages
-        // before any descriptor is populated or passed to IIS.
         if (!VirtualProtect(state.Address, state.Size, PageReadWrite | PageGuard, out _))
         {
             throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "VirtualProtect after PAGE_GUARD self-test failed.");
         }
         state.Protected = true;
-        Log($"IIS-GUARD-DESCRIPTOR-PAGE-SELFTEST sequence={sequence} expectedPages={expectedPages} observedFaults={observedFaults} result=PASS");
+        Log($"IIS-GUARD-DESCRIPTOR-PAGE-SELFTEST sequence={sequence} expectedPages={expectedPages} observedFaults={observedFaults} handler=native result=PASS");
     }
 
     internal static nint AllocateGuardPage(int sequence, int descriptorBytes)
@@ -616,7 +578,12 @@ internal static class IisManagedTtdMarkers
             throw new System.InvalidOperationException($"Guard-page sequence {sequence} already exists.");
         }
 
-        Volatile.Write(ref GuardPageSlots[sequence], state);
+        if (GuardProbeRegister(sequence, address, (nuint)allocationBytes) == 0)
+        {
+            GuardPages.TryRemove(sequence, out _);
+            VirtualFree(address, 0, MemRelease);
+            throw new InvalidOperationException($"Native GuardProbeRegister failed for sequence {sequence}.");
+        }
         VerifyGuardPageExceptionHandler(sequence, state, pageSize);
         Log($"IIS-GUARD-DESCRIPTOR-PAGE-ALLOCATED sequence={sequence} address={Hex(address)} allocationBytes={allocationBytes} pageBytes={pageSize} descriptorBytes={descriptorBytes}");
         return address;
@@ -660,6 +627,7 @@ internal static class IisManagedTtdMarkers
             // WriteSequence returns. Record that earlier lifetime boundary rather than
             // waiting for the containing InvokeOperation method to return.
             Volatile.Write(ref state.DescriptorLifetimeEnded, 1);
+            if (GuardProbeSetLifetimeEnded(sequence, 1) == 0) throw new InvalidOperationException($"Native lifetime marker failed for sequence {sequence}.");
             if (!VirtualProtect(state.Address, state.Size, PageReadWrite | PageGuard, out _))
             {
                 var error = Marshal.GetLastWin32Error();
@@ -692,6 +660,7 @@ internal static class IisManagedTtdMarkers
             // point, that one is counted separately and this re-arm catches the first
             // access after the stackalloc/fixed scope has actually ended.
             Volatile.Write(ref state.DescriptorLifetimeEnded, 1);
+            if (GuardProbeSetLifetimeEnded(sequence, 1) == 0) throw new InvalidOperationException($"Native lifetime marker failed for sequence {sequence}.");
             if (!VirtualProtect(state.Address, state.Size, PageReadWrite | PageGuard, out _))
             {
                 var error = Marshal.GetLastWin32Error();
@@ -760,6 +729,7 @@ internal static class IisManagedTtdMarkers
                 state.DescriptorPoisonApplied = true;
                 state.DescriptorPoisonChunks = lengths.Length;
                 state.DescriptorPoisonBytes = checked((int)totalBytes);
+                if (GuardProbeSetPoisonApplied(sequence, 1) == 0) throw new InvalidOperationException($"Native poison marker failed for sequence {sequence}.");
             }
             catch
             {
@@ -804,6 +774,7 @@ internal static class IisManagedTtdMarkers
         lock (state.Gate)
         {
             state.CompletionEntered = true;
+            if (GuardProbeSetCompletionEntered(sequence, 1) == 0) throw new InvalidOperationException($"Native completion marker failed for sequence {sequence}.");
             Log($"IIS-GUARD-DESCRIPTOR-PAGE-COMPLETION-ENTERED sequence={sequence} protected={state.Protected.ToString().ToLowerInvariant()}");
         }
     }
@@ -828,28 +799,47 @@ internal static class IisManagedTtdMarkers
                 state.Protected = false;
             }
 
-            if (state.PreReturnGuardAccessCount > 0)
+            var selfTestCount = GuardProbeGetSelfTestCount(sequence);
+            var preReturnCount = GuardProbeGetPreReturnCount(sequence);
+            var preEvent = default(NativeGuardEvent);
+            var postEvent = default(NativeGuardEvent);
+            if (!GuardProbeGetEvent(sequence, 0, out preEvent))
             {
-                Log($"IIS-GUARD-DESCRIPTOR-PAGE-PRE-RETURN-ACCESS-SUMMARY sequence={sequence} count={state.PreReturnGuardAccessCount} stage=after-WriteEntityChunks-return-before-InvokeOperation-return");
+                Log($"IIS-GUARD-DESCRIPTOR-PAGE-NATIVE-EVENT-ERROR sequence={sequence} phase=PRE_POISON");
             }
-            if (state.PrePoisonGuardAccessCount > 0)
+            if (!GuardProbeGetEvent(sequence, 1, out postEvent))
             {
-                var kind = state.PrePoisonGuardAccessKind == 0 ? "READ" : state.PrePoisonGuardAccessKind == 1 ? "WRITE" : state.PrePoisonGuardAccessKind == 8 ? "EXECUTE" : "OTHER";
-                var module = ModuleNameForAddress((nint)state.PrePoisonGuardAccessPc).Replace(' ', '_');
-                Log($"IIS-GUARD-DESCRIPTOR-PAGE-ACCESS sequence={sequence} kind={kind} address={Hex((nint)state.PrePoisonGuardAccessAddress)} pc={Hex((nint)state.PrePoisonGuardAccessPc)} module={module} threadId={state.PrePoisonGuardAccessThreadId} completionEntered={state.PrePoisonGuardAccessAfterCompletionEntry == 1} descriptorLifetimeEnded={state.PrePoisonGuardAccessAfterLifetimeEnded == 1} descriptorPoisonApplied=false phase=PRE_POISON stage=after-descriptor-lifetime-end-before-descriptor-poison");
+                Log($"IIS-GUARD-DESCRIPTOR-PAGE-NATIVE-EVENT-ERROR sequence={sequence} phase=POST_POISON");
             }
-            if (state.GuardAccessCount > 0)
+
+            if (preEvent.Count > 0)
             {
-                var kind = state.GuardAccessKind == 0 ? "READ" : state.GuardAccessKind == 1 ? "WRITE" : state.GuardAccessKind == 8 ? "EXECUTE" : "OTHER";
-                var module = ModuleNameForAddress((nint)state.GuardAccessPc).Replace(' ', '_');
-                Log($"IIS-GUARD-DESCRIPTOR-PAGE-ACCESS sequence={sequence} kind={kind} address={Hex((nint)state.GuardAccessAddress)} pc={Hex((nint)state.GuardAccessPc)} module={module} threadId={state.GuardAccessThreadId} completionEntered={state.GuardAccessAfterCompletionEntry == 1} descriptorLifetimeEnded={state.GuardAccessAfterLifetimeEnded == 1} descriptorPoisonApplied={state.GuardAccessAfterPoison == 1} phase=POST_POISON stage=after-descriptor-poison-before-completion-exit");
+                var kind = preEvent.AccessKind == 0 ? "READ" : preEvent.AccessKind == 1 ? "WRITE" : preEvent.AccessKind == 8 ? "EXECUTE" : "OTHER";
+                var pc = unchecked((nint)preEvent.InstructionPointer);
+                var address = unchecked((nint)preEvent.FaultAddress);
+                var module = ModuleNameForAddress(pc).Replace(' ', '_');
+                Log($"IIS-GUARD-DESCRIPTOR-PAGE-ACCESS sequence={sequence} kind={kind} address={Hex(address)} pc={Hex(pc)} module={module} threadId={preEvent.ThreadId} completionEntered={preEvent.CompletionEntered == 1} descriptorLifetimeEnded={preEvent.LifetimeEnded == 1} descriptorPoisonApplied=false phase=PRE_POISON handler=native");
             }
-            Log($"IIS-GUARD-DESCRIPTOR-PAGE-ACCESS-SUMMARY sequence={sequence} count={state.GuardAccessCount} preReturnCount={state.PreReturnGuardAccessCount} descriptorPoisonApplied={state.DescriptorPoisonApplied} poisonedChunks={state.DescriptorPoisonChunks} poisonedBytes={state.DescriptorPoisonBytes}");
+            if (postEvent.Count > 0)
+            {
+                var kind = postEvent.AccessKind == 0 ? "READ" : postEvent.AccessKind == 1 ? "WRITE" : postEvent.AccessKind == 8 ? "EXECUTE" : "OTHER";
+                var pc = unchecked((nint)postEvent.InstructionPointer);
+                var address = unchecked((nint)postEvent.FaultAddress);
+                var module = ModuleNameForAddress(pc).Replace(' ', '_');
+                Log($"IIS-GUARD-DESCRIPTOR-PAGE-ACCESS sequence={sequence} kind={kind} address={Hex(address)} pc={Hex(pc)} module={module} threadId={postEvent.ThreadId} completionEntered={postEvent.CompletionEntered == 1} descriptorLifetimeEnded={postEvent.LifetimeEnded == 1} descriptorPoisonApplied={postEvent.PoisonApplied == 1} phase=POST_POISON handler=native");
+            }
+
+            Log($"IIS-GUARD-DESCRIPTOR-PAGE-ACCESS-SUMMARY sequence={sequence} count={preEvent.Count + postEvent.Count} selfTestCount={selfTestCount} preReturnCount={preReturnCount} descriptorPoisonApplied={state.DescriptorPoisonApplied} poisonedChunks={state.DescriptorPoisonChunks} poisonedBytes={state.DescriptorPoisonBytes} handler=native");
+
             if (state.ReplacementPayloadPin.IsAllocated)
             {
                 state.ReplacementPayloadPin.Free();
             }
-            Volatile.Write(ref GuardPageSlots[sequence], null);
+
+            if (GuardProbeUnregister(sequence) == 0)
+            {
+                Log($"IIS-GUARD-DESCRIPTOR-PAGE-NATIVE-UNREGISTER-FAILED sequence={sequence}");
+            }
 
             var released = VirtualFree(state.Address, 0, MemRelease);
             Log($"IIS-GUARD-DESCRIPTOR-PAGE-RELEASED sequence={sequence} reason={reason} success={released.ToString().ToLowerInvariant()}");

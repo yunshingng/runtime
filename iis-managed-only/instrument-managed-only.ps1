@@ -122,7 +122,7 @@ $heapAnchor = @'
 $heapAnchor = & $normalize $heapAnchor
 if (([regex]::Matches($base,[regex]::Escape($heapAnchor.TrimEnd()))).Count -ne 1) { throw 'Expected one heap descriptor allocation.' }
 $heapReplacement = @'
-            var guardPageHeapMode = System.IO.File.Exists(System.IO.Path.Combine(AppContext.BaseDirectory, "enable-guard-page-heap-descriptors"));
+            var guardPageHeapMode = System.IO.File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-guard-page-heap-descriptors");
             Console.Error.WriteLine($"IIS-GUARD-MARKER-CHECK kind=heap path={AppContext.BaseDirectory} exists={guardPageHeapMode}");
             if (guardPageHeapMode)
             {

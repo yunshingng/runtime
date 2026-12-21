@@ -93,6 +93,9 @@ $stackReplacement = @'
             }
             else
             {
+                // Allocate the sequence before WriteChunks so immediate post-return
+                // poisoning can be correlated with the completion-entry marker.
+                DiagnosticSequence = IisManagedTtdMarkers.AllocateSequence();
                 var chunks = stackalloc HTTP_DATA_CHUNK[chunkCount];
                 hr = WriteSequence(_requestHandler, chunkCount, _buffer, chunks, out completionExpected);
                 if (completionExpected)
@@ -183,13 +186,32 @@ $heapReplacement = @'
                 // GC could otherwise move it before we touch its exact former address.
                 if (completionExpected && poisonHeapDescriptors)
                 {
-                    var descriptorByteCount = checked(chunkCount * sizeof(HTTP_DATA_CHUNK));
-                    new Span<byte>((void*)DiagnosticDescriptorAddress, descriptorByteCount).Fill(0xA5);
-                    DiagnosticPoisonApplied = true;
-                    Console.Error.WriteLine(
-                        "IIS-POST-RETURN-HEAP-DESCRIPTOR-OVERWRITE sequence=" + DiagnosticSequence +
-                        " descriptors=0x" + unchecked((ulong)DiagnosticDescriptorAddress).ToString("X") +
-                        " bytes=" + descriptorByteCount + " stage=immediately-after-fixed-scope-exit pattern=0xA5");
+                    var sequence = DiagnosticSequence;
+                    var completionAlreadyEntered = sequence > 0 &&
+                        System.Threading.Volatile.Read(ref IisManagedTtdMarkers.CompletionEntryMarkers[sequence]) == sequence;
+                    if (!completionAlreadyEntered)
+                    {
+                        var chunksAfterFixed = (HTTP_DATA_CHUNK*)DiagnosticDescriptorAddress;
+                        var replacementBuffer = (void*)IisManagedTtdMarkers.ReplacementPayloadAddress;
+                        for (var index = 0; index < chunkCount; index++)
+                        {
+                            // Preserve type and length; replace only pBuffer with a valid,
+                            // pinned 16 MiB Z buffer. If the async consumer later reads the
+                            // expired descriptor, the response body becomes observable Z data.
+                            chunksAfterFixed[index].Anonymous.FromMemory.pBuffer = replacementBuffer;
+                        }
+                        DiagnosticPoisonApplied = true;
+                        Console.Error.WriteLine(
+                            "IIS-POST-RETURN-HEAP-DESCRIPTOR-REPLACED sequence=" + sequence +
+                            " descriptors=0x" + unchecked((ulong)DiagnosticDescriptorAddress).ToString("X") +
+                            " chunks=" + chunkCount + " replacement=Z stage=immediately-after-fixed-scope-exit");
+                    }
+                    else
+                    {
+                        Console.Error.WriteLine(
+                            "IIS-POST-RETURN-HEAP-DESCRIPTOR-REPLACE-SKIPPED sequence=" + sequence +
+                            " reason=completion-already-entered");
+                    }
                 }
                 // Mark the exact production fixed-scope boundary after the immediate poison.
                 if (completionExpected)
@@ -247,6 +269,9 @@ $base = $base.Replace($returnAnchor,$returnReplacement.TrimEnd())
 [IO.File]::WriteAllText($basePath,$base,[Text.UTF8Encoding]::new($false))
 
 $operation = [IO.File]::ReadAllText($operationPath).Replace($crlf,$lf)
+$usingAnchor = 'using Microsoft.AspNetCore.Connections;'
+if (([regex]::Matches($operation,[regex]::Escape($usingAnchor))).Count -ne 1) { throw 'Expected AsyncIOOperation using anchor.' }
+$operation = $operation.Replace($usingAnchor,$usingAnchor + $lf + 'using Windows.Win32.Networking.HttpServer;')
 $invokeSignature = 'public AsyncContinuation? Invoke()'
 if (([regex]::Matches($operation,[regex]::Escape($invokeSignature))).Count -ne 1) { throw 'Expected one AsyncIOOperation.Invoke signature.' }
 $operation = $operation.Replace($invokeSignature,'public unsafe AsyncContinuation? Invoke()')
@@ -288,12 +313,31 @@ $invokeReplacement = @'
 
                 if (unchanged)
                 {
-                    for (var i = 0; i < descriptorBytes; i++) descriptorAddress[i] = 0xA5;
-                    writeOperation.DiagnosticPoisonApplied = true;
-                    Console.Error.WriteLine("IIS-POST-RETURN-STACK-DESCRIPTOR-OVERWRITE-INLINE sequence=" +
-                        writeOperation.DiagnosticSequence + " descriptors=0x" +
-                        unchecked((ulong)writeOperation.DiagnosticDescriptorAddress).ToString("X") +
-                        " bytes=" + descriptorBytes + " stage=immediately-after-InvokeOperation-return");
+                    var sequence = writeOperation.DiagnosticSequence;
+                    var completionAlreadyEntered = sequence > 0 &&
+                        System.Threading.Volatile.Read(ref IisManagedTtdMarkers.CompletionEntryMarkers[sequence]) == sequence;
+                    if (!completionAlreadyEntered)
+                    {
+                        var descriptorChunks = (HTTP_DATA_CHUNK*)writeOperation.DiagnosticDescriptorAddress;
+                        var replacementBuffer = (void*)IisManagedTtdMarkers.ReplacementPayloadAddress;
+                        for (var index = 0; index < writeOperation.DiagnosticChunkCount; index++)
+                        {
+                            // Replace only the payload pointer in the original, expired
+                            // stack descriptors. BufferLength and chunk type remain valid.
+                            descriptorChunks[index].Anonymous.FromMemory.pBuffer = replacementBuffer;
+                        }
+                        writeOperation.DiagnosticPoisonApplied = true;
+                        Console.Error.WriteLine("IIS-POST-RETURN-STACK-DESCRIPTOR-REPLACED-INLINE sequence=" +
+                            sequence + " descriptors=0x" +
+                            unchecked((ulong)writeOperation.DiagnosticDescriptorAddress).ToString("X") +
+                            " chunks=" + writeOperation.DiagnosticChunkCount +
+                            " replacement=Z stage=immediately-after-InvokeOperation-return");
+                    }
+                    else
+                    {
+                        Console.Error.WriteLine("IIS-POST-RETURN-STACK-DESCRIPTOR-REPLACE-SKIPPED-INLINE sequence=" +
+                            sequence + " reason=completion-already-entered");
+                    }
                 }
             }
         }
@@ -640,9 +684,22 @@ internal static class IisManagedTtdMarkers
     }
 
     private const int MaxOperations = 4096;
+
+    // A permanently pinned, valid replacement payload lets the test detect deferred
+    // descriptor reads without passing invalid pointers to IIS/HTTP.sys.
+    private static byte[] CreateReplacementPayload()
+    {
+        var payload = new byte[16 * 1024 * 1024];
+        Array.Fill(payload, (byte)'Z');
+        return payload;
+    }
+    private static readonly byte[] ReplacementPayload = CreateReplacementPayload();
+    private static readonly GCHandle ReplacementPayloadPin = GCHandle.Alloc(ReplacementPayload, GCHandleType.Pinned);
+    internal static readonly nint ReplacementPayloadAddress = ReplacementPayloadPin.AddrOfPinnedObject();
+
     private static readonly int[] ReturnMarkers = new int[MaxOperations + 1];
     private static readonly int[] PostGcMarkers = new int[MaxOperations + 1];
-    private static readonly int[] CompletionEntryMarkers = new int[MaxOperations + 1];
+    internal static readonly int[] CompletionEntryMarkers = new int[MaxOperations + 1];
     private static readonly int[] CompletionExitMarkers = new int[MaxOperations + 1];
 
     private static readonly GCHandle ReturnPin = GCHandle.Alloc(ReturnMarkers, GCHandleType.Pinned);

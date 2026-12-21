@@ -14,6 +14,7 @@ param(
     [switch]$PostReturnStackDescriptorPoison,
     [string]$TtdExecutablePath = '',
     [string]$TtdTracePath = '',
+    [switch]$FiberStaleDescriptorProbe,
     [ValidatePattern('^[a-z0-9-]+$')][string]$EvidenceName = 'instrumented'
 )
 $ErrorActionPreference = 'Stop'
@@ -49,6 +50,7 @@ $nativeBridgeBackup = Join-Path $evidenceRoot 'aspnetcorev2_inprocess.original.d
 $nativeBridgeReplaced = $false
 $nativeBridgeHash = $null
 $nativeTraceDirectory = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab'
+$fiberProbeMarkerPath = Join-Path $nativeTraceDirectory 'enable-fiber-stale-descriptor-probe'
 $nativePendingLog = Join-Path $nativeTraceDirectory 'iis-native-pending.log'
 $poisonMarkerPath = Join-Path $nativeTraceDirectory 'enable-descriptor-poison'
 $delayedPoisonMarkerPath = Join-Path $nativeTraceDirectory 'enable-delayed-descriptor-poison'
@@ -71,6 +73,9 @@ if ($PoisonPendingDescriptors -and $DelayedPoisonPendingDescriptors) {
 }
 if ($PostReturnStackDescriptorPoison -and ($UseStockAssembly -or $DelayedPoisonPendingDescriptors -or $PoisonPendingDescriptors -or $TtdTracePath)) {
     throw 'Post-return stack descriptor poison mode requires managed instrumentation and must run without the TTD recorder.'
+}
+if ($FiberStaleDescriptorProbe -and ($UseStockAssembly -or $NativeBridgeDiagnosticPath -or $TtdTracePath -or $PoisonPendingDescriptors -or $DelayedPoisonPendingDescriptors -or $PostReturnStackDescriptorPoison)) {
+    throw 'Fiber stale-descriptor probe requires the managed diagnostic assembly, installed ANCM, and no TTD or other poison mode.'
 }
 
 try {
@@ -184,6 +189,20 @@ try {
     [ordered]@{ path=$guardProbeDestination; sha256=$guardProbeHash; nativeVeh=$true } |
         ConvertTo-Json | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'native-guard-probe.json')
     Say "NATIVE_GUARD_PROBE_COPIED=$guardProbeDestination SHA256=$guardProbeHash"
+if ($FiberStaleDescriptorProbe) {
+    if (-not $env:IIS_FIBER_PROBE_DLL -or -not (Test-Path -LiteralPath $env:IIS_FIBER_PROBE_DLL)) {
+        throw 'Native Fiber stale-descriptor probe DLL is missing.'
+    }
+    $fiberProbeDestination = Join-Path $publish 'IisFiberProbe.dll'
+    Copy-Item -LiteralPath $env:IIS_FIBER_PROBE_DLL -Destination $fiberProbeDestination -Force
+    $fiberProbeHash = (Get-FileHash -LiteralPath $fiberProbeDestination -Algorithm SHA256).Hash
+    if ($env:IIS_FIBER_PROBE_SHA256 -and $fiberProbeHash -ne $env:IIS_FIBER_PROBE_SHA256) {
+        throw 'Native Fiber probe DLL SHA-256 mismatch after publishing.'
+    }
+    [ordered]@{ path=$fiberProbeDestination; sha256=$fiberProbeHash; nativeFiberStackReclaim=$true } |
+        ConvertTo-Json | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'native-fiber-probe.json')
+    Say "NATIVE_FIBER_PROBE_COPIED=$fiberProbeDestination SHA256=$fiberProbeHash"
+}
 
     New-Item -ItemType Directory -Force -Path $logs | Out-Null
     $stage = 'configure-web-config'
@@ -220,6 +239,16 @@ try {
         $nativeTraceGrant = 'IIS AppPool\' + $poolName + ':(OI)(CI)M'
         & icacls.exe $nativeTraceDirectory /grant $nativeTraceGrant | Out-File (Join-Path $evidenceRoot 'native-trace-acl.txt')
         if ($LASTEXITCODE -ne 0) { throw 'Could not grant the application pool access to the native trace directory.' }
+    }
+    if ($FiberStaleDescriptorProbe) {
+        New-Item -ItemType Directory -Force -Path $nativeTraceDirectory | Out-Null
+        $fiberMarkerGrant = 'IIS AppPool\' + $poolName + ':(OI)(CI)RX'
+        & icacls.exe $nativeTraceDirectory /grant $fiberMarkerGrant | Out-File (Join-Path $evidenceRoot 'fiber-marker-acl.txt')
+        if ($LASTEXITCODE -ne 0) { throw 'Could not grant the application pool read access to the Fiber probe marker.' }
+        'Use the original installed ANCM export with descriptors from a disposable Fiber stack.' |
+            Set-Content -Encoding UTF8 $fiberProbeMarkerPath
+        if (-not (Test-Path -LiteralPath $fiberProbeMarkerPath)) { throw 'Fiber probe marker was not created.' }
+        Say 'FIBER_STALE_DESCRIPTOR_PROBE=ARMED'
     }
     Set-ItemProperty "IIS:\AppPools\$poolName" -Name managedRuntimeVersion -Value ''
     Set-ItemProperty "IIS:\AppPools\$poolName" -Name enable32BitAppOnWin64 -Value $false
@@ -470,7 +499,11 @@ try {
         }
     }
 
-    if ($UseStockAssembly) {
+    if ($FiberStaleDescriptorProbe) {
+        $stage = 'fiber-stack-reclaim-descriptor-probe'
+        Say "STAGE=$stage"
+        Run-IntegrityCase 'fiber-stack-reclaim-descriptor-probe' '/stream-segments?segments=19&segmentSize=1048576' 'structure-poison-segments' 1 65536 128 19 1048576
+    } elseif ($UseStockAssembly) {
         # The Pipe sequence exposes separate stack/heap descriptor counts; assert
         # threshold classes rather than brittle exact counts.
         if ($PoisonPendingDescriptors) {
@@ -826,6 +859,8 @@ try {
         descriptorPoisonResults = @($poisonCaseResults)
         stackPending = $stack.Count
         stackDescriptorsOutOfScopeWhilePending = $stackReturned.Count
+        fiberStaleDescriptorProbeEnabled = [bool]$FiberStaleDescriptorProbe
+        fiberStaleDescriptorProbeResult = $(if ($poisonCaseResults.Count -gt 0 -and $poisonCaseResults[$poisonCaseResults.Count - 1] -match 'FULL_LENGTH_ALL_Z|TRUNCATED_ALL_Z|MIXED_OR_OTHER') { $poisonCaseResults[$poisonCaseResults.Count - 1] } elseif ($FiberStaleDescriptorProbe) { 'NO_STALE_DESCRIPTOR_EFFECT_OBSERVED' } else { 'NOT_RUN' })
         stackSamplesBelow128 = $stackSmall.Count
         heapSamplesAtLeast128 = $heapLarge.Count
         descriptorElementSizes = $descriptorSizes
@@ -857,6 +892,7 @@ catch {
     throw
 }
 finally {
+    if (Test-Path $fiberProbeMarkerPath) { Remove-Item $fiberProbeMarkerPath -Force -ErrorAction SilentlyContinue }
     if (Test-Path $poisonMarkerPath) { Remove-Item $poisonMarkerPath -Force -ErrorAction SilentlyContinue }
     if (Test-Path $delayedPoisonMarkerPath) { Remove-Item $delayedPoisonMarkerPath -Force -ErrorAction SilentlyContinue }
     if (Test-Path $readProbeMarkerPath) { Remove-Item $readProbeMarkerPath -Force -ErrorAction SilentlyContinue }

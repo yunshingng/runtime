@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Builder;
 using System.Net;
 using System.Diagnostics;
 using Microsoft.AspNetCore.Server.IIS;
+using Microsoft.AspNetCore.Server.IIS.Core.IO;
 using System.Text;
 using Microsoft.AspNetCore.Http.Features;
 
@@ -68,6 +69,11 @@ app.MapGet("/stream-segments", async (HttpContext context) =>
     if (!bufferedControl)
     {
         context.Features.GetRequiredFeature<IHttpResponseBodyFeature>().DisableBuffering();
+    }
+    // Arm the one-shot kernel-debugger breakpoint only for this explicit loopback test request.
+    if (string.Equals(context.Request.Query["kd"].ToString(), "1", StringComparison.Ordinal))
+    {
+        IisManagedTtdMarkers.EnableKernelDebuggerBreakpoint();
     }
     context.Response.ContentType = "application/octet-stream";
     context.Response.Headers.CacheControl = "no-cache, no-store";

@@ -340,8 +340,9 @@ HRESULT __cdecl IisFiberProbeWriteWithStackReclaim(
     MEMORY_BASIC_INFORMATION verify{};
     if (VirtualQuery(replacementDescriptors, &verify, sizeof(verify)) != sizeof(verify) ||
         verify.State != MEM_COMMIT ||
-        verify.AllocationBase != reusedStack)
+        verify.AllocationBase != call.fiberAllocationBase)
     {
+        memcpy(replacementDescriptors, snapshot.data(), descriptorBytes);
         VirtualFree(replacementPayload, 0, MEM_RELEASE);
         return call.hr;
     }
@@ -352,6 +353,7 @@ HRESULT __cdecl IisFiberProbeWriteWithStackReclaim(
         if (g_guardHandler == nullptr)
         {
             const DWORD error = GetLastError();
+            memcpy(replacementDescriptors, snapshot.data(), descriptorBytes);
             VirtualFree(replacementPayload, 0, MEM_RELEASE);
             return call.hr;
         }
@@ -369,6 +371,7 @@ HRESULT __cdecl IisFiberProbeWriteWithStackReclaim(
                         PAGE_READWRITE | PAGE_GUARD, &oldProtect))
     {
         const DWORD error = GetLastError();
+        memcpy(replacementDescriptors, snapshot.data(), descriptorBytes);
         RemoveVectoredExceptionHandler(g_guardHandler);
         g_guardHandler = nullptr;
         g_guardPageStart = g_guardPageEnd = 0;

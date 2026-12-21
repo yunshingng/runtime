@@ -500,8 +500,8 @@ try {
         Run-IntegrityCase 'post-return-stack-baseline' '/stream?size=65536&iterations=304' 'stream' 1 65536 304
         # Use dedicated descriptor pages so the exact pointer passed to IIS remains mapped
         # while PAGE_GUARD captures any native read after the managed InvokeOperation return.
-        $stackGuardMarkerPath = Join-Path $publish 'enable-guard-page-descriptors'
-        $heapGuardMarkerPath = Join-Path $publish 'enable-guard-page-heap-descriptors'
+        $stackGuardMarkerPath = Join-Path $nativeTraceDirectory 'enable-guard-page-descriptors'
+        $heapGuardMarkerPath = Join-Path $nativeTraceDirectory 'enable-guard-page-heap-descriptors'
         $guardPoisonMarkerPath = Join-Path $publish 'enable-guard-page-descriptor-poison'
 
         try {
@@ -567,6 +567,9 @@ try {
         Run-IntegrityCase 'ttd-stack-baseline' '/stream?size=65536&iterations=304' 'stream' 1 65536 304
         # Clear only expired stack descriptor bytes after InvokeOperation has returned.
         $postReturnStackPoisonMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors'
+    foreach ($guardMarker in @((Join-Path $nativeTraceDirectory 'enable-guard-page-descriptors'),(Join-Path $nativeTraceDirectory 'enable-guard-page-heap-descriptors'))) {
+        if (Test-Path $guardMarker) { Remove-Item $guardMarker -Force -ErrorAction SilentlyContinue }
+    }
         'Clear expired stack descriptor bytes after managed return.' | Set-Content -Encoding UTF8 $postReturnStackPoisonMarkerPath
         try {
             $stage = 'run-post-return-stack-poison'

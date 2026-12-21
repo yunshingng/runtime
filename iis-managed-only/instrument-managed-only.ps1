@@ -1240,7 +1240,7 @@ internal static class IisManagedTtdMarkers
         // This is the first managed action after InvokeOperation returned. The native
         // helper publishes the actual expired stack address and pre-return snapshot,
         // then breaks into KD before the completion callback can run.
-        if (Volatile.Read(ref _kernelDebuggerBreakArmed) != 0 && !operation.DiagnosticHeapArray)
+        if (Volatile.Read(ref _kernelDebuggerBreakArmed) != 0 && !operation.DiagnosticHeapArray && operation.DiagnosticChunkCount >= 8 && operation.DiagnosticChunkCount < 128)
         {
             var address = operation.DiagnosticDescriptorAddress;
             var chunks = operation.DiagnosticChunkCount;

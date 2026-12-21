@@ -556,6 +556,47 @@ try {
         }
         $wsOutput = if (Test-Path $wsOut) { Get-Content -Raw $wsOut } else { '' }
         $wsError = if (Test-Path $wsErr) { Get-Content -Raw $wsErr } else { '' }
+        if ($wsProcess.ExitCode -ne 0 -or $wsOutput -notmatch '(?m)^WEBSOCKET_RESULT=PASS\b') {
+            throw "WebSocket native-path validation failed: $wsOutput $wsError"
+        }
+        Write-Host "WEBSOCKET_NATIVE_PATH=$wsOutput"
+    } elseif ($TtdTracePath) {
+        # Establish a clean response baseline against the stock ANCM before poisoning.
+        $stage = 'run-stack-baseline'
+        Say "STAGE=$stage"
+        Run-IntegrityCase 'ttd-stack-baseline' '/stream?size=65536&iterations=304' 'stream' 1 65536 304
+        # Clear only expired stack descriptor bytes after InvokeOperation has returned.
+        $postReturnStackPoisonMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors'
+        'Clear expired stack descriptor bytes after managed return.' | Set-Content -Encoding UTF8 $postReturnStackPoisonMarkerPath
+        try {
+            $stage = 'run-post-return-stack-poison'
+            Say "STAGE=$stage"
+            Run-IntegrityCase 'ttd-stack-post-return-descriptor-poison' '/stream?size=65536&iterations=304' 'stream' 1 65536 304
+        } finally {
+            Remove-Item $postReturnStackPoisonMarkerPath -Force -ErrorAction SilentlyContinue
+        }
+        # Compare the heap descriptor path without intentional mutation.
+        $stage = 'run-heap-natural-control'
+        Say "STAGE=$stage"
+        Run-IntegrityCase 'ttd-heap-natural-request' '/stream-segments?segments=243&segmentSize=65536' 'segments' 1 65536 128 243 65536
+
+        # Exercise WebSocketWriteOperation -> HttpWebsocketsWriteBytes while TTD records
+        # the original stack/array descriptor addresses (no guard-page substitution).
+        $stage = 'ttd-websocket-native-write'
+        Say "STAGE=$stage"
+        $wsClient = Join-Path $LabRoot 'scripts\websocket-slow-client.py'
+        $wsOut = Join-Path $evidenceRoot 'ttd-websocket-integrity.txt'
+        $wsErr = Join-Path $evidenceRoot 'ttd-websocket-integrity.err.txt'
+        $wsArgs = @()
+        if ($python.Name -eq 'py.exe') { $wsArgs += '-3' }
+        $wsArgs += @($wsClient,'--url',"$($baseUrl -replace '^http','ws')/websocket-stream?size=16777216&iterations=4",'--delay-ms','5','--receive-buffer','32768')
+        $wsProcess = Start-Process -FilePath $python.Source -ArgumentList $wsArgs -PassThru -NoNewWindow -RedirectStandardOutput $wsOut -RedirectStandardError $wsErr
+        if (-not $wsProcess.WaitForExit(240000)) {
+            Stop-Process -Id $wsProcess.Id -Force -ErrorAction SilentlyContinue
+            throw 'TTD WebSocket native-write validation timed out.'
+        }
+        $wsOutput = if (Test-Path $wsOut) { Get-Content -Raw $wsOut } else { '' }
+        $wsError = if (Test-Path $wsErr) { Get-Content -Raw $wsErr } else { '' }
         if ($wsOutput -notmatch '(?m)^WEBSOCKET_RESULT=PASS\b') {
             throw "TTD WebSocket native-write validation failed: exitCode=$($wsProcess.ExitCode) $wsOutput $wsError"
         }

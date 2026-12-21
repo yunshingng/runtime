@@ -353,7 +353,7 @@ int main(int argc, char** argv)
 
         std::ofstream output(outputPath, std::ios::out | std::ios::trunc);
         if (!output) throw std::runtime_error("Cannot create output CSV: " + outputPath);
-        output << "sequence,branch,chunks,return_sequence,return_step,post_gc_sequence,post_gc_step,completion_entry_sequence,completion_entry_step,completion_exit_sequence,completion_exit_step,access_sequence,access_step,address,size,access,phase,pc,instruction_bytes,descriptor_bytes_at_access,descriptor_offset,chunk_index,field_offset,rdx,rsp,rcx,rax,r8,thread_id,module\n";
+        output << "sequence,branch,chunks,return_sequence,return_step,post_gc_sequence,post_gc_step,completion_entry_sequence,completion_entry_step,completion_exit_sequence,completion_exit_step,access_sequence,access_step,address,size,access,phase,pc,instruction_bytes,descriptor_bytes_at_access,descriptor_offset,chunk_index,field_offset,rax,rbx,rcx,rdx,rsi,rdi,rbp,rsp,r8,r9,r10,r11,r12,r13,r14,r15,thread_id,module\n";
         UniqueCursor pcCursor{ engine->NewCursor() };
         if (!pcCursor) throw std::runtime_error("Failed to create TTD cursor for instruction attribution.");
 
@@ -473,11 +473,22 @@ int main(int argc, char** argv)
                 // exposes RDX (base register for MOV r8d,[rdx]) and RSP (current stack).
                 RegisterContext const registerContext = pcCursor->GetCrossPlatformContext();
                 auto const* x64Context = reinterpret_cast<AMD64_CONTEXT const*>(&registerContext);
-                const uint64_t rdx = static_cast<uint64_t>(x64Context->Rdx);
-                const uint64_t rsp = static_cast<uint64_t>(x64Context->Rsp);
-                const uint64_t rcx = static_cast<uint64_t>(x64Context->Rcx);
                 const uint64_t rax = static_cast<uint64_t>(x64Context->Rax);
+                const uint64_t rbx = static_cast<uint64_t>(x64Context->Rbx);
+                const uint64_t rcx = static_cast<uint64_t>(x64Context->Rcx);
+                const uint64_t rdx = static_cast<uint64_t>(x64Context->Rdx);
+                const uint64_t rsi = static_cast<uint64_t>(x64Context->Rsi);
+                const uint64_t rdi = static_cast<uint64_t>(x64Context->Rdi);
+                const uint64_t rbp = static_cast<uint64_t>(x64Context->Rbp);
+                const uint64_t rsp = static_cast<uint64_t>(x64Context->Rsp);
                 const uint64_t r8 = static_cast<uint64_t>(x64Context->R8);
+                const uint64_t r9 = static_cast<uint64_t>(x64Context->R9);
+                const uint64_t r10 = static_cast<uint64_t>(x64Context->R10);
+                const uint64_t r11 = static_cast<uint64_t>(x64Context->R11);
+                const uint64_t r12 = static_cast<uint64_t>(x64Context->R12);
+                const uint64_t r13 = static_cast<uint64_t>(x64Context->R13);
+                const uint64_t r14 = static_cast<uint64_t>(x64Context->R14);
+                const uint64_t r15 = static_cast<uint64_t>(x64Context->R15);
                 const uint64_t descriptorOffset = event.address - op.descriptors;
                 const uint64_t chunkIndex = descriptorOffset / 32;
                 const uint64_t fieldOffset = descriptorOffset % 32;
@@ -514,11 +525,22 @@ int main(int argc, char** argv)
                        << "\"" << descriptorBytesAtAccess << "\","
                        << "0x" << std::hex << descriptorOffset << std::dec << ","
                        << chunkIndex << "," << fieldOffset << ","
-                       << "0x" << std::hex << rdx << ","
-                       << "0x" << std::hex << rsp << ","
-                       << "0x" << std::hex << rcx << ","
                        << "0x" << std::hex << rax << ","
-                       << "0x" << std::hex << r8 << std::dec << ","
+                       << "0x" << std::hex << rbx << ","
+                       << "0x" << std::hex << rcx << ","
+                       << "0x" << std::hex << rdx << ","
+                       << "0x" << std::hex << rsi << ","
+                       << "0x" << std::hex << rdi << ","
+                       << "0x" << std::hex << rbp << ","
+                       << "0x" << std::hex << rsp << ","
+                       << "0x" << std::hex << r8 << ","
+                       << "0x" << std::hex << r9 << ","
+                       << "0x" << std::hex << r10 << ","
+                       << "0x" << std::hex << r11 << ","
+                       << "0x" << std::hex << r12 << ","
+                       << "0x" << std::hex << r13 << ","
+                       << "0x" << std::hex << r14 << ","
+                       << "0x" << std::hex << r15 << std::dec << ","
                        << event.threadId << "," << narrowModule << "\n";
 
                 ++totalDescriptorAccesses;

@@ -203,7 +203,7 @@ $heapReplacement = @'
                         DiagnosticPoisonApplied = true;
                         Console.Error.WriteLine(
                             "IIS-POST-RETURN-HEAP-DESCRIPTOR-REPLACED sequence=" + sequence +
-                            " descriptors=0x" + unchecked((ulong)DiagnosticDescriptorAddress).ToString("X") +
+                            " descriptors=0x" + unchecked((ulong)DiagnosticDescriptorAddress).ToString("X", System.Globalization.CultureInfo.InvariantCulture) +
                             " chunks=" + chunkCount + " replacement=Z stage=immediately-after-fixed-scope-exit");
                     }
                     else
@@ -329,7 +329,7 @@ $invokeReplacement = @'
                         writeOperation.DiagnosticPoisonApplied = true;
                         Console.Error.WriteLine("IIS-POST-RETURN-STACK-DESCRIPTOR-REPLACED-INLINE sequence=" +
                             sequence + " descriptors=0x" +
-                            unchecked((ulong)writeOperation.DiagnosticDescriptorAddress).ToString("X") +
+                            unchecked((ulong)writeOperation.DiagnosticDescriptorAddress).ToString("X", System.Globalization.CultureInfo.InvariantCulture) +
                             " chunks=" + writeOperation.DiagnosticChunkCount +
                             " replacement=Z stage=immediately-after-InvokeOperation-return");
                     }

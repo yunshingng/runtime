@@ -15,6 +15,7 @@ param(
     [string]$TtdExecutablePath = '',
     [string]$TtdTracePath = '',
     [switch]$FiberStaleDescriptorProbe,
+    [switch]$DirectStackTtdProbe,
     [ValidatePattern('^[a-z0-9-]+$')][string]$EvidenceName = 'instrumented'
 )
 $ErrorActionPreference = 'Stop'
@@ -76,6 +77,9 @@ if ($PostReturnStackDescriptorPoison -and ($UseStockAssembly -or $DelayedPoisonP
 }
 if ($FiberStaleDescriptorProbe -and ($UseStockAssembly -or $NativeBridgeDiagnosticPath -or $PoisonPendingDescriptors -or $DelayedPoisonPendingDescriptors -or $PostReturnStackDescriptorPoison)) {
     throw 'Fiber stale-descriptor probe requires the managed diagnostic assembly, installed ANCM, and no TTD or other poison mode.'
+}
+if ($DirectStackTtdProbe -and (-not $TtdTracePath -or $UseStockAssembly -or $FiberStaleDescriptorProbe -or $NativeBridgeDiagnosticPath -or $PoisonPendingDescriptors -or $DelayedPoisonPendingDescriptors -or $PostReturnStackDescriptorPoison)) {
+    throw 'Direct stack TTD probe requires the instrumented managed assembly, TTD recording, installed original ANCM, and no Fiber/poison mode.'
 }
 
 try {
@@ -501,6 +505,11 @@ if ($FiberStaleDescriptorProbe) {
 
     if ($FiberStaleDescriptorProbe) {
         $stage = 'fiber-stack-reclaim-descriptor-probe'
+        $stage = 'direct-production-stackalloc-single-write-ttd-probe'
+        Say "STAGE=$stage"
+        Run-IntegrityCase 'direct-production-stackalloc-single-write' '/stream-segments?segments=1&segmentSize=458752' 'structure-poison-segments' 1 65536 128 1 458752
+    } elseif ($FiberStaleDescriptorProbe) {
+        $stage = 'fiber-stack-reclaim-descriptor-probe'
         Say "STAGE=$stage"
         Run-IntegrityCase 'fiber-stack-reclaim-descriptor-probe' '/stream-segments?segments=19&segmentSize=458752' 'structure-poison-segments' 1 65536 128 19 458752
     } elseif ($UseStockAssembly) {
@@ -812,6 +821,10 @@ if ($FiberStaleDescriptorProbe) {
     $descriptorSizes = @($markers | ForEach-Object { if ($_ -match 'descriptorSize=(\d+)') { [int]$Matches[1] } } | Sort-Object -Unique)
     $dmp = @(Get-ChildItem $dumps -Filter '*.dmp' -ErrorAction SilentlyContinue)
     if ($FiberStaleDescriptorProbe) {
+        if ($stack.Count -eq 0) { [void]$caseFailures.Add('No pending stack-descriptor samples were observed by the Fiber probe workload.') }    if ($DirectStackTtdProbe) {
+        if ($stackSmall.Count -ne 1) { [void]$caseFailures.Add("Expected exactly one pending production stack descriptor write below 128 chunks; observed $($stackSmall.Count).") }
+        if ($heap.Count -gt 0) { [void]$caseFailures.Add("Expected no heap descriptor writes in the one-segment direct-stack workload; observed $($heap.Count).") }
+    } elseif ($FiberStaleDescriptorProbe) {
         if ($stack.Count -eq 0) { [void]$caseFailures.Add('No pending stack-descriptor samples were observed by the Fiber probe workload.') }
         if ($stackSmall.Count -eq 0) { [void]$caseFailures.Add('No pending stack-branch sample below the 128-descriptor threshold was observed by the Fiber probe workload.') }
     } elseif (-not $UseStockAssembly) {
@@ -863,6 +876,7 @@ if ($FiberStaleDescriptorProbe) {
         stackPending = $stack.Count
         stackDescriptorsOutOfScopeWhilePending = $stackReturned.Count
         fiberStaleDescriptorProbeEnabled = [bool]$FiberStaleDescriptorProbe
+        directStackTtdProbeEnabled = [bool]$DirectStackTtdProbe
         fiberStaleDescriptorProbeResult = $(if ($poisonCaseResults.Count -gt 0 -and $poisonCaseResults[$poisonCaseResults.Count - 1] -match 'FULL_LENGTH_ALL_Z|TRUNCATED_ALL_Z|MIXED_OR_OTHER') { $poisonCaseResults[$poisonCaseResults.Count - 1] } elseif ($FiberStaleDescriptorProbe) { 'NO_STALE_DESCRIPTOR_EFFECT_OBSERVED' } else { 'NOT_RUN' })
         stackSamplesBelow128 = $stackSmall.Count
         heapSamplesAtLeast128 = $heapLarge.Count

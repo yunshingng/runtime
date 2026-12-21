@@ -26,6 +26,7 @@ namespace
 
     GuardEvent g_guardEvent{};
     volatile LONG g_completionEntered = 0;
+    volatile LONG g_fiberReturnMarker = 0;
     ULONG_PTR g_guardPageStart = 0;
     ULONG_PTR g_guardPageEnd = 0;
     ULONG_PTR g_descriptorStart = 0;
@@ -147,6 +148,8 @@ namespace
     {
         auto* call = static_cast<FiberCall*>(parameter);
         InvokeWriteInExpiredStackFrame(call);
+        // This marker is written immediately after the descriptor-owning stack frame returns.
+        InterlockedExchange(&g_fiberReturnMarker, 1);
         SwitchToFiber(call->parentFiber);
     }
 
@@ -177,11 +180,13 @@ HRESULT __cdecl IisFiberProbeWriteWithStackReclaim(
     BOOL* completionExpected,
     ULONG_PTR* descriptorAddress,
     ULONG_PTR* replacementBase,
+    ULONG_PTR* fiberReturnMarkerAddress,
     DWORD* probeFlags)
 {
     if (pInProcessHandler == nullptr || source == nullptr || chunkCount == 0 ||
         chunkCount >= 128 || completionExpected == nullptr ||
-        descriptorAddress == nullptr || replacementBase == nullptr || probeFlags == nullptr)
+        descriptorAddress == nullptr || replacementBase == nullptr ||
+        fiberReturnMarkerAddress == nullptr || probeFlags == nullptr)
     {
         return E_INVALIDARG;
     }
@@ -189,7 +194,9 @@ HRESULT __cdecl IisFiberProbeWriteWithStackReclaim(
     *completionExpected = FALSE;
     *descriptorAddress = 0;
     *replacementBase = 0;
+    *fiberReturnMarkerAddress = reinterpret_cast<ULONG_PTR>(&g_fiberReturnMarker);
     *probeFlags = 0;
+    InterlockedExchange(&g_fiberReturnMarker, 0);
 
     HttpWriteResponseBytesFn writeFn = nullptr;
     HRESULT resolveHr = ResolveWriteExport(writeFn);

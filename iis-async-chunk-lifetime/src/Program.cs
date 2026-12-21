@@ -35,6 +35,21 @@ app.MapGet("/healthz", () => Results.Json(new
     iisServerAssemblySha256 = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(typeof(IISServerOptions).Assembly.Location)))
 }));
 
+app.MapGet("/direct-write", async (HttpContext context) =>
+{
+    context.Features.GetRequiredFeature<IHttpResponseBodyFeature>().DisableBuffering();
+    context.Response.ContentType = "application/octet-stream";
+    context.Response.Headers.CacheControl = "no-cache, no-store";
+
+    // A single Body.WriteAsync call creates one production write operation.
+    // The size is large enough to cross the normal buffered-write threshold,
+    // while its descriptor count stays on the stackalloc path.
+    var size = ParseBounded(context.Request.Query["size"].ToString(), 278528, 65536, 1048576);
+    var payload = GC.AllocateUninitializedArray<byte>(size);
+    payload.AsSpan().Fill((byte)'S');
+    await context.Response.Body.WriteAsync(payload.AsMemory(), context.RequestAborted);
+});
+
 app.MapGet("/stream", async (HttpContext context) =>
 {
     var bufferedControl = string.Equals(context.Request.Query["buffered"].ToString(), "1", StringComparison.Ordinal);

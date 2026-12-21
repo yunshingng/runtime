@@ -434,12 +434,27 @@ int main(int argc, char** argv)
                 };
 
                 std::string instructionBytes;
-                const auto codeRange = pcCursor->QueryMemoryRange(GuestAddress{pc}, QueryMemoryPolicy::GloballyAggressive);
-                if (codeRange.Memory.Size > 0 && codeRange.Memory.BaseAddress != nullptr)
+                std::vector<uint8_t> instructionBuffer;
+                instructionBuffer.reserve(16);
+                // The first QueryMemoryRange can end at a mapping boundary in the
+                // middle of an instruction. Continue at the next address so TTD
+                // captures the full opcode/ModRM bytes needed for reliable decoding.
+                while (instructionBuffer.size() < 16)
                 {
+                    const uint64_t nextAddress = pc + instructionBuffer.size();
+                    const auto codeRange = pcCursor->QueryMemoryRange(
+                        GuestAddress{nextAddress}, QueryMemoryPolicy::GloballyAggressive);
+                    if (codeRange.Memory.Size == 0 || codeRange.Memory.BaseAddress == nullptr) break;
+                    const size_t remaining = 16 - instructionBuffer.size();
+                    const size_t byteCount = static_cast<size_t>(std::min<uint64_t>(
+                        remaining, static_cast<uint64_t>(codeRange.Memory.Size)));
                     auto const* bytes = static_cast<uint8_t const*>(codeRange.Memory.BaseAddress);
-                    const size_t byteCount = static_cast<size_t>(std::min<uint64_t>(16, static_cast<uint64_t>(codeRange.Memory.Size)));
-                    instructionBytes = FormatBytes(bytes, byteCount);
+                    instructionBuffer.insert(instructionBuffer.end(), bytes, bytes + byteCount);
+                    if (byteCount == 0) break;
+                }
+                if (!instructionBuffer.empty())
+                {
+                    instructionBytes = FormatBytes(instructionBuffer.data(), instructionBuffer.size());
                 }
 
                 // Preserve descriptor contents at the precise access position so reused

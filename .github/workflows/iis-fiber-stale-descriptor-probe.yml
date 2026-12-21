@@ -204,7 +204,7 @@ jobs:
             '-RuntimeVersion',$env:RUNTIME_VERSION,
             '-TargetFramework',$env:TARGET_FRAMEWORK,
             '-Port','8087',
-            '-ClientSeconds','90',
+            '-ClientSeconds','20',
             '-EvidenceName','fiber-stack-reclaim',
             '-FiberStaleDescriptorProbe'
           )

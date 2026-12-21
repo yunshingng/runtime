@@ -388,18 +388,18 @@ $writeCallAnchor = '            return NativeMethods.HttpWriteResponseBytes(requ
 if (([regex]::Matches($write,[regex]::Escape($writeCallAnchor))).Count -ne 1) { throw 'Expected one HttpWriteResponseBytes call in AsyncIOEngine.Write.cs.' }
 $writeCallReplacement = @'
             if (chunkCount > 0 && chunkCount < 128 &&
-                System.IO.File.Exists(@\"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-fiber-stale-descriptor-probe\") &&
+                System.IO.File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-fiber-stale-descriptor-probe") &&
                 Interlocked.CompareExchange(ref _fiberProbeUsed, 1, 0) == 0)
             {
                 var probeHr = IisFiberProbeNative.Write(requestHandler, dataChunks, (uint)chunkCount,
                     out completionExpected, out var descriptorAddress, out var replacementBase, out var flags);
-                Console.Error.WriteLine(\"IIS-FIBER-PROBE hr=0x\" +
-                    unchecked((uint)probeHr).ToString(\"X8\", System.Globalization.CultureInfo.InvariantCulture) +
-                    \" pending=\" + completionExpected +
-                    \" descriptor=0x\" + descriptorAddress.ToString(\"X\", System.Globalization.CultureInfo.InvariantCulture) +
-                    \" replacementBase=0x\" + replacementBase.ToString(\"X\", System.Globalization.CultureInfo.InvariantCulture) +
-                    \" flags=0x\" + flags.ToString(\"X\", System.Globalization.CultureInfo.InvariantCulture) +
-                    \" chunks=\" + chunkCount);
+                Console.Error.WriteLine("IIS-FIBER-PROBE hr=0x" +
+                    unchecked((uint)probeHr).ToString("X8", System.Globalization.CultureInfo.InvariantCulture) +
+                    " pending=" + completionExpected +
+                    " descriptor=0x" + descriptorAddress.ToString("X", System.Globalization.CultureInfo.InvariantCulture) +
+                    " replacementBase=0x" + replacementBase.ToString("X", System.Globalization.CultureInfo.InvariantCulture) +
+                    " flags=0x" + flags.ToString("X", System.Globalization.CultureInfo.InvariantCulture) +
+                    " chunks=" + chunkCount);
                 if (completionExpected && (flags & 0x0E) == 0x0E)
                 {
                     MarkFiberProbeMemoryPending();

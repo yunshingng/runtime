@@ -448,6 +448,9 @@ internal static unsafe class IisFiberProbeNative
     private delegate int FiberReleaseDelegate();
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate int FiberSelfTestDelegate();
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate void FiberMarkCompletionDelegate();
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -465,6 +468,7 @@ internal static unsafe class IisFiberProbeNative
     private static nint _module;
     private static FiberWriteDelegate? _write;
     private static FiberReleaseDelegate? _release;
+    private static FiberSelfTestDelegate? _selfTest;
     private static FiberMarkCompletionDelegate? _markCompletionEntered;
     private static FiberGetGuardEventDelegate? _getGuardEvent;
 
@@ -493,10 +497,17 @@ internal static unsafe class IisFiberProbeNative
                     NativeLibrary.GetExport(module, "IisFiberProbeWriteWithStackReclaim"));
                 _release = Marshal.GetDelegateForFunctionPointer<FiberReleaseDelegate>(
                     NativeLibrary.GetExport(module, "IisFiberProbeReleaseAll"));
+                _selfTest = Marshal.GetDelegateForFunctionPointer<FiberSelfTestDelegate>(
+                    NativeLibrary.GetExport(module, "IisFiberProbeSelfTest"));
                 _markCompletionEntered = Marshal.GetDelegateForFunctionPointer<FiberMarkCompletionDelegate>(
                     NativeLibrary.GetExport(module, "IisFiberProbeMarkCompletionEntered"));
                 _getGuardEvent = Marshal.GetDelegateForFunctionPointer<FiberGetGuardEventDelegate>(
                     NativeLibrary.GetExport(module, "IisFiberProbeGetGuardEvent"));
+                if (_selfTest!() != 1)
+                {
+                    throw new InvalidOperationException("Native PAGE_GUARD self-test failed.");
+                }
+                Console.Error.WriteLine("IIS-FIBER-PROBE-GUARD-SELFTEST=PASS");
                 _module = module;
             }
             catch

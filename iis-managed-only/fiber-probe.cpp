@@ -399,6 +399,65 @@ HRESULT __cdecl IisFiberProbeWriteWithStackReclaim(
 }
 
 extern "C" __declspec(dllexport)
+int __cdecl IisFiberProbeSelfTest()
+{
+    SYSTEM_INFO systemInfo{};
+    GetSystemInfo(&systemInfo);
+    void* page = VirtualAlloc(nullptr, systemInfo.dwPageSize,
+                              MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (page == nullptr)
+    {
+        return 0;
+    }
+
+    if (g_guardHandler == nullptr)
+    {
+        g_guardHandler = AddVectoredExceptionHandler(1, FiberDescriptorGuardHandler);
+    }
+    if (g_guardHandler == nullptr)
+    {
+        VirtualFree(page, 0, MEM_RELEASE);
+        return 0;
+    }
+
+    ZeroMemory(&g_guardEvent, sizeof(g_guardEvent));
+    InterlockedExchange(&g_completionEntered, 0);
+    g_guardPageStart = reinterpret_cast<ULONG_PTR>(page);
+    g_guardPageEnd = g_guardPageStart + systemInfo.dwPageSize;
+    g_descriptorStart = g_guardPageStart;
+    g_descriptorEnd = g_guardPageEnd;
+
+    DWORD oldProtect = 0;
+    if (!VirtualProtect(page, systemInfo.dwPageSize,
+                        PAGE_READWRITE | PAGE_GUARD, &oldProtect))
+    {
+        RemoveVectoredExceptionHandler(g_guardHandler);
+        g_guardHandler = nullptr;
+        g_guardPageStart = g_guardPageEnd = 0;
+        g_descriptorStart = g_descriptorEnd = 0;
+        VirtualFree(page, 0, MEM_RELEASE);
+        return 0;
+    }
+
+    volatile BYTE observed = *static_cast<volatile BYTE*>(page);
+    (void)observed;
+    const LONG count = InterlockedCompareExchange(&g_guardEvent.Count, 0, 0);
+    const bool valid = count == 1 &&
+        g_guardEvent.AccessKind == 0 &&
+        g_guardEvent.FaultAddress == reinterpret_cast<ULONG_PTR>(page) &&
+        g_guardEvent.DescriptorAccess == 1 &&
+        g_guardEvent.CompletionEntered == 0;
+
+    RemoveVectoredExceptionHandler(g_guardHandler);
+    g_guardHandler = nullptr;
+    g_guardPageStart = g_guardPageEnd = 0;
+    g_descriptorStart = g_descriptorEnd = 0;
+    VirtualFree(page, 0, MEM_RELEASE);
+    ZeroMemory(&g_guardEvent, sizeof(g_guardEvent));
+    return valid ? 1 : 0;
+}
+
+extern "C" __declspec(dllexport)
 void __cdecl IisFiberProbeMarkCompletionEntered()
 {
     InterlockedExchange(&g_completionEntered, 1);

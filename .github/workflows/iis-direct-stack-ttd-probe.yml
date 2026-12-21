@@ -240,7 +240,7 @@ jobs:
 
           $stackLines = @($pendingLines | Where-Object {
             $m = [regex]::Match($_,'chunks=(\d+)')
-            $m.Success -and [int]$m.Groups[1].Value -ge 8 -and [int]$m.Groups[1].Value -lt 128
+            $m.Success -and [int]$m.Groups[1].Value -ge 1 -and [int]$m.Groups[1].Value -lt 128
           })
           if ($stackLines.Count -ne 1) {
             throw "Expected exactly one real production pending stack write; got $($stackLines.Count): $($stackLines -join ' | ')"

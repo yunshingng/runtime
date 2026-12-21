@@ -439,10 +439,16 @@ internal static unsafe class IisFiberProbeNative
 
     private static void EnsureLoaded()
     {
-        if (_module != 0) return;
+        if (_module != 0)
+        {
+            return;
+        }
         lock (LoadGate)
         {
-            if (_module != 0) return;
+            if (_module != 0)
+            {
+                return;
+            }
             var fullPath = System.IO.Path.Combine(AppContext.BaseDirectory, "IisFiberProbe.dll");
             if (!System.IO.File.Exists(fullPath))
             {
@@ -477,7 +483,7 @@ internal static unsafe class IisFiberProbeNative
     {
         EnsureLoaded();
         var addedRef = false;
-        var pending = 0;
+        int pending;
         try
         {
             requestHandler.DangerousAddRef(ref addedRef);
@@ -488,13 +494,19 @@ internal static unsafe class IisFiberProbeNative
         }
         finally
         {
-            if (addedRef) requestHandler.DangerousRelease();
+            if (addedRef)
+            {
+                requestHandler.DangerousRelease();
+            }
         }
     }
 
     internal static int ReleaseAll()
     {
-        if (_module == 0) return 0;
+        if (_module == 0)
+        {
+            return 0;
+        }
         return _release!();
     }
 }

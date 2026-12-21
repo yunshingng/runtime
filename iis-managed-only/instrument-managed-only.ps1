@@ -332,7 +332,7 @@ namespace Microsoft.AspNetCore.Server.IIS.Core.IO;
 // IIS-MANAGED-ONLY-TTD
 // Marker arrays stay pinned for exact managed lifetime markers. A separate native
 // VEH DLL records PAGE_GUARD accesses; ANCM itself remains unmodified.
-public static class IisManagedTtdMarkers
+internal static class IisManagedTtdMarkers
 {
 #pragma warning disable SYSLIB1054, IDE0011 // Test-only Win32 guard-page helpers and compact checks.
     private static readonly object DiagnosticLogGate = new();
@@ -1229,7 +1229,7 @@ public static class IisManagedTtdMarkers
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static int AllocateSequence() => Interlocked.Increment(ref _sequence);
 
-    public static void EnableKernelDebuggerBreakpoint()
+    internal static void EnableKernelDebuggerBreakpoint()
     {
         EnsureNativeGuardProbeLoaded();
         Volatile.Write(ref _kernelDebuggerBreakArmed, 1);

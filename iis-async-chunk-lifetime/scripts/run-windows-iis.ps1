@@ -538,6 +538,28 @@ try {
         } finally {
             Remove-Item $heapGuardMarkerPath,$guardPoisonMarkerPath -Force -ErrorAction SilentlyContinue
         }
+
+        # Exercise the separate WebSocketWriteOperation -> HttpWebsocketsWriteBytes native path.
+        # It shares AsyncWriteOperationBase, so the same exact descriptor-page VEH guard applies.
+        $stage = 'post-return-websocket-native-guard'
+        Say "STAGE=$stage"
+        $wsClient = Join-Path $LabRoot 'scripts\\websocket-slow-client.py'
+        $wsOut = Join-Path $evidenceRoot 'post-return-websocket-integrity.txt'
+        $wsErr = Join-Path $evidenceRoot 'post-return-websocket-integrity.err.txt'
+        $wsArgs = @()
+        if ($python.Name -eq 'py.exe') { $wsArgs += '-3' }
+        $wsArgs += @($wsClient,'--url',"$($baseUrl -replace '^http','ws')/websocket-stream?size=16777216&iterations=4",'--delay-ms','5','--receive-buffer','32768')
+        $wsProcess = Start-Process -FilePath $python.Source -ArgumentList $wsArgs -PassThru -NoNewWindow -RedirectStandardOutput $wsOut -RedirectStandardError $wsErr
+        if (-not $wsProcess.WaitForExit(240000)) {
+            Stop-Process -Id $wsProcess.Id -Force -ErrorAction SilentlyContinue
+            throw 'WebSocket slow-reader validation timed out.'
+        }
+        $wsOutput = if (Test-Path $wsOut) { Get-Content -Raw $wsOut } else { '' }
+        $wsError = if (Test-Path $wsErr) { Get-Content -Raw $wsErr } else { '' }
+        if ($wsProcess.ExitCode -ne 0 -or $wsOutput -notmatch '(?m)^WEBSOCKET_RESULT=PASS\\b') {
+            throw "WebSocket native-path validation failed: $wsOutput $wsError"
+        }
+        Write-Host "WEBSOCKET_NATIVE_PATH=$wsOutput"
     } elseif ($TtdTracePath) {
         # Establish a clean response baseline against the stock ANCM before poisoning.
         $stage = 'run-stack-baseline'

@@ -12,6 +12,62 @@ namespace
     constexpr SIZE_T kFiberStackReserve = 1024 * 1024;
     constexpr SIZE_T kFiberStackCommit = 64 * 1024;
 
+    struct GuardEvent
+    {
+        volatile LONG Count;
+        DWORD AccessKind;
+        DWORD ThreadId;
+        DWORD CompletionEntered;
+        DWORD DescriptorAccess;
+        ULONG_PTR FaultAddress;
+        ULONG_PTR InstructionPointer;
+    };
+
+    GuardEvent g_guardEvent{};
+    volatile LONG g_completionEntered = 0;
+    ULONG_PTR g_guardPageStart = 0;
+    ULONG_PTR g_guardPageEnd = 0;
+    ULONG_PTR g_descriptorStart = 0;
+    ULONG_PTR g_descriptorEnd = 0;
+    PVOID g_guardHandler = nullptr;
+
+    LONG CALLBACK FiberDescriptorGuardHandler(PEXCEPTION_POINTERS exceptionPointers)
+    {
+        if (exceptionPointers == nullptr || exceptionPointers->ExceptionRecord == nullptr)
+        {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+
+        PEXCEPTION_RECORD record = exceptionPointers->ExceptionRecord;
+        if (record->ExceptionCode != STATUS_GUARD_PAGE_VIOLATION || record->NumberParameters < 2)
+        {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+
+        const ULONG_PTR faultAddress = static_cast<ULONG_PTR>(record->ExceptionInformation[1]);
+        if (faultAddress < g_guardPageStart || faultAddress >= g_guardPageEnd)
+        {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+
+        if (InterlockedCompareExchange(&g_guardEvent.Count, -1, 0) == 0)
+        {
+            g_guardEvent.AccessKind = static_cast<DWORD>(record->ExceptionInformation[0]);
+            g_guardEvent.ThreadId = GetCurrentThreadId();
+            g_guardEvent.CompletionEntered = static_cast<DWORD>(
+                InterlockedCompareExchange(&g_completionEntered, 0, 0));
+            g_guardEvent.DescriptorAccess =
+                faultAddress >= g_descriptorStart && faultAddress < g_descriptorEnd ? 1u : 0u;
+            g_guardEvent.FaultAddress = faultAddress;
+            g_guardEvent.InstructionPointer = reinterpret_cast<ULONG_PTR>(record->ExceptionAddress);
+            MemoryBarrier();
+            InterlockedExchange(&g_guardEvent.Count, 1);
+        }
+
+        // PAGE_GUARD is one-shot. Resume the exact instruction after recording it.
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+
     using HttpWriteResponseBytesFn = HRESULT (__cdecl *)(
         void* pInProcessHandler,
         HTTP_DATA_CHUNK* pDataChunks,
@@ -29,6 +85,7 @@ namespace
         void* fiberAllocationBase = nullptr;
         SIZE_T descriptorBytes = 0;
         SIZE_T descriptorOffset = 0;
+        SIZE_T pageSize = 0;
         HRESULT hr = E_FAIL;
         BOOL completionExpected = FALSE;
         DWORD virtualQueryError = ERROR_SUCCESS;
@@ -49,10 +106,13 @@ namespace
     void WINAPI FiberCallProc(void* parameter)
     {
         auto* call = static_cast<FiberCall*>(parameter);
-        const SIZE_T alignment = 16;
-        const SIZE_T allocationBytes = call->descriptorBytes + alignment;
+        SYSTEM_INFO systemInfo{};
+        GetSystemInfo(&systemInfo);
+        call->pageSize = systemInfo.dwPageSize;
+        const SIZE_T allocationBytes = call->descriptorBytes + call->pageSize;
         void* raw = _alloca(allocationBytes);
-        const uintptr_t aligned = (reinterpret_cast<uintptr_t>(raw) + alignment - 1) & ~(alignment - 1);
+        const uintptr_t aligned = (reinterpret_cast<uintptr_t>(raw) + call->pageSize - 1) &
+                                  ~(static_cast<uintptr_t>(call->pageSize) - 1);
         auto* descriptors = reinterpret_cast<HTTP_DATA_CHUNK*>(aligned);
         memcpy(descriptors, call->source, call->descriptorBytes);
 
@@ -159,6 +219,13 @@ HRESULT __cdecl IisFiberProbeWriteWithStackReclaim(
     call.chunkCount = chunkCount;
     call.writeFn = writeFn;
     call.descriptorBytes = descriptorBytes;
+    SYSTEM_INFO systemInfo{};
+    GetSystemInfo(&systemInfo);
+    call.pageSize = systemInfo.dwPageSize;
+    if (descriptorBytes > call.pageSize)
+    {
+        return HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW);
+    }
 
     bool convertedThread = false;
     if (IsThreadAFiber())
@@ -225,7 +292,8 @@ HRESULT __cdecl IisFiberProbeWriteWithStackReclaim(
     }
 
     if (call.descriptorOffset > kFiberStackReserve ||
-        descriptorBytes > kFiberStackReserve - call.descriptorOffset)
+        descriptorBytes > kFiberStackReserve - call.descriptorOffset ||
+        (call.descriptorOffset % call.pageSize) != 0)
     {
         VirtualFree(reusedStack, 0, MEM_RELEASE);
         return HRESULT_FROM_WIN32(ERROR_INVALID_ADDRESS);
@@ -233,6 +301,11 @@ HRESULT __cdecl IisFiberProbeWriteWithStackReclaim(
 
     auto* replacementDescriptors = reinterpret_cast<HTTP_DATA_CHUNK*>(
         static_cast<BYTE*>(reusedStack) + call.descriptorOffset);
+    if (replacementDescriptors != call.fiberDescriptors)
+    {
+        VirtualFree(reusedStack, 0, MEM_RELEASE);
+        return HRESULT_FROM_WIN32(ERROR_INVALID_ADDRESS);
+    }
     memcpy(replacementDescriptors, snapshot.data(), descriptorBytes);
 
     void* replacementPayload = VirtualAlloc(
@@ -266,6 +339,39 @@ HRESULT __cdecl IisFiberProbeWriteWithStackReclaim(
         return HRESULT_FROM_WIN32(ERROR_INVALID_ADDRESS);
     }
 
+    if (g_guardHandler == nullptr)
+    {
+        g_guardHandler = AddVectoredExceptionHandler(1, FiberDescriptorGuardHandler);
+        if (g_guardHandler == nullptr)
+        {
+            const DWORD error = GetLastError();
+            VirtualFree(replacementPayload, 0, MEM_RELEASE);
+            VirtualFree(reusedStack, 0, MEM_RELEASE);
+            return HRESULT_FROM_WIN32(error);
+        }
+    }
+
+    ZeroMemory(&g_guardEvent, sizeof(g_guardEvent));
+    InterlockedExchange(&g_completionEntered, 0);
+    g_guardPageStart = reinterpret_cast<ULONG_PTR>(replacementDescriptors);
+    g_guardPageEnd = g_guardPageStart + call.pageSize;
+    g_descriptorStart = reinterpret_cast<ULONG_PTR>(replacementDescriptors);
+    g_descriptorEnd = g_descriptorStart + descriptorBytes;
+
+    DWORD oldProtect = 0;
+    if (!VirtualProtect(replacementDescriptors, call.pageSize,
+                        PAGE_READWRITE | PAGE_GUARD, &oldProtect))
+    {
+        const DWORD error = GetLastError();
+        RemoveVectoredExceptionHandler(g_guardHandler);
+        g_guardHandler = nullptr;
+        g_guardPageStart = g_guardPageEnd = 0;
+        g_descriptorStart = g_descriptorEnd = 0;
+        VirtualFree(replacementPayload, 0, MEM_RELEASE);
+        VirtualFree(reusedStack, 0, MEM_RELEASE);
+        return HRESULT_FROM_WIN32(error);
+    }
+
     {
         std::lock_guard<std::mutex> lock(g_allocationLock);
         g_heldAllocations.push_back(HeldAllocation{
@@ -277,10 +383,69 @@ HRESULT __cdecl IisFiberProbeWriteWithStackReclaim(
     }
 
     *replacementBase = reinterpret_cast<ULONG_PTR>(reusedStack);
-    *probeFlags |= 0x2; // Exact old Fiber-stack address was reacquired.
-    *probeFlags |= 0x4; // Replaced descriptor contents at the old address.
-    *probeFlags |= 0x8; // Async completion was pending when the stack was reclaimed.
+    *probeFlags |= 0x2;  // Exact old Fiber-stack allocation base was reacquired.
+    *probeFlags |= 0x4;  // Descriptor contents were replaced at the old address.
+    *probeFlags |= 0x8;  // Async completion was pending when the stack was reclaimed.
+    *probeFlags |= 0x10; // Replacement descriptor pointer equals the old pDataChunks pointer.
+    *probeFlags |= 0x20; // PAGE_GUARD is armed on the descriptor-only page.
     return call.hr;
+}
+
+extern "C" __declspec(dllexport)
+int __cdecl IisFiberProbeGetGuardEvent(
+    ULONG_PTR* faultAddress,
+    ULONG_PTR* instructionPointer,
+    DWORD* accessKind,
+    DWORD* threadId,
+    DWORD* completionEntered,
+    DWORD* descriptorAccess,
+    wchar_t* modulePath,
+    DWORD modulePathCapacity)
+{
+    // This function is called from AsyncIOOperation.Complete. Any recorded
+    // CompletionEntered value therefore distinguishes a pending-phase access.
+    InterlockedExchange(&g_completionEntered, 1);
+
+    if (faultAddress == nullptr || instructionPointer == nullptr ||
+        accessKind == nullptr || threadId == nullptr ||
+        completionEntered == nullptr || descriptorAccess == nullptr ||
+        modulePath == nullptr || modulePathCapacity == 0)
+    {
+        return -1;
+    }
+
+    LONG count = InterlockedCompareExchange(&g_guardEvent.Count, 0, 0);
+    while (count == -1)
+    {
+        YieldProcessor();
+        count = InterlockedCompareExchange(&g_guardEvent.Count, 0, 0);
+    }
+
+    modulePath[0] = L'\0';
+    if (count == 0)
+    {
+        return 0;
+    }
+
+    *faultAddress = g_guardEvent.FaultAddress;
+    *instructionPointer = g_guardEvent.InstructionPointer;
+    *accessKind = g_guardEvent.AccessKind;
+    *threadId = g_guardEvent.ThreadId;
+    *completionEntered = g_guardEvent.CompletionEntered;
+    *descriptorAccess = g_guardEvent.DescriptorAccess;
+
+    HMODULE module = nullptr;
+    if (*instructionPointer != 0 &&
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(*instructionPointer),
+            &module))
+    {
+        GetModuleFileNameW(module, modulePath, modulePathCapacity);
+        modulePath[modulePathCapacity - 1] = L'\0';
+    }
+
+    return 1;
 }
 
 extern "C" __declspec(dllexport)
@@ -306,5 +471,12 @@ int __cdecl IisFiberProbeReleaseAll()
             ++released;
         }
     }
+    if (g_guardHandler != nullptr)
+    {
+        RemoveVectoredExceptionHandler(g_guardHandler);
+        g_guardHandler = nullptr;
+    }
+    g_guardPageStart = g_guardPageEnd = 0;
+    g_descriptorStart = g_descriptorEnd = 0;
     return released;
 }

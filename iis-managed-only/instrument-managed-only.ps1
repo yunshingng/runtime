@@ -280,6 +280,15 @@ $probeMethodAnchor = '    public virtual void FreeOperationResources(int hr, int
 if (([regex]::Matches($operation,[regex]::Escape($probeMethodAnchor))).Count -ne 1) { throw 'Expected one AsyncIOOperation resource method.' }
 $probeMethodReplacement = $probeMethodAnchor + $lf + '    internal void MarkFiberProbeMemoryPending() => Volatile.Write(ref _fiberProbeMemoryPending, 1);'
 $operation = $operation.Replace($probeMethodAnchor,$probeMethodReplacement)
+$completeEntryAnchor = '    public AsyncContinuation Complete(int hr, int bytes)' + $lf + '    {'
+if (([regex]::Matches($operation,[regex]::Escape($completeEntryAnchor))).Count -ne 1) { throw 'Expected one AsyncIOOperation.Complete entry.' }
+$completeEntryReplacement = $completeEntryAnchor + $lf +
+'        if (Volatile.Read(ref _fiberProbeMemoryPending) != 0)' + $lf +
+'        {' + $lf +
+'            IisFiberProbeNative.MarkCompletionEntered();' + $lf +
+'        }'
+$operation = $operation.Replace($completeEntryAnchor,$completeEntryReplacement)
+
 $probeReleaseAnchor = '        FreeOperationResources(hr, bytes);'
 if (([regex]::Matches($operation,[regex]::Escape($probeReleaseAnchor))).Count -ne 1) { throw 'Expected one AsyncIOOperation completion resource release.' }
 $probeReleaseReplacement = @'
@@ -400,7 +409,7 @@ $writeCallReplacement = @'
                     " replacementBase=0x" + replacementBase.ToString("X", System.Globalization.CultureInfo.InvariantCulture) +
                     " flags=0x" + flags.ToString("X", System.Globalization.CultureInfo.InvariantCulture) +
                     " chunks=" + chunkCount);
-                if (completionExpected && (flags & 0x0E) == 0x0E)
+                if (completionExpected && (flags & 0x3E) == 0x3E)
                 {
                     MarkFiberProbeMemoryPending();
                 }
@@ -438,10 +447,26 @@ internal static unsafe class IisFiberProbeNative
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate int FiberReleaseDelegate();
 
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate void FiberMarkCompletionDelegate();
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate int FiberGetGuardEventDelegate(
+        out nuint faultAddress,
+        out nuint instructionPointer,
+        out uint accessKind,
+        out uint threadId,
+        out uint completionEntered,
+        out uint descriptorAccess,
+        [Out, MarshalAs(UnmanagedType.LPWStr)] System.Text.StringBuilder modulePath,
+        uint modulePathCapacity);
+
     private static readonly object LoadGate = new();
     private static nint _module;
     private static FiberWriteDelegate? _write;
     private static FiberReleaseDelegate? _release;
+    private static FiberMarkCompletionDelegate? _markCompletionEntered;
+    private static FiberGetGuardEventDelegate? _getGuardEvent;
 
     private static void EnsureLoaded()
     {
@@ -468,6 +493,10 @@ internal static unsafe class IisFiberProbeNative
                     NativeLibrary.GetExport(module, "IisFiberProbeWriteWithStackReclaim"));
                 _release = Marshal.GetDelegateForFunctionPointer<FiberReleaseDelegate>(
                     NativeLibrary.GetExport(module, "IisFiberProbeReleaseAll"));
+                _markCompletionEntered = Marshal.GetDelegateForFunctionPointer<FiberMarkCompletionDelegate>(
+                    NativeLibrary.GetExport(module, "IisFiberProbeMarkCompletionEntered"));
+                _getGuardEvent = Marshal.GetDelegateForFunctionPointer<FiberGetGuardEventDelegate>(
+                    NativeLibrary.GetExport(module, "IisFiberProbeGetGuardEvent"));
                 _module = module;
             }
             catch
@@ -507,12 +536,52 @@ internal static unsafe class IisFiberProbeNative
         }
     }
 
+    internal static void MarkCompletionEntered()
+    {
+        if (_module != 0)
+        {
+            _markCompletionEntered!();
+        }
+    }
+
     internal static int ReleaseAll()
     {
         if (_module == 0)
         {
             return 0;
         }
+
+        var modulePath = new System.Text.StringBuilder(512);
+        var found = _getGuardEvent!(
+            out var faultAddress,
+            out var instructionPointer,
+            out var accessKind,
+            out var threadId,
+            out var completionEntered,
+            out var descriptorAccess,
+            modulePath,
+            (uint)modulePath.Capacity);
+
+        if (found > 0)
+        {
+            var accessName = accessKind == 0 ? "READ" :
+                accessKind == 1 ? "WRITE" :
+                accessKind == 8 ? "EXECUTE" : "OTHER";
+            Console.Error.WriteLine(
+                "IIS-FIBER-PROBE-ACCESS address=0x" +
+                faultAddress.ToString("X", System.Globalization.CultureInfo.InvariantCulture) +
+                " ip=0x" + instructionPointer.ToString("X", System.Globalization.CultureInfo.InvariantCulture) +
+                " access=" + accessName +
+                " thread=" + threadId.ToString(System.Globalization.CultureInfo.InvariantCulture) +
+                " completionEntered=" + (completionEntered != 0) +
+                " targetDescriptor=" + (descriptorAccess != 0) +
+                " module=" + modulePath);
+        }
+        else
+        {
+            Console.Error.WriteLine("IIS-FIBER-PROBE-ACCESS count=0 status=" + found);
+        }
+
         return _release!();
     }
 }

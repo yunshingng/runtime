@@ -12,7 +12,7 @@ var app = builder.Build();
 // into the runtime assembly during the local test build, not into the SDK reference pack.
 var kernelDebugEnableMethod = typeof(IISServerOptions).Assembly
     .GetType("Microsoft.AspNetCore.Server.IIS.Core.IO.IisManagedTtdMarkers", throwOnError: false)?
-    .GetMethod("EnableKernelDebuggerBreakpoint", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static);
+    .GetMethod("EnableKernelDebuggerBreakpoint", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
 
 // Loopback-only guard applies even if IIS is accidentally bound to another address.
 app.Use(async (context, next) =>

@@ -352,7 +352,7 @@ int main(int argc, char** argv)
 
         std::ofstream output(outputPath, std::ios::out | std::ios::trunc);
         if (!output) throw std::runtime_error("Cannot create output CSV: " + outputPath);
-        output << "sequence,branch,chunks,return_sequence,return_step,post_gc_sequence,post_gc_step,completion_entry_sequence,completion_entry_step,completion_exit_sequence,completion_exit_step,access_sequence,access_step,address,size,access,phase,pc,instruction_bytes,descriptor_bytes_at_access,thread_id,module\n";
+        output << "sequence,branch,chunks,return_sequence,return_step,post_gc_sequence,post_gc_step,completion_entry_sequence,completion_entry_step,completion_exit_sequence,completion_exit_step,access_sequence,access_step,address,size,access,phase,pc,instruction_bytes,descriptor_bytes_at_access,descriptor_offset,chunk_index,field_offset,rdx,rsp,rcx,rax,r8,thread_id,module\n";
         UniqueCursor pcCursor{ engine->NewCursor() };
         if (!pcCursor) throw std::runtime_error("Failed to create TTD cursor for instruction attribution.");
 
@@ -452,6 +452,20 @@ int main(int argc, char** argv)
                         16, static_cast<uint64_t>(descriptorRange.Memory.Size)));
                     descriptorBytesAtAccess = FormatBytes(bytes, byteCount);
                 }
+
+                // Capture the live instruction register state. For x64, AMD64_CONTEXT
+                // exposes RDX (base register for MOV r8d,[rdx]) and RSP (current stack).
+                RegisterContext const registerContext = pcCursor->GetCrossPlatformContext();
+                auto const* x64Context = reinterpret_cast<AMD64_CONTEXT const*>(&registerContext);
+                const uint64_t rdx = static_cast<uint64_t>(x64Context->Rdx);
+                const uint64_t rsp = static_cast<uint64_t>(x64Context->Rsp);
+                const uint64_t rcx = static_cast<uint64_t>(x64Context->Rcx);
+                const uint64_t rax = static_cast<uint64_t>(x64Context->Rax);
+                const uint64_t r8 = static_cast<uint64_t>(x64Context->R8);
+                const uint64_t descriptorOffset = event.address - op.descriptors;
+                const uint64_t chunkIndex = descriptorOffset / 32;
+                const uint64_t fieldOffset = descriptorOffset % 32;
+
                 const auto module = ModuleForPc(*engine, pc, event.position);
                 const std::wstring moduleName = module;
                 std::string narrowModule;
@@ -482,6 +496,13 @@ int main(int argc, char** argv)
                        << "0x" << std::hex << pc << std::dec << ","
                        << "\"" << instructionBytes << "\","
                        << "\"" << descriptorBytesAtAccess << "\","
+                       << "0x" << std::hex << descriptorOffset << std::dec << ","
+                       << chunkIndex << "," << fieldOffset << ","
+                       << "0x" << std::hex << rdx << ","
+                       << "0x" << std::hex << rsp << ","
+                       << "0x" << std::hex << rcx << ","
+                       << "0x" << std::hex << rax << ","
+                       << "0x" << std::hex << r8 << std::dec << ","
                        << event.threadId << "," << narrowModule << "\n";
 
                 ++totalDescriptorAccesses;

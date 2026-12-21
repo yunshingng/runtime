@@ -1,0 +1,63 @@
+name: IIS KD native probe build
+
+on:
+  push:
+    branches:
+      - research/iis-kernel-descriptor-breakpoint-20261221
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build x64 KD probe DLL
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - name: Checkout native probe source
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: iis-managed-only
+          sparse-checkout-cone-mode: true
+
+      - name: Build and verify x64 native probe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $programFilesX86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
+          $vswhere = Join-Path $programFilesX86 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (-not (Test-Path -LiteralPath $vswhere)) { throw "vswhere.exe not found: $vswhere" }
+          $vsInstall = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsInstall) { throw 'Visual Studio x64 C++ tools were not found.' }
+          $vcvars = Join-Path $vsInstall 'VC\Auxiliary\Build\vcvars64.bat'
+          if (-not (Test-Path -LiteralPath $vcvars)) { throw "vcvars64.bat not found: $vcvars" }
+
+          $source = Join-Path $env:GITHUB_WORKSPACE 'iis-managed-only\guard-probe.cpp'
+          $outDir = Join-Path $env:RUNNER_TEMP 'iis-kd-native-probe'
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $dll = Join-Path $outDir 'IisGuardProbe.dll'
+          $headers = Join-Path $outDir 'headers.txt'
+          $exports = Join-Path $outDir 'exports.txt'
+          $command = 'call "' + $vcvars + '" && cl.exe /nologo /LD /MT /EHsc /std:c++17 /O2 /W4 "' + $source + '" /link /OUT:"' + $dll + '" && dumpbin /headers "' + $dll + '" > "' + $headers + '" && dumpbin /exports "' + $dll + '" > "' + $exports + '"'
+          & $env:ComSpec /d /s /c $command
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $dll)) { throw "Native probe build failed: $LASTEXITCODE" }
+
+          if ((Get-Content -Raw $headers) -notmatch '8664 machine \(x64\)') { throw 'IisGuardProbe.dll is not x64.' }
+          $exportText = Get-Content -Raw $exports
+          foreach ($symbol in @('GuardProbeBreakOnPendingReturn','g_KdBreakSequence','g_KdDescriptorAddress','g_KdDescriptorBytes','g_KdCompletionEntryMarker','g_KdFirstDescriptorSnapshot')) {
+            if ($exportText -notmatch [regex]::Escape($symbol)) { throw "Missing required KD export: $symbol" }
+          }
+
+          $hash = (Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash
+          [ordered]@{ file='IisGuardProbe.dll'; architecture='x64'; sha256=$hash; kdBreakHook='GuardProbeBreakOnPendingReturn'; exports=@('g_KdBreakSequence','g_KdDescriptorAddress','g_KdDescriptorBytes','g_KdCompletionEntryMarker','g_KdFirstDescriptorSnapshot') } |
+            ConvertTo-Json -Depth 5 | Set-Content -Encoding UTF8 (Join-Path $outDir 'probe-manifest.json')
+          Write-Host "KD_PROBE_BUILD=PASS SHA256=$hash"
+
+      - name: Upload KD probe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: iis-kd-native-probe
+          path: ${{ runner.temp }}/iis-kd-native-probe/**
+          if-no-files-found: error
+          retention-days: 7

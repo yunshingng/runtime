@@ -549,7 +549,13 @@ try {
         $wsArgs = @()
         if ($python.Name -eq 'py.exe') { $wsArgs += '-3' }
         $wsArgs += @($wsClient,'--url',"$($baseUrl -replace '^http','ws')/websocket-stream?size=16777216&iterations=4",'--delay-ms','5','--receive-buffer','32768')
+        $wsHeapPoisonMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-poison-heap-descriptors'
+        'Overwrite original WebSocket descriptor arrays after fixed() exits.' | Set-Content -Encoding UTF8 $wsHeapPoisonMarkerPath
+        try {
         $wsProcess = Start-Process -FilePath $python.Source -ArgumentList $wsArgs -PassThru -NoNewWindow -RedirectStandardOutput $wsOut -RedirectStandardError $wsErr
+        } finally {
+            Remove-Item $wsHeapPoisonMarkerPath -Force -ErrorAction SilentlyContinue
+        }
         if (-not $wsProcess.WaitForExit(240000)) {
             Stop-Process -Id $wsProcess.Id -Force -ErrorAction SilentlyContinue
             throw 'WebSocket slow-reader validation timed out.'
@@ -579,6 +585,17 @@ try {
         $stage = 'run-heap-natural-control'
         Say "STAGE=$stage"
         Run-IntegrityCase 'ttd-heap-natural-request' '/stream-segments?segments=243&segmentSize=65536' 'segments' 1 65536 128 243 65536
+
+        # Poison the ORIGINAL managed descriptor array immediately after fixed() exits.
+        $heapPoisonMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-poison-heap-descriptors'
+        'Overwrite original heap descriptors after fixed() scope exit.' | Set-Content -Encoding UTF8 $heapPoisonMarkerPath
+        try {
+            $stage = 'run-heap-post-fixed-poison'
+            Say "STAGE=$stage"
+            Run-IntegrityCase 'ttd-heap-post-fixed-poison' '/stream-segments?segments=243&segmentSize=65536' 'segments' 1 65536 128 243 65536
+        } finally {
+            Remove-Item $heapPoisonMarkerPath -Force -ErrorAction SilentlyContinue
+        }
 
         # Exercise WebSocketWriteOperation -> HttpWebsocketsWriteBytes while TTD records
         # the original stack/array descriptor addresses (no guard-page substitution).

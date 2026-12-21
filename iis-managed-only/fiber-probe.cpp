@@ -11,6 +11,7 @@ namespace
 {
     constexpr SIZE_T kFiberStackReserve = 1024 * 1024;
     constexpr SIZE_T kFiberStackCommit = 64 * 1024;
+    constexpr DWORD kGuardPageViolation = 0x80000001u;
 
     struct GuardEvent
     {
@@ -39,7 +40,7 @@ namespace
         }
 
         PEXCEPTION_RECORD record = exceptionPointers->ExceptionRecord;
-        if (record->ExceptionCode != STATUS_GUARD_PAGE_VIOLATION || record->NumberParameters < 2)
+        if (record->ExceptionCode != kGuardPageViolation || record->NumberParameters < 2)
         {
             return EXCEPTION_CONTINUE_SEARCH;
         }

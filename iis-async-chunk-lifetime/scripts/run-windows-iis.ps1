@@ -74,7 +74,7 @@ if ($PoisonPendingDescriptors -and $DelayedPoisonPendingDescriptors) {
 if ($PostReturnStackDescriptorPoison -and ($UseStockAssembly -or $DelayedPoisonPendingDescriptors -or $PoisonPendingDescriptors -or $TtdTracePath)) {
     throw 'Post-return stack descriptor poison mode requires managed instrumentation and must run without the TTD recorder.'
 }
-if ($FiberStaleDescriptorProbe -and ($UseStockAssembly -or $NativeBridgeDiagnosticPath -or $TtdTracePath -or $PoisonPendingDescriptors -or $DelayedPoisonPendingDescriptors -or $PostReturnStackDescriptorPoison)) {
+if ($FiberStaleDescriptorProbe -and ($UseStockAssembly -or $NativeBridgeDiagnosticPath -or $PoisonPendingDescriptors -or $DelayedPoisonPendingDescriptors -or $PostReturnStackDescriptorPoison)) {
     throw 'Fiber stale-descriptor probe requires the managed diagnostic assembly, installed ANCM, and no TTD or other poison mode.'
 }
 

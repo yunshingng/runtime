@@ -29,7 +29,7 @@ jobs:
       RUNTIME_VERSION: '10.0.16'
       SOURCE_REF: 'v10.0.16'
       TARGET_FRAMEWORK: 'net10.0'
-      RECORD_TTD: ${{ inputs.record_ttd != false }}
+      RECORD_TTD: 'true'
 
     steps:
       - name: Verify isolated elevated Windows runner
@@ -184,7 +184,7 @@ jobs:
           Write-Host "NATIVE_GUARD_PROBE=$dll SHA256=$hash"
 
       - name: Install Microsoft TTD recorder
-        if: ${{ inputs.record_ttd == true }}
+        if: true
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -639,7 +639,7 @@ jobs:
           Write-Host "P0_CRASH_DUMPS=$(if ($runnerSummary) {$runnerSummary.w3wpCrashDumps} else {'UNKNOWN'}) APP_EVENTS=$(if ($runnerSummary) {$runnerSummary.w3wpApplicationEvents} else {'UNKNOWN'})"
 
       - name: Replay exact descriptor ranges
-        if: ${{ always() && inputs.record_ttd == true }}
+        if: ${{ always() && env.RECORD_TTD == 'true' }}
         id: ttd_analysis
         shell: pwsh
         run: |

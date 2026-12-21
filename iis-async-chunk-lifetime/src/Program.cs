@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Builder;
 using System.Net;
+using System.Net.WebSockets;
 using System.Diagnostics;
 using Microsoft.AspNetCore.Server.IIS;
 using System.Text;
@@ -7,6 +8,7 @@ using Microsoft.AspNetCore.Http.Features;
 
 var builder = WebApplication.CreateBuilder(args);
 var app = builder.Build();
+app.UseWebSockets();
 
 // Loopback-only guard applies even if IIS is accidentally bound to another address.
 app.Use(async (context, next) =>
@@ -83,6 +85,33 @@ app.MapGet("/stream-segments", async (HttpContext context) =>
         writer.Advance(segmentSize);
     }
     await writer.FlushAsync(context.RequestAborted);
+});
+
+
+app.MapGet("/websocket-stream", async (HttpContext context) =>
+{
+    if (!context.WebSockets.IsWebSocketRequest)
+    {
+        context.Response.StatusCode = StatusCodes.Status400BadRequest;
+        await context.Response.WriteAsync("WebSocket upgrade required");
+        return;
+    }
+
+    using var webSocket = await context.WebSockets.AcceptWebSocketAsync();
+    var size = ParseBounded(context.Request.Query["size"].ToString(), 8 * 1024 * 1024, 65536, 16 * 1024 * 1024);
+    var iterations = ParseBounded(context.Request.Query["iterations"].ToString(), 4, 1, 16);
+    var payload = new byte[size];
+    payload.AsSpan().Fill((byte)'W');
+
+    for (var i = 0; i < iterations && !context.RequestAborted.IsCancellationRequested; i++)
+    {
+        await webSocket.SendAsync(payload.AsMemory(), WebSocketMessageType.Binary, true, context.RequestAborted);
+    }
+
+    if (webSocket.State == WebSocketState.Open)
+    {
+        await webSocket.CloseAsync(WebSocketCloseStatus.NormalClosure, "websocket test complete", CancellationToken.None);
+    }
 });
 
 app.MapGet("/gc-pressure", async (HttpContext context) =>

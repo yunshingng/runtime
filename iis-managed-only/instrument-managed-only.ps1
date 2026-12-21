@@ -101,11 +101,12 @@ $stackReplacement = @'
                     DiagnosticChunkCount = chunkCount;
                     DiagnosticDescriptorSize = sizeof(HTTP_DATA_CHUNK);
                     DiagnosticHeapArray = false;
-                    if (System.IO.File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors"))
-                    {
-                        var descriptorByteCount = checked(chunkCount * sizeof(HTTP_DATA_CHUNK));
-                        DiagnosticDescriptorSnapshot = new ReadOnlySpan<byte>((void*)chunks, descriptorByteCount).ToArray();
-                    }
+                    // Snapshot the first descriptor before the stackalloc frame returns.
+                    // The KD hook later copies this snapshot to exported native symbols so
+                    // WinDbg can distinguish the original descriptor from reused stack data.
+                    DiagnosticSequence = IisManagedTtdMarkers.AllocateSequence();
+                    var descriptorByteCount = checked(chunkCount * sizeof(HTTP_DATA_CHUNK));
+                    DiagnosticDescriptorSnapshot = new ReadOnlySpan<byte>((void*)chunks, descriptorByteCount).ToArray();
                 }
             }
 '@

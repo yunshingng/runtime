@@ -504,6 +504,9 @@ try {
         $heapGuardMarkerPath = Join-Path $nativeTraceDirectory 'enable-guard-page-heap-descriptors'
         $guardPoisonMarkerPath = Join-Path $publish 'enable-guard-page-descriptor-poison'
         New-Item -ItemType Directory -Force -Path $nativeTraceDirectory | Out-Null
+        $guardMarkerReadGrant = 'IIS AppPool\\' + $poolName + ':(OI)(CI)RX'
+        & icacls.exe $nativeTraceDirectory /grant $guardMarkerReadGrant | Out-File (Join-Path $evidenceRoot 'guard-marker-acl.txt')
+        if ($LASTEXITCODE -ne 0) { throw 'Could not grant the IIS app pool read access to guard-page marker files.' }
 
         try {
             'Use a dedicated guarded descriptor backing for the stack branch.' | Set-Content -Encoding UTF8 $stackGuardMarkerPath

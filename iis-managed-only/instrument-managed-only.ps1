@@ -178,22 +178,23 @@ $heapReplacement = @'
                         DiagnosticHeapArray = true;
                     }
                 }
-                // The original managed array is now unpinned: mark its exact production
-                // lifetime boundary before any further instrumentation, GC, or poisoning.
-                if (completionExpected)
-                {
-                    IisManagedTtdMarkers.MarkHeapDescriptorScopeExit(DiagnosticSequence);
-                }
-                // Poison immediately after fixed() has ended. The array remains strongly
-                // rooted by this local until KeepAlive, but the original address is no
-                // longer pinned, matching the lifetime boundary under investigation.
+                // Poison as the very first action after fixed() exits. Do not call a helper
+                // or allocate before this write: the original array is now unpinned and a
+                // GC could otherwise move it before we touch its exact former address.
                 if (completionExpected && poisonHeapDescriptors)
                 {
                     var descriptorByteCount = checked(chunkCount * sizeof(HTTP_DATA_CHUNK));
                     new Span<byte>((void*)DiagnosticDescriptorAddress, descriptorByteCount).Fill(0xA5);
                     DiagnosticPoisonApplied = true;
                     Console.Error.WriteLine(
-                        $"IIS-POST-RETURN-HEAP-DESCRIPTOR-OVERWRITE sequence={DiagnosticSequence} descriptors=0x{unchecked((ulong)DiagnosticDescriptorAddress):X} bytes={descriptorByteCount} stage=after-fixed-scope-exit-before-InvokeOperation-return pattern=0xA5");
+                        "IIS-POST-RETURN-HEAP-DESCRIPTOR-OVERWRITE sequence=" + DiagnosticSequence +
+                        " descriptors=0x" + unchecked((ulong)DiagnosticDescriptorAddress).ToString("X") +
+                        " bytes=" + descriptorByteCount + " stage=immediately-after-fixed-scope-exit pattern=0xA5");
+                }
+                // Mark the exact production fixed-scope boundary after the immediate poison.
+                if (completionExpected)
+                {
+                    IisManagedTtdMarkers.MarkHeapDescriptorScopeExit(DiagnosticSequence);
                 }
                 GC.KeepAlive(chunks);
             }

@@ -427,7 +427,7 @@ try {
         if ($integrityOutput -notmatch '(?m)^RESULT=PASS\b' -or $integrityOutput -match '(?m)^RESULT=FAIL') {
             throw "Response integrity test failed: $Name. $integrityOutput $integrityError"
         }
-        if ($Name -eq 'ttd-stack-post-return-descriptor-poison') {
+        if ($Name -eq 'ttd-stack-post-return-descriptor-poison' -and $Mode -ne 'structure-poison-stream') {
             [void]$poisonCaseResults.Add('ttd-stack-post-return-descriptor-poison=NO_CORRUPTION')
         }
         if ($Mode -eq 'poison-segments') {
@@ -571,7 +571,7 @@ try {
         try {
             $stage = 'run-post-return-stack-poison'
             Say "STAGE=$stage"
-            Run-IntegrityCase 'ttd-stack-post-return-descriptor-poison' '/stream?size=65536&iterations=304' 'stream' 1 65536 304
+            Run-IntegrityCase 'ttd-stack-post-return-descriptor-poison' '/stream?size=65536&iterations=304' 'structure-poison-stream' 1 65536 304
         } finally {
             Remove-Item $postReturnStackPoisonMarkerPath -Force -ErrorAction SilentlyContinue
         }
@@ -586,7 +586,7 @@ try {
         try {
             $stage = 'run-heap-post-fixed-poison'
             Say "STAGE=$stage"
-            Run-IntegrityCase 'ttd-heap-post-fixed-poison' '/stream-segments?segments=243&segmentSize=65536' 'segments' 1 65536 128 243 65536
+            Run-IntegrityCase 'ttd-heap-post-fixed-poison' '/stream-segments?segments=243&segmentSize=65536' 'structure-poison-segments' 1 65536 128 243 65536
         } finally {
             Remove-Item $heapPoisonMarkerPath -Force -ErrorAction SilentlyContinue
         }

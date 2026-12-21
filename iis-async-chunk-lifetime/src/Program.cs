@@ -41,13 +41,14 @@ app.MapGet("/direct-write", async (HttpContext context) =>
     context.Response.ContentType = "application/octet-stream";
     context.Response.Headers.CacheControl = "no-cache, no-store";
 
-    // A single Body.WriteAsync call creates one production write operation.
-    // The size is large enough to cross the normal buffered-write threshold,
-    // while its descriptor count stays on the stackalloc path.
+    // One contiguous PipeWriter buffer and one FlushAsync call exercise the
+    // production AsyncIOEngine path while producing a single HTTP_DATA_CHUNK.
     var size = ParseBounded(context.Request.Query["size"].ToString(), 278528, 65536, 1048576);
-    var payload = GC.AllocateUninitializedArray<byte>(size);
-    payload.AsSpan().Fill((byte)'S');
-    await context.Response.Body.WriteAsync(payload.AsMemory(), context.RequestAborted);
+    var writer = context.Response.BodyWriter;
+    var memory = writer.GetMemory(size);
+    memory.Span[..size].Fill((byte)'S');
+    writer.Advance(size);
+    await writer.FlushAsync(context.RequestAborted);
 });
 
 app.MapGet("/stream", async (HttpContext context) =>

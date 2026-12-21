@@ -3,6 +3,7 @@
 #define DBG_ASSERT(cond) assert(cond)
 #include <Formatters.h>
 #include <TTD/IReplayEngineStl.h>
+#include <TTD/IReplayEngineRegisters.h>
 #include <ReplayHelpers.h>
 #include <algorithm>
 #include <cctype>

@@ -658,7 +658,7 @@ jobs:
           $afterReturn = @($rows | Where-Object { $_.phase -in @('AFTER_RETURN_BEFORE_POST_GC','AFTER_POST_GC_BEFORE_CALLBACK') })
           $reads = @($afterReturn | Where-Object { $_.access -eq 'READ' })
           $postGcReads = @($afterReturn | Where-Object { $_.phase -eq 'AFTER_POST_GC_BEFORE_CALLBACK' -and $_.access -eq 'READ' })
-          $nativePattern = '(aspnetcorev2_inprocess|iiscore|w3core|webengine4|webengine|httpapi|ntdll|kernelbase|kernel32|w3wp\.exe)'
+          $nativePattern = '(?i)(aspnetcorev2_inprocess|aspnetcorev2|iiscore|w3core|webengine4|webengine)\.dll'
           $nativeReads = @($reads | Where-Object { $_.module -match $nativePattern -and $_.pc -match '^0x[0-9a-fA-F]+$' })
           $stackNativeReads = @($nativeReads | Where-Object { $_.branch -eq 'stack' })
           $heapInvalidatedSequences = @()

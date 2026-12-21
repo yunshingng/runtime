@@ -506,7 +506,7 @@ if ($FiberStaleDescriptorProbe) {
     if ($DirectStackTtdProbe) {
         $stage = 'direct-production-stackalloc-single-write-ttd-probe'
         Say "STAGE=$stage"
-        Run-IntegrityCase 'direct-production-stackalloc-single-write' '/stream-segments?segments=17&segmentSize=65536' 'segments' 1 65536 128 17 65536
+        Run-IntegrityCase 'direct-production-stackalloc-single-write' '/stream-segments?segments=17&segmentSize=4096' 'segments' 1 65536 128 17 4096
     } elseif ($FiberStaleDescriptorProbe) {
         $stage = 'fiber-stack-reclaim-descriptor-probe'
         Say "STAGE=$stage"

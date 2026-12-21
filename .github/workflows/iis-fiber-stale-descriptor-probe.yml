@@ -1,0 +1,189 @@
+name: IIS native stale HTTP_DATA_CHUNK descriptor probe (Fiber stack reclaim)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: iis-fiber-stale-descriptor-${{ github.ref }}-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  fiber-stack-reclaim:
+    name: Native async descriptor lifetime probe
+    runs-on: windows-2025
+    timeout-minutes: 120
+    env:
+      RUNTIME_VERSION: '10.0.16'
+      SOURCE_REF: 'v10.0.16'
+      TARGET_FRAMEWORK: 'net10.0'
+
+    steps:
+      - name: Verify isolated elevated Windows runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:OS -ne 'Windows_NT') { throw 'Windows is required.' }
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+          if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            throw "Runner identity '$($identity.Name)' is not elevated."
+          }
+          $os = Get-CimInstance Win32_OperatingSystem
+          Write-Host "RUNNER=$env:RUNNER_NAME OS=$($os.Caption) BUILD=$($os.BuildNumber) IDENTITY=$($identity.Name)"
+
+      - name: Checkout isolated Fiber probe branch
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            iis-managed-only
+            iis-async-chunk-lifetime
+          sparse-checkout-cone-mode: true
+
+      - name: Clone exact ASP.NET Core release source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git config --global core.longpaths true
+          $source = Join-Path $env:RUNNER_TEMP 'aspnetcore-fiber-probe'
+          if (Test-Path $source) { Remove-Item -LiteralPath $source -Recurse -Force }
+          git -c core.longpaths=true clone --depth 1 --branch $env:SOURCE_REF https://github.com/dotnet/aspnetcore.git $source
+          if ($LASTEXITCODE -ne 0) { throw 'ASP.NET Core source clone failed.' }
+          "ASPNETCORE_SOURCE=$source" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          git -C $source rev-parse HEAD
+
+      - name: Set up exact .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.115'
+
+      - name: Enable IIS and install matching Hosting Bundle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Get-Command Install-WindowsFeature -ErrorAction SilentlyContinue) {
+            $features = @('Web-Server','Web-WebSockets','Web-Http-Logging','Web-Mgmt-Tools','Web-Scripting-Tools')
+            $missing = @(Get-WindowsFeature -Name $features | Where-Object { -not $_.Installed })
+            if ($missing.Count -gt 0) {
+              Install-WindowsFeature -Name $missing.Name -IncludeManagementTools | Out-File (Join-Path $env:RUNNER_TEMP 'iis-features.txt')
+            }
+          } elseif (Get-Command Enable-WindowsOptionalFeature -ErrorAction SilentlyContinue) {
+            foreach ($feature in @('IIS-WebServerRole','IIS-WebServer','IIS-CommonHttpFeatures','IIS-HttpErrors','IIS-HttpLogging','IIS-WebSockets','IIS-ManagementConsole','IIS-ManagementScriptingTools')) {
+              Enable-WindowsOptionalFeature -Online -FeatureName $feature -All -NoRestart | Out-Null
+            }
+          } else {
+            throw 'No IIS feature-management cmdlets are available.'
+          }
+
+          $runtime = $env:RUNTIME_VERSION
+          $inProcess = Join-Path $env:ProgramFiles "dotnet\shared\Microsoft.AspNetCore.App\$runtime"
+          $modules = @()
+          if (Test-Path -LiteralPath $inProcess) {
+            $modules = @(Get-ChildItem -LiteralPath $inProcess -Filter 'aspnetcorev2_inprocess.dll' -File -Recurse -ErrorAction SilentlyContinue)
+          }
+          $runtimePresent = [bool](@(& dotnet --list-runtimes 2>&1) | Select-String -SimpleMatch "Microsoft.AspNetCore.App $runtime ")
+          $programFilesX86 = [Environment]::GetFolderPath('ProgramFilesX86')
+          $ancmCandidates = @(
+            "$env:ProgramFiles\IIS\Asp.Net Core Module\V2\aspnetcorev2.dll",
+            "$programFilesX86\IIS\Asp.Net Core Module\V2\aspnetcorev2.dll"
+          ) | Where-Object { Test-Path -LiteralPath $_ }
+          if ($modules.Count -eq 0 -or -not $runtimePresent -or $ancmCandidates.Count -eq 0) {
+            $installer = Join-Path $env:RUNNER_TEMP "dotnet-hosting-$runtime-win.exe"
+            $uri = "https://builds.dotnet.microsoft.com/dotnet/aspnetcore/Runtime/$runtime/dotnet-hosting-$runtime-win.exe"
+            Invoke-WebRequest -Uri $uri -OutFile $installer -TimeoutSec 300
+            $signature = Get-AuthenticodeSignature -FilePath $installer
+            if ($signature.Status -ne 'Valid') { throw "Hosting Bundle signature invalid: $($signature.Status)" }
+            $proc = Start-Process -FilePath $installer -ArgumentList @('/install','/quiet','/norestart','OPT_NO_X86=1') -PassThru -Wait
+            if ($proc.ExitCode -notin @(0,3010)) { throw "Hosting Bundle installer failed: $($proc.ExitCode)" }
+            $reset = Start-Process -FilePath (Join-Path $env:WINDIR 'System32\iisreset.exe') -ArgumentList '/restart' -PassThru -Wait -NoNewWindow
+            if ($reset.ExitCode -ne 0) { throw 'iisreset failed after Hosting Bundle installation.' }
+          }
+          $modules = @(Get-ChildItem -LiteralPath $inProcess -Filter 'aspnetcorev2_inprocess.dll' -File -Recurse -ErrorAction SilentlyContinue)
+          if ($modules.Count -eq 0) { throw "Installed in-process ANCM for $runtime was not found under $inProcess." }
+          $preferred = @($modules | Where-Object { $_.FullName -match '\\runtimes\\win-x64\\native\\aspnetcorev2_inprocess\.dll$' })
+          if ($preferred.Count -eq 1) { $modulePath = $preferred[0].FullName }
+          elseif ($modules.Count -eq 1) { $modulePath = $modules[0].FullName }
+          else { throw 'Ambiguous in-process ANCM DLL selection.' }
+          $nativeHash = (Get-FileHash -LiteralPath $modulePath -Algorithm SHA256).Hash
+          "STOCK_ANCM_PATH=$modulePath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "STOCK_ANCM_SHA256=$nativeHash" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "STOCK_ANCM=$modulePath SHA256=$nativeHash"
+
+      - name: Build managed diagnostic IIS assembly
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & (Join-Path $env:GITHUB_WORKSPACE 'iis-managed-only\build-managed-only.ps1') -AspNetCoreRoot $env:ASPNETCORE_SOURCE -RuntimeVersion $env:RUNTIME_VERSION -TargetFramework $env:TARGET_FRAMEWORK
+
+      - name: Build native guard and Fiber stack-reclaim probes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $programFilesX86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
+          $vswhere = Join-Path $programFilesX86 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (-not (Test-Path -LiteralPath $vswhere)) { throw "vswhere.exe not found: $vswhere" }
+          $vsInstall = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsInstall) { throw 'Visual Studio installation with C++ tools was not found.' }
+          $vcvars = Join-Path $vsInstall 'VC\Auxiliary\Build\vcvars64.bat'
+          if (-not (Test-Path -LiteralPath $vcvars)) { throw "vcvars64.bat not found: $vcvars" }
+
+          $guardSource = Join-Path $env:GITHUB_WORKSPACE 'iis-managed-only\guard-probe.cpp'
+          $fiberSource = Join-Path $env:GITHUB_WORKSPACE 'iis-managed-only\fiber-probe.cpp'
+          $outDir = Join-Path $env:RUNNER_TEMP 'iis-fiber-probes'
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $guardDll = Join-Path $outDir 'IisGuardProbe.dll'
+          $fiberDll = Join-Path $outDir 'IisFiberProbe.dll'
+          $fiberHeaders = Join-Path $outDir 'fiber-headers.txt'
+          $command = 'call "' + $vcvars + '" && ' +
+            'cl.exe /nologo /LD /MT /EHsc /std:c++17 /O2 /W4 "' + $guardSource + '" /link /OUT:"' + $guardDll + '" && ' +
+            'cl.exe /nologo /LD /MT /EHsc /std:c++17 /O2 /W4 "' + $fiberSource + '" /link /OUT:"' + $fiberDll + '" && ' +
+            'dumpbin /headers "' + $fiberDll + '" > "' + $fiberHeaders + '"'
+          & $env:ComSpec /d /s /c $command
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $guardDll) -or -not (Test-Path $fiberDll)) {
+            throw "Native probe build failed with exit code $LASTEXITCODE."
+          }
+          if ((Get-Content -Raw $fiberHeaders) -notmatch '8664 machine \(x64\)') {
+            throw 'Native Fiber probe DLL is not x64.'
+          }
+          $guardHash = (Get-FileHash -LiteralPath $guardDll -Algorithm SHA256).Hash
+          $fiberHash = (Get-FileHash -LiteralPath $fiberDll -Algorithm SHA256).Hash
+          "IIS_GUARD_PROBE_DLL=$guardDll" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "IIS_GUARD_PROBE_SHA256=$guardHash" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "IIS_FIBER_PROBE_DLL=$fiberDll" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "IIS_FIBER_PROBE_SHA256=$fiberHash" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "IIS_GUARD_PROBE=$guardDll SHA256=$guardHash"
+          Write-Host "IIS_FIBER_PROBE=$fiberDll SHA256=$fiberHash"
+
+      - name: Run IIS native stale-descriptor probe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $script = Join-Path $env:GITHUB_WORKSPACE 'iis-async-chunk-lifetime\scripts\run-windows-iis.ps1'
+          $windowsPowerShell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+          $arguments = @(
+            '-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-File',$script,
+            '-LabRoot',(Join-Path $env:GITHUB_WORKSPACE 'iis-async-chunk-lifetime'),
+            '-AspNetCoreRoot',$env:ASPNETCORE_SOURCE,
+            '-RuntimeVersion',$env:RUNTIME_VERSION,
+            '-TargetFramework',$env:TARGET_FRAMEWORK,
+            '-Port','8087',
+            '-ClientSeconds','90',
+            '-EvidenceName','fiber-stack-reclaim',
+            '-FiberStaleDescriptorProbe'
+          )
+          & $windowsPowerShell @arguments
+          if ($LASTEXITCODE -ne 0) { throw "Fiber stale-descriptor validation failed with exit code $LASTEXITCODE." }
+
+      - name: Upload Fiber stale-descriptor evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: iis-fiber-stale-descriptor-evidence
+          path: |
+            iis-async-chunk-lifetime/evidence/fiber-stack-reclaim/**
+          if-no-files-found: warn
+          retention-days: 7
+          compression-level: 6

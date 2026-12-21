@@ -502,7 +502,7 @@ if ($FiberStaleDescriptorProbe) {
     if ($FiberStaleDescriptorProbe) {
         $stage = 'fiber-stack-reclaim-descriptor-probe'
         Say "STAGE=$stage"
-        Run-IntegrityCase 'fiber-stack-reclaim-descriptor-probe' '/stream-segments?segments=19&segmentSize=1048576' 'structure-poison-segments' 1 65536 128 19 1048576
+        Run-IntegrityCase 'fiber-stack-reclaim-descriptor-probe' '/stream-segments?segments=19&segmentSize=458752' 'structure-poison-segments' 1 65536 128 19 458752
     } elseif ($UseStockAssembly) {
         # The Pipe sequence exposes separate stack/heap descriptor counts; assert
         # threshold classes rather than brittle exact counts.

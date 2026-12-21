@@ -503,16 +503,14 @@ if ($FiberStaleDescriptorProbe) {
         }
     }
 
-    if ($FiberStaleDescriptorProbe) {
-        $stage = 'fiber-stack-reclaim-descriptor-probe'
+    if ($DirectStackTtdProbe) {
         $stage = 'direct-production-stackalloc-single-write-ttd-probe'
         Say "STAGE=$stage"
         Run-IntegrityCase 'direct-production-stackalloc-single-write' '/stream-segments?segments=1&segmentSize=458752' 'structure-poison-segments' 1 65536 128 1 458752
     } elseif ($FiberStaleDescriptorProbe) {
         $stage = 'fiber-stack-reclaim-descriptor-probe'
         Say "STAGE=$stage"
-        Run-IntegrityCase 'fiber-stack-reclaim-descriptor-probe' '/stream-segments?segments=19&segmentSize=458752' 'structure-poison-segments' 1 65536 128 19 458752
-    } elseif ($UseStockAssembly) {
+        Run-IntegrityCase 'fiber-stack-reclaim-descriptor-probe' '/stream-segments?segments=19&segmentSize=458752' 'structure-poison-segments' 1 65536 128 19 458752    } elseif ($UseStockAssembly) {
         # The Pipe sequence exposes separate stack/heap descriptor counts; assert
         # threshold classes rather than brittle exact counts.
         if ($PoisonPendingDescriptors) {
@@ -820,8 +818,8 @@ if ($FiberStaleDescriptorProbe) {
     $heapLarge = @($heap | Where-Object { $_ -match 'chunks=(\d+)' -and [int]$Matches[1] -ge 128 })
     $descriptorSizes = @($markers | ForEach-Object { if ($_ -match 'descriptorSize=(\d+)') { [int]$Matches[1] } } | Sort-Object -Unique)
     $dmp = @(Get-ChildItem $dumps -Filter '*.dmp' -ErrorAction SilentlyContinue)
-    if ($FiberStaleDescriptorProbe) {
-        if ($stack.Count -eq 0) { [void]$caseFailures.Add('No pending stack-descriptor samples were observed by the Fiber probe workload.') }    if ($DirectStackTtdProbe) {
+    if ($DirectStackTtdProbe) {
+        if ($pending.Count -ne 1) { [void]$caseFailures.Add("Expected exactly one pending response write; observed $($pending.Count).") }
         if ($stackSmall.Count -ne 1) { [void]$caseFailures.Add("Expected exactly one pending production stack descriptor write below 128 chunks; observed $($stackSmall.Count).") }
         if ($heap.Count -gt 0) { [void]$caseFailures.Add("Expected no heap descriptor writes in the one-segment direct-stack workload; observed $($heap.Count).") }
     } elseif ($FiberStaleDescriptorProbe) {

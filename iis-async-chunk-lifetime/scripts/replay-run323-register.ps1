@@ -23,7 +23,7 @@ $rows = @(Import-Csv -LiteralPath $csvPath)
 $candidateReads = @($rows | Where-Object {
     $_.access -eq 'READ' -and
     $_.phase -eq 'AFTER_POST_GC_BEFORE_CALLBACK' -and
-    $_.module -match '(?i)\\iiscore\.dll$' -and
+    $_.module -match '(?i)iiscore\.dll$' -and
     $_.pc -match '^0x[0-9a-fA-F]+$'
 })
 

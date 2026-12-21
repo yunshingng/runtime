@@ -2,12 +2,17 @@ using Microsoft.AspNetCore.Builder;
 using System.Net;
 using System.Diagnostics;
 using Microsoft.AspNetCore.Server.IIS;
-using Microsoft.AspNetCore.Server.IIS.Core.IO;
 using System.Text;
 using Microsoft.AspNetCore.Http.Features;
 
 var builder = WebApplication.CreateBuilder(args);
 var app = builder.Build();
+
+// Resolve this test-only hook reflectively because the public diagnostic type is injected
+// into the runtime assembly during the local test build, not into the SDK reference pack.
+var kernelDebugEnableMethod = typeof(IISServerOptions).Assembly
+    .GetType("Microsoft.AspNetCore.Server.IIS.Core.IO.IisManagedTtdMarkers", throwOnError: false)?
+    .GetMethod("EnableKernelDebuggerBreakpoint", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static);
 
 // Loopback-only guard applies even if IIS is accidentally bound to another address.
 app.Use(async (context, next) =>
@@ -73,7 +78,11 @@ app.MapGet("/stream-segments", async (HttpContext context) =>
     // Arm the one-shot kernel-debugger breakpoint only for this explicit loopback test request.
     if (string.Equals(context.Request.Query["kd"].ToString(), "1", StringComparison.Ordinal))
     {
-        IisManagedTtdMarkers.EnableKernelDebuggerBreakpoint();
+        if (kernelDebugEnableMethod is null)
+        {
+            throw new InvalidOperationException("The instrumented IIS assembly does not expose the kernel-debugger probe hook.");
+        }
+        kernelDebugEnableMethod.Invoke(null, null);
     }
     context.Response.ContentType = "application/octet-stream";
     context.Response.Headers.CacheControl = "no-cache, no-store";

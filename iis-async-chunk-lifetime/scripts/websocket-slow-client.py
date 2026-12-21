@@ -1,4 +1,4 @@
-import argparse, base64, hashlib, os, socket, struct, time, urllib.parse
+import argparse, base64, hashlib, os, socket, struct, sys, time, urllib.parse
 
 p = argparse.ArgumentParser()
 p.add_argument("--url", required=True)
@@ -6,6 +6,9 @@ p.add_argument("--delay-ms", type=int, default=5)
 p.add_argument("--receive-buffer", type=int, default=32768)
 a = p.parse_args()
 u = urllib.parse.urlparse(a.url)
+query = urllib.parse.parse_qs(u.query)
+expected_messages = int(query.get("iterations", ["4"])[0])
+expected_bytes = int(query.get("size", [str(8 * 1024 * 1024)])[0]) * expected_messages
 host = u.hostname or "127.0.0.1"
 port = u.port or 80
 path = u.path + (("?" + u.query) if u.query else "")
@@ -25,7 +28,9 @@ expected = base64.b64encode(hashlib.sha1((key+"258EAFA5-E914-47DA-95CA-C5AB0DC85
 if expected not in head:
     raise SystemExit("invalid Sec-WebSocket-Accept")
 total=0
+data_total=0
 messages=0
+close_received=False
 deadline=time.time()+180
 while time.time()<deadline:
     while len(buf)<2:
@@ -46,6 +51,7 @@ while time.time()<deadline:
         while len(buf)<4: buf+=s.recv(65536)
         mask,buf=buf[:4],buf[4:]
     remaining=length
+    frame_bytes=0
     while remaining:
         if not buf:
             b=s.recv(min(65536,remaining))
@@ -54,12 +60,19 @@ while time.time()<deadline:
         n=min(len(buf),remaining)
         chunk=buf[:n]; buf=buf[n:]
         if masked: chunk=bytes(v^mask[i%4] for i,v in enumerate(chunk))
-        total+=len(chunk); remaining-=n
+        total+=len(chunk); frame_bytes+=len(chunk); remaining-=n
         if a.delay_ms: time.sleep(a.delay_ms/1000)
-    if opcode in (1,2): messages+=1
-    if opcode==8: break
+    if opcode in (1,2):
+        messages+=1
+        data_total+=frame_bytes
+    if opcode==8:
+        close_received=True
+        break
     if opcode==9:
         # A pong is optional for this one-way local validation workload.
         pass
-print(f"WEBSOCKET_RESULT=PASS bytes={total} messages={messages}")
 s.close()
+if messages != expected_messages or data_total != expected_bytes or not close_received:
+    print(f"WEBSOCKET_RESULT=FAIL data_bytes={data_total} expected_bytes={expected_bytes} messages={messages} expected_messages={expected_messages} close={close_received} total_frame_bytes={total}", file=sys.stderr)
+    raise SystemExit(4)
+print(f"WEBSOCKET_RESULT=PASS bytes={data_total} messages={messages} close={close_received}")

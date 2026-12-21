@@ -549,13 +549,7 @@ try {
         $wsArgs = @()
         if ($python.Name -eq 'py.exe') { $wsArgs += '-3' }
         $wsArgs += @($wsClient,'--url',"$($baseUrl -replace '^http','ws')/websocket-stream?size=16777216&iterations=4",'--delay-ms','5','--receive-buffer','32768')
-        $wsHeapPoisonMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-poison-heap-descriptors'
-        'Overwrite original WebSocket descriptor arrays after fixed() exits.' | Set-Content -Encoding UTF8 $wsHeapPoisonMarkerPath
-        try {
         $wsProcess = Start-Process -FilePath $python.Source -ArgumentList $wsArgs -PassThru -NoNewWindow -RedirectStandardOutput $wsOut -RedirectStandardError $wsErr
-        } finally {
-            Remove-Item $wsHeapPoisonMarkerPath -Force -ErrorAction SilentlyContinue
-        }
         if (-not $wsProcess.WaitForExit(240000)) {
             Stop-Process -Id $wsProcess.Id -Force -ErrorAction SilentlyContinue
             throw 'WebSocket slow-reader validation timed out.'
@@ -607,17 +601,23 @@ try {
         $wsArgs = @()
         if ($python.Name -eq 'py.exe') { $wsArgs += '-3' }
         $wsArgs += @($wsClient,'--url',"$($baseUrl -replace '^http','ws')/websocket-stream?size=16777216&iterations=4",'--delay-ms','5','--receive-buffer','32768')
-        $wsProcess = Start-Process -FilePath $python.Source -ArgumentList $wsArgs -PassThru -NoNewWindow -RedirectStandardOutput $wsOut -RedirectStandardError $wsErr
-        if (-not $wsProcess.WaitForExit(240000)) {
-            Stop-Process -Id $wsProcess.Id -Force -ErrorAction SilentlyContinue
-            throw 'TTD WebSocket native-write validation timed out.'
-        }
-        $wsOutput = if (Test-Path $wsOut) { Get-Content -Raw $wsOut } else { '' }
-        $wsError = if (Test-Path $wsErr) { Get-Content -Raw $wsErr } else { '' }
-        if ($wsOutput -notmatch '(?m)^WEBSOCKET_RESULT=PASS\b') {
-            throw "TTD WebSocket native-write validation failed: exitCode=$($wsProcess.ExitCode) $wsOutput $wsError"
-        }
-        Write-Host "TTD_WEBSOCKET_NATIVE_PATH=$wsOutput exitCode=$($wsProcess.ExitCode)"    } else {
+        $wsHeapPoisonMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-poison-heap-descriptors'
+        'Overwrite original WebSocket descriptor arrays after fixed() exits.' | Set-Content -Encoding UTF8 $wsHeapPoisonMarkerPath
+        try {
+            $wsProcess = Start-Process -FilePath $python.Source -ArgumentList $wsArgs -PassThru -NoNewWindow -RedirectStandardOutput $wsOut -RedirectStandardError $wsErr
+            if (-not $wsProcess.WaitForExit(240000)) {
+                Stop-Process -Id $wsProcess.Id -Force -ErrorAction SilentlyContinue
+                throw 'TTD WebSocket native-write validation timed out.'
+            }
+            $wsOutput = if (Test-Path $wsOut) { Get-Content -Raw $wsOut } else { '' }
+            $wsError = if (Test-Path $wsErr) { Get-Content -Raw $wsErr } else { '' }
+            if ($wsOutput -notmatch '(?m)^WEBSOCKET_RESULT=PASS\b') {
+                throw "TTD WebSocket native-write validation failed: exitCode=$($wsProcess.ExitCode) $wsOutput $wsError"
+            }
+            Write-Host "TTD_WEBSOCKET_NATIVE_PATH=$wsOutput exitCode=$($wsProcess.ExitCode)"
+        } finally {
+            Remove-Item $wsHeapPoisonMarkerPath -Force -ErrorAction SilentlyContinue
+        }    } else {
         try { Run-PressureCase 'stackalloc' '/stream-segments?segments=19&segmentSize=1048576' 8 }
         catch { [void]$caseFailures.Add("instrumented-stack-pressure: $($_.Exception.Message)"); Write-Warning $caseFailures[$caseFailures.Count - 1] }
         try { Run-PressureCase 'heap-array' '/stream-segments?segments=243&segmentSize=65536' 2 }

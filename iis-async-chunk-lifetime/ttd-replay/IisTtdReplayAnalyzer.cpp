@@ -229,7 +229,21 @@ int main(int argc, char** argv)
             completionExitMarkers.insert(op.completionExitMarker);
         }
 
+        // Merge overlapping descriptor intervals before registering watchpoints.
+        // Stack addresses are commonly reused between sequential async writes.
+        std::vector<std::pair<uint64_t, uint64_t>> mergedDescriptorRanges;
         for (auto const& range : descriptorRanges)
+        {
+            if (mergedDescriptorRanges.empty() || range.first > mergedDescriptorRanges.back().second)
+            {
+                mergedDescriptorRanges.emplace_back(range.first, range.second);
+            }
+            else
+            {
+                mergedDescriptorRanges.back().second = std::max(mergedDescriptorRanges.back().second, range.second);
+            }
+        }
+        for (auto const& range : mergedDescriptorRanges)
         {
             cursor->AddMemoryWatchpoint(MemoryWatchpointData{
                 .Address = GuestAddress{range.first},
@@ -237,38 +251,24 @@ int main(int argc, char** argv)
                 .AccessMask = DataAccessMask::ReadWrite | DataAccessMask::Overwrite
             });
         }
-        for (uint64_t address : returnMarkers)
+
+        // Each marker class is one pinned contiguous int[] in the managed process.
+        // Use four ranges rather than four watchpoints per operation.
+        auto addMarkerRange = [&](std::set<uint64_t> const& markers)
         {
+            if (markers.empty()) return;
+            const uint64_t first = *markers.begin();
+            const uint64_t lastEnd = *markers.rbegin() + sizeof(LONG);
             cursor->AddMemoryWatchpoint(MemoryWatchpointData{
-                .Address = GuestAddress{address},
-                .Size = sizeof(LONG),
+                .Address = GuestAddress{first},
+                .Size = lastEnd - first,
                 .AccessMask = DataAccessMask::Write | DataAccessMask::Overwrite
             });
-        }
-        for (uint64_t address : postGcMarkers)
-        {
-            cursor->AddMemoryWatchpoint(MemoryWatchpointData{
-                .Address = GuestAddress{address},
-                .Size = sizeof(LONG),
-                .AccessMask = DataAccessMask::Write | DataAccessMask::Overwrite
-            });
-        }
-        for (uint64_t address : completionEntryMarkers)
-        {
-            cursor->AddMemoryWatchpoint(MemoryWatchpointData{
-                .Address = GuestAddress{address},
-                .Size = sizeof(LONG),
-                .AccessMask = DataAccessMask::Write | DataAccessMask::Overwrite
-            });
-        }
-        for (uint64_t address : completionExitMarkers)
-        {
-            cursor->AddMemoryWatchpoint(MemoryWatchpointData{
-                .Address = GuestAddress{address},
-                .Size = sizeof(LONG),
-                .AccessMask = DataAccessMask::Write | DataAccessMask::Overwrite
-            });
-        }
+        };
+        addMarkerRange(returnMarkers);
+        addMarkerRange(postGcMarkers);
+        addMarkerRange(completionEntryMarkers);
+        addMarkerRange(completionExitMarkers);
 
         ReplayContext context;
         cursor->SetMemoryWatchpointCallback(MemoryWatchpointCallback, reinterpret_cast<uintptr_t>(&context));
@@ -278,7 +278,7 @@ int main(int argc, char** argv)
         cursor->SetPosition(Position::Min);
 
         std::cout << "TTD_REPLAY_BEGIN operations=" << operations.size()
-                  << " watchRanges=" << descriptorRanges.size()
+                  << " watchRanges=" << mergedDescriptorRanges.size()
                   << " markers=" << (returnMarkers.size() + postGcMarkers.size() + completionEntryMarkers.size() + completionExitMarkers.size()) << "\n";
 
         auto const replayResult = cursor->ReplayForward();
@@ -305,20 +305,26 @@ int main(int argc, char** argv)
                    a.threadId == b.threadId;
         }), context.events.end());
 
-        auto markerEvents = [&](uint64_t markerAddress)
+        // Marker stores are aligned 32-bit writes at their exact pinned slot address.
+        // Index them once; rescanning every TTD event for every marker is quadratic.
+        std::set<uint64_t> allMarkerAddresses;
+        allMarkerAddresses.insert(returnMarkers.begin(), returnMarkers.end());
+        allMarkerAddresses.insert(postGcMarkers.begin(), postGcMarkers.end());
+        allMarkerAddresses.insert(completionEntryMarkers.begin(), completionEntryMarkers.end());
+        allMarkerAddresses.insert(completionExitMarkers.begin(), completionExitMarkers.end());
+        std::unordered_map<uint64_t, std::vector<MemoryEvent const*>> markerEventsByAddress;
+        for (auto const& event : context.events)
         {
-            std::vector<MemoryEvent const*> matching;
-            const uint64_t markerEnd = markerAddress + sizeof(LONG);
-            for (auto const& event : context.events)
+            if (IsWriteAccess(event.access) && allMarkerAddresses.find(event.address) != allMarkerAddresses.end())
             {
-                if (IsWriteAccess(event.access) &&
-                    (event.address == markerAddress ||
-                     InRange(event.address, event.size, markerAddress, markerEnd)))
-                {
-                    matching.push_back(&event);
-                }
+                markerEventsByAddress[event.address].push_back(&event);
             }
-            return matching;
+        }
+        auto markerEvents = [&](uint64_t markerAddress) -> std::vector<MemoryEvent const*> const&
+        {
+            static const std::vector<MemoryEvent const*> empty;
+            auto const found = markerEventsByAddress.find(markerAddress);
+            return found == markerEventsByAddress.end() ? empty : found->second;
         };
 
         size_t completePairs = 0;

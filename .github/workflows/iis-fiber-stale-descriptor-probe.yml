@@ -226,13 +226,21 @@ jobs:
             exit 0
           }
 
-          $stdoutFiles = @(Get-ChildItem -LiteralPath $evidence -Filter 'stdout*.log' -File)
+          $publishLogs = Join-Path $env:RUNNER_TEMP 'iis-chunk-lifetime-publish-fiber-stack-reclaim\logs'
+          if (-not (Test-Path -LiteralPath $publishLogs)) { throw "IIS stdout log directory missing: $publishLogs" }
+          $stdoutFiles = @(Get-ChildItem -LiteralPath $publishLogs -Filter 'stdout*.log' -File)
+          if ($stdoutFiles.Count -eq 0) { throw "No IIS stdout logs found under $publishLogs." }
           $fiberLines = @()
           $pendingLines = @()
           foreach ($file in $stdoutFiles) {
             $rows = @(Get-Content -LiteralPath $file.FullName)
+            Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $evidence ("captured-" + $file.Name)) -Force
             $fiberLines += @($rows | Where-Object { $_ -match 'IIS-FIBER-PROBE .*pending=True' })
             $pendingLines += @($rows | Where-Object { $_ -match 'IIS-NATIVE-PENDING-TRACE event=PENDING ' })
+          }
+          $diagnosticsPath = Join-Path $evidence 'iis-lifetime-diagnostics.log'
+          if (Test-Path -LiteralPath $diagnosticsPath) {
+            $pendingLines += @(Get-Content -LiteralPath $diagnosticsPath | Where-Object { $_ -match 'IIS-NATIVE-PENDING-TRACE event=PENDING ' })
           }
           if ($fiberLines.Count -ne 1) {
             throw "Expected exactly one pending Fiber probe record; got $($fiberLines.Count)."

@@ -352,7 +352,6 @@ HRESULT __cdecl IisFiberProbeWriteWithStackReclaim(
         g_guardHandler = AddVectoredExceptionHandler(1, FiberDescriptorGuardHandler);
         if (g_guardHandler == nullptr)
         {
-            const DWORD error = GetLastError();
             memcpy(replacementDescriptors, snapshot.data(), descriptorBytes);
             VirtualFree(replacementPayload, 0, MEM_RELEASE);
             return call.hr;
@@ -370,7 +369,6 @@ HRESULT __cdecl IisFiberProbeWriteWithStackReclaim(
     if (!VirtualProtect(replacementDescriptors, call.pageSize,
                         PAGE_READWRITE | PAGE_GUARD, &oldProtect))
     {
-        const DWORD error = GetLastError();
         memcpy(replacementDescriptors, snapshot.data(), descriptorBytes);
         RemoveVectoredExceptionHandler(g_guardHandler);
         g_guardHandler = nullptr;

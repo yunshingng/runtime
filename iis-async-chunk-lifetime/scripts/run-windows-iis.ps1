@@ -503,6 +503,7 @@ try {
         $stackGuardMarkerPath = Join-Path $nativeTraceDirectory 'enable-guard-page-descriptors'
         $heapGuardMarkerPath = Join-Path $nativeTraceDirectory 'enable-guard-page-heap-descriptors'
         $guardPoisonMarkerPath = Join-Path $publish 'enable-guard-page-descriptor-poison'
+        New-Item -ItemType Directory -Force -Path $nativeTraceDirectory | Out-Null
 
         try {
             'Use a dedicated guarded descriptor backing for the stack branch.' | Set-Content -Encoding UTF8 $stackGuardMarkerPath

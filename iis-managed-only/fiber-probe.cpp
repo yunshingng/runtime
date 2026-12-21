@@ -392,6 +392,12 @@ HRESULT __cdecl IisFiberProbeWriteWithStackReclaim(
 }
 
 extern "C" __declspec(dllexport)
+void __cdecl IisFiberProbeMarkCompletionEntered()
+{
+    InterlockedExchange(&g_completionEntered, 1);
+}
+
+extern "C" __declspec(dllexport)
 int __cdecl IisFiberProbeGetGuardEvent(
     ULONG_PTR* faultAddress,
     ULONG_PTR* instructionPointer,
@@ -402,9 +408,7 @@ int __cdecl IisFiberProbeGetGuardEvent(
     wchar_t* modulePath,
     DWORD modulePathCapacity)
 {
-    // This function is called from AsyncIOOperation.Complete. Any recorded
-    // CompletionEntered value therefore distinguishes a pending-phase access.
-    InterlockedExchange(&g_completionEntered, 1);
+    // AsyncIOOperation.Complete marks the callback boundary before resource cleanup.
 
     if (faultAddress == nullptr || instructionPointer == nullptr ||
         accessKind == nullptr || threadId == nullptr ||

@@ -543,7 +543,7 @@ try {
         # It shares AsyncWriteOperationBase, so the same exact descriptor-page VEH guard applies.
         $stage = 'post-return-websocket-native-guard'
         Say "STAGE=$stage"
-        $wsClient = Join-Path $LabRoot 'scripts\\websocket-slow-client.py'
+        $wsClient = Join-Path $LabRoot 'scripts\websocket-slow-client.py'
         $wsOut = Join-Path $evidenceRoot 'post-return-websocket-integrity.txt'
         $wsErr = Join-Path $evidenceRoot 'post-return-websocket-integrity.err.txt'
         $wsArgs = @()
@@ -556,7 +556,7 @@ try {
         }
         $wsOutput = if (Test-Path $wsOut) { Get-Content -Raw $wsOut } else { '' }
         $wsError = if (Test-Path $wsErr) { Get-Content -Raw $wsErr } else { '' }
-        if ($wsProcess.ExitCode -ne 0 -or $wsOutput -notmatch '(?m)^WEBSOCKET_RESULT=PASS\\b') {
+        if ($wsProcess.ExitCode -ne 0 -or $wsOutput -notmatch '(?m)^WEBSOCKET_RESULT=PASS\b') {
             throw "WebSocket native-path validation failed: $wsOutput $wsError"
         }
         Write-Host "WEBSOCKET_NATIVE_PATH=$wsOutput"

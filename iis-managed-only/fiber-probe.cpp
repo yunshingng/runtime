@@ -148,8 +148,12 @@ namespace
     {
         auto* call = static_cast<FiberCall*>(parameter);
         InvokeWriteInExpiredStackFrame(call);
-        // This marker is written immediately after the descriptor-owning stack frame returns.
-        InterlockedExchange(&g_fiberReturnMarker, 1);
+        // This one-shot marker is written only for the pending operation, immediately
+        // after the descriptor-owning stack frame has returned.
+        if (call->completionExpected)
+        {
+            InterlockedExchange(&g_fiberReturnMarker, 1);
+        }
         SwitchToFiber(call->parentFiber);
     }
 
@@ -196,7 +200,6 @@ HRESULT __cdecl IisFiberProbeWriteWithStackReclaim(
     *replacementBase = 0;
     *fiberReturnMarkerAddress = reinterpret_cast<ULONG_PTR>(&g_fiberReturnMarker);
     *probeFlags = 0;
-    InterlockedExchange(&g_fiberReturnMarker, 0);
 
     HttpWriteResponseBytesFn writeFn = nullptr;
     HRESULT resolveHr = ResolveWriteExport(writeFn);

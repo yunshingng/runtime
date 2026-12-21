@@ -1,0 +1,3 @@
+name: Direct production stackalloc TTD probe
+on:
+  workflow_dispatch:

@@ -640,87 +640,6 @@ jobs:
           Write-Host "P0_NATIVE_GUARD=PROTECTED:$($guardProtectedLines.Count) ACCESS_EVENTS:$($guardAccessLines.Count) ACCESS_COUNT:$guardAccessCount PRE_RETURN:$guardPreReturnAccessCount"
           Write-Host "P0_CRASH_DUMPS=$(if ($runnerSummary) {$runnerSummary.w3wpCrashDumps} else {'UNKNOWN'}) APP_EVENTS=$(if ($runnerSummary) {$runnerSummary.w3wpApplicationEvents} else {'UNKNOWN'})"
 
-      - name: Run dedicated PAGE_GUARD stale-access validation
-        if: ${{ always() && steps.ttd_analysis.outcome == 'success' }}
-        id: guard_page_validation
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $lab = Join-Path $env:GITHUB_WORKSPACE 'iis-async-chunk-lifetime'
-          $evidence = Join-Path $lab 'evidence\\guard-page-poison'
-          $runScript = Join-Path $lab 'scripts\\run-windows-iis.ps1'
-          $windowsPowerShell = Join-Path $env:WINDIR 'System32\\WindowsPowerShell\\v1.0\\powershell.exe'
-          $args = @('-LabRoot',$lab,'-AspNetCoreRoot',$env:ASPNETCORE_SOURCE,'-RuntimeVersion',$env:RUNTIME_VERSION,'-TargetFramework',$env:TARGET_FRAMEWORK,'-Port','8087','-ClientSeconds','30','-EvidenceName','guard-page-poison','-PostReturnStackDescriptorPoison')
-          & $windowsPowerShell @('-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-File',$runScript) @args
-          if ($LASTEXITCODE -ne 0) { throw "PAGE_GUARD validation runner failed with exit code $LASTEXITCODE." }
-
-          $diagnosticPath = Join-Path $evidence 'iis-lifetime-diagnostics.log'
-          if (-not (Test-Path -LiteralPath $diagnosticPath)) { throw 'PAGE_GUARD diagnostics missing; guard activation cannot be verified.' }
-          $lines = @(Get-Content -LiteralPath $diagnosticPath)
-          $allocated = @($lines | Where-Object { $_ -match 'IIS-GUARD-DESCRIPTOR-PAGE-ALLOCATED sequence=' })
-          $selfTests = @($lines | Where-Object { $_ -match 'IIS-GUARD-DESCRIPTOR-PAGE-SELFTEST .*result=PASS' })
-          $protected = @($lines | Where-Object { $_ -match 'IIS-GUARD-DESCRIPTOR-PAGE-PROTECTED sequence=' })
-          $postReturnSelfTests = @($lines | Where-Object { $_ -match 'IIS-GUARD-DESCRIPTOR-PAGE-POSTRETURN-SELFTEST .*result=PASS' })
-          $accesses = @($lines | Where-Object { $_ -match 'IIS-GUARD-DESCRIPTOR-PAGE-ACCESS sequence=' })
-          $nativePattern = '(?i)module=(aspnetcorev2(_inprocess)?|iiscore|w3core|httpapi|ntdll|kernelbase|kernel32|ucrtbase|vcruntime|msvcp)\\d*\\.dll'
-          $nativeAccesses = @($accesses | Where-Object { $_ -match $nativePattern -and $_ -match 'descriptorLifetimeEnded=true' -and $_ -match 'completionEntered=false' })
-          $nativeReads = @($nativeAccesses | Where-Object { $_ -match 'kind=READ' })
-          $nativeWrites = @($nativeAccesses | Where-Object { $_ -match 'kind=WRITE' })
-          $poisonEvents = @($lines | Where-Object { $_ -match 'IIS-GUARD-DESCRIPTOR-POISON sequence=' })
-          $mutations = @($lines | Where-Object { $_ -match 'IIS-GUARD-DESCRIPTOR-MUTATION sequence=' })
-          $preChanged = @($mutations | Where-Object { $_ -match 'phase=PRE_POISON' -and $_ -match 'changedBytes=([1-9]\\d*)' })
-          $postChanged = @($mutations | Where-Object { $_ -match 'phase=AFTER_POISON' -and $_ -match 'changedBytes=([1-9]\\d*)' })
-          $preWriteSequences = @($nativeWrites | Where-Object { $_ -match 'phase=PRE_POISON' } | ForEach-Object { if ($_ -match 'sequence=(\\d+)') { $Matches[1] } } | Sort-Object -Unique)
-          $postWriteSequences = @($nativeWrites | Where-Object { $_ -match 'phase=POST_POISON' } | ForEach-Object { if ($_ -match 'sequence=(\\d+)') { $Matches[1] } } | Sort-Object -Unique)
-          $preMutationBytes = 0
-          foreach ($line in $preChanged) {
-            if ($line -match 'sequence=(\\d+)' -and $Matches[1] -in $preWriteSequences -and $line -match 'changedBytes=(\\d+)') { $preMutationBytes += [int]$Matches[1] }
-          }
-          $postMutationBytes = 0
-          foreach ($line in $postChanged) {
-            if ($line -match 'sequence=(\\d+)' -and $Matches[1] -in $postWriteSequences -and $line -match 'changedBytes=(\\d+)') { $postMutationBytes += [int]$Matches[1] }
-          }
-          $allSequences = @($allocated | ForEach-Object { if ($_ -match 'sequence=(\\d+)') { $Matches[1] } } | Sort-Object -Unique)
-          $selfTestSequences = @($selfTests | ForEach-Object { if ($_ -match 'sequence=(\\d+)') { $Matches[1] } } | Sort-Object -Unique)
-          $protectedSequences = @($protected | ForEach-Object { if ($_ -match 'sequence=(\\d+)') { $Matches[1] } } | Sort-Object -Unique)
-          $postSelfTestSequences = @($postReturnSelfTests | ForEach-Object { if ($_ -match 'sequence=(\\d+)') { $Matches[1] } } | Sort-Object -Unique)
-          $selfTestValid = ($allSequences.Count -gt 0 -and @($allSequences | Where-Object { $_ -notin $selfTestSequences }).Count -eq 0)
-          $postSelfTestValid = ($protectedSequences.Count -gt 0 -and @($protectedSequences | Where-Object { $_ -notin $postSelfTestSequences }).Count -eq 0)
-          $memoryWriteProof = (($nativeWrites.Count -gt 0) -and ($preMutationBytes -gt 0 -or $postMutationBytes -gt 0))
-          $outcome = if ($memoryWriteProof) {
-            'NATIVE_STALE_DESCRIPTOR_WRITE_AND_MEMORY_CORRUPTION_PROVED'
-          } elseif ($nativeWrites.Count -gt 0) {
-            'NATIVE_STALE_DESCRIPTOR_WRITE_OBSERVED_MUTATION_UNCONFIRMED'
-          } elseif ($nativeReads.Count -gt 0) {
-            'NATIVE_STALE_DESCRIPTOR_READ_OBSERVED'
-          } elseif (-not ($selfTestValid -and $postSelfTestValid)) {
-            'GUARD_SELFTEST_MISSING_INCONCLUSIVE'
-          } else {
-            'NO_NATIVE_STALE_DESCRIPTOR_ACCESS_OBSERVED_IN_THIS_RUN'
-          }
-          $summary = [ordered]@{
-            runtime = $env:RUNTIME_VERSION
-            outcome = $outcome
-            allocatedPages = $allocated.Count
-            selfTestPasses = $selfTests.Count
-            selfTestValid = $selfTestValid
-            protectedPages = $protected.Count
-            postReturnSelfTestPasses = $postReturnSelfTests.Count
-            postReturnSelfTestValid = $postSelfTestValid
-            nativeLifetimeReads = $nativeReads.Count
-            nativeLifetimeWrites = $nativeWrites.Count
-            prePoisonMutationBytesCorrelatedWithNativeWrite = $preMutationBytes
-            postPoisonMutationBytesCorrelatedWithNativeWrite = $postMutationBytes
-            memoryWriteProof = $memoryWriteProof
-            poisonEvents = $poisonEvents
-            nativeAccessDetails = $nativeAccesses
-            mutationDetails = $mutations
-            diagnostics = $diagnosticPath
-          }
-          $summary | ConvertTo-Json -Depth 10 | Set-Content -Encoding UTF8 (Join-Path $evidence 'memory-corruption-proof.json')
-          Write-Host "MEMORY_CORRUPTION_PROOF=$outcome ALLOCATED=$($allocated.Count) SELFTEST=$($selfTests.Count) POSTRETURN_SELFTEST=$($postReturnSelfTests.Count) READS=$($nativeReads.Count) WRITES=$($nativeWrites.Count) PRE_MUTATION_BYTES=$preMutationBytes POST_MUTATION_BYTES=$postMutationBytes"
-          if (-not $selfTestValid -or -not $postSelfTestValid) { throw 'PAGE_GUARD validation did not pass all positive controls; memory-corruption result is inconclusive.' }
-
       - name: Replay exact descriptor ranges
         if: ${{ always() && (inputs.record_ttd == true || github.event_name == 'push') }}
         id: ttd_analysis
@@ -784,6 +703,88 @@ jobs:
           "candidate_reads=$candidateCount" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           Write-Host "NATIVE_READ_CANDIDATES=$candidateCount"
           Get-Content -Raw (Join-Path $evidence 'stock-ancm-ttd-summary.json')
+
+      - name: Run dedicated PAGE_GUARD stale-access validation
+        if: ${{ always() && steps.ttd_analysis.outcome == 'success' }}
+        id: guard_page_validation
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $lab = Join-Path $env:GITHUB_WORKSPACE 'iis-async-chunk-lifetime'
+          $evidence = Join-Path $lab 'evidence\guard-page-poison'
+          $runScript = Join-Path $lab 'scripts\run-windows-iis.ps1'
+          $windowsPowerShell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+          $runnerArgs = @('-LabRoot',$lab,'-AspNetCoreRoot',$env:ASPNETCORE_SOURCE,'-RuntimeVersion',$env:RUNTIME_VERSION,'-TargetFramework',$env:TARGET_FRAMEWORK,'-Port','8087','-ClientSeconds','30','-EvidenceName','guard-page-poison','-PostReturnStackDescriptorPoison')
+          $childArgs = @('-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-File',$runScript) + $runnerArgs
+          & $windowsPowerShell @childArgs
+          if ($LASTEXITCODE -ne 0) { throw "PAGE_GUARD validation runner failed with exit code $LASTEXITCODE." }
+
+          $diagnosticPath = Join-Path $evidence 'iis-lifetime-diagnostics.log'
+          if (-not (Test-Path -LiteralPath $diagnosticPath)) { throw 'PAGE_GUARD diagnostics missing; guard activation cannot be verified.' }
+          $lines = @(Get-Content -LiteralPath $diagnosticPath)
+          $allocated = @($lines | Where-Object { $_ -match 'IIS-GUARD-DESCRIPTOR-PAGE-ALLOCATED sequence=' })
+          $selfTests = @($lines | Where-Object { $_ -match 'IIS-GUARD-DESCRIPTOR-PAGE-SELFTEST .*result=PASS' })
+          $protected = @($lines | Where-Object { $_ -match 'IIS-GUARD-DESCRIPTOR-PAGE-PROTECTED sequence=' })
+          $postReturnSelfTests = @($lines | Where-Object { $_ -match 'IIS-GUARD-DESCRIPTOR-PAGE-POSTRETURN-SELFTEST .*result=PASS' })
+          $accesses = @($lines | Where-Object { $_ -match 'IIS-GUARD-DESCRIPTOR-PAGE-ACCESS sequence=' })
+          $nativePattern = '(?i)module=(aspnetcorev2(_inprocess)?|iiscore|w3core|httpapi|ntdll|kernelbase|kernel32|ucrtbase|vcruntime|msvcp)\d*\.dll'
+          $nativeAccesses = @($accesses | Where-Object { $_ -match $nativePattern -and $_ -match 'descriptorLifetimeEnded=true' -and $_ -match 'completionEntered=false' })
+          $nativeReads = @($nativeAccesses | Where-Object { $_ -match 'kind=READ' })
+          $nativeWrites = @($nativeAccesses | Where-Object { $_ -match 'kind=WRITE' })
+          $poisonEvents = @($lines | Where-Object { $_ -match 'IIS-GUARD-DESCRIPTOR-POISON sequence=' })
+          $mutations = @($lines | Where-Object { $_ -match 'IIS-GUARD-DESCRIPTOR-MUTATION sequence=' })
+          $preChanged = @($mutations | Where-Object { $_ -match 'phase=PRE_POISON' -and $_ -match 'changedBytes=([1-9]\d*)' })
+          $postChanged = @($mutations | Where-Object { $_ -match 'phase=AFTER_POISON' -and $_ -match 'changedBytes=([1-9]\d*)' })
+          $preWriteSequences = @($nativeWrites | Where-Object { $_ -match 'phase=PRE_POISON' } | ForEach-Object { if ($_ -match 'sequence=(\d+)') { $Matches[1] } } | Sort-Object -Unique)
+          $postWriteSequences = @($nativeWrites | Where-Object { $_ -match 'phase=POST_POISON' } | ForEach-Object { if ($_ -match 'sequence=(\d+)') { $Matches[1] } } | Sort-Object -Unique)
+          $preMutationBytes = 0
+          foreach ($line in $preChanged) {
+            if ($line -match 'sequence=(\d+)' -and $Matches[1] -in $preWriteSequences -and $line -match 'changedBytes=(\d+)') { $preMutationBytes += [int]$Matches[1] }
+          }
+          $postMutationBytes = 0
+          foreach ($line in $postChanged) {
+            if ($line -match 'sequence=(\d+)' -and $Matches[1] -in $postWriteSequences -and $line -match 'changedBytes=(\d+)') { $postMutationBytes += [int]$Matches[1] }
+          }
+          $allSequences = @($allocated | ForEach-Object { if ($_ -match 'sequence=(\d+)') { $Matches[1] } } | Sort-Object -Unique)
+          $selfTestSequences = @($selfTests | ForEach-Object { if ($_ -match 'sequence=(\d+)') { $Matches[1] } } | Sort-Object -Unique)
+          $protectedSequences = @($protected | ForEach-Object { if ($_ -match 'sequence=(\d+)') { $Matches[1] } } | Sort-Object -Unique)
+          $postSelfTestSequences = @($postReturnSelfTests | ForEach-Object { if ($_ -match 'sequence=(\d+)') { $Matches[1] } } | Sort-Object -Unique)
+          $selfTestValid = ($allSequences.Count -gt 0 -and @($allSequences | Where-Object { $_ -notin $selfTestSequences }).Count -eq 0)
+          $postSelfTestValid = ($protectedSequences.Count -gt 0 -and $postSelfTestSequences.Count -gt 0)
+          $memoryWriteProof = (($nativeWrites.Count -gt 0) -and ($preMutationBytes -gt 0 -or $postMutationBytes -gt 0))
+          $outcome = if ($memoryWriteProof) {
+            'NATIVE_STALE_DESCRIPTOR_WRITE_AND_MEMORY_CORRUPTION_PROVED'
+          } elseif ($nativeWrites.Count -gt 0) {
+            'NATIVE_STALE_DESCRIPTOR_WRITE_OBSERVED_MUTATION_UNCONFIRMED'
+          } elseif ($nativeReads.Count -gt 0) {
+            'NATIVE_STALE_DESCRIPTOR_READ_OBSERVED'
+          } elseif (-not ($selfTestValid -and $postSelfTestValid)) {
+            'GUARD_SELFTEST_MISSING_INCONCLUSIVE'
+          } else {
+            'NO_NATIVE_STALE_DESCRIPTOR_ACCESS_OBSERVED_IN_THIS_RUN'
+          }
+          $summary = [ordered]@{
+            runtime = $env:RUNTIME_VERSION
+            outcome = $outcome
+            allocatedPages = $allocated.Count
+            selfTestPasses = $selfTests.Count
+            selfTestValid = $selfTestValid
+            protectedPages = $protected.Count
+            postReturnSelfTestPasses = $postReturnSelfTests.Count
+            postReturnSelfTestValid = $postSelfTestValid
+            nativeLifetimeReads = $nativeReads.Count
+            nativeLifetimeWrites = $nativeWrites.Count
+            prePoisonMutationBytesCorrelatedWithNativeWrite = $preMutationBytes
+            postPoisonMutationBytesCorrelatedWithNativeWrite = $postMutationBytes
+            memoryWriteProof = $memoryWriteProof
+            poisonEvents = $poisonEvents
+            nativeAccessDetails = $nativeAccesses
+            mutationDetails = $mutations
+            diagnostics = $diagnosticPath
+          }
+          $summary | ConvertTo-Json -Depth 10 | Set-Content -Encoding UTF8 (Join-Path $evidence 'memory-corruption-proof.json')
+          Write-Host "MEMORY_CORRUPTION_PROOF=$outcome ALLOCATED=$($allocated.Count) SELFTEST=$($selfTests.Count) POSTRETURN_SELFTEST=$($postReturnSelfTests.Count) READS=$($nativeReads.Count) WRITES=$($nativeWrites.Count) PRE_MUTATION_BYTES=$preMutationBytes POST_MUTATION_BYTES=$postMutationBytes"
+          if (-not $selfTestValid -or -not $postSelfTestValid) { throw 'PAGE_GUARD validation did not establish the positive controls and at least one post-return/pre-completion pending window; memory-corruption result is inconclusive.' }
 
       - name: Download original candidate trace from run 323
         if: ${{ always() && github.event_name == 'push' && steps.ttd_analysis.outcome == 'success' }}

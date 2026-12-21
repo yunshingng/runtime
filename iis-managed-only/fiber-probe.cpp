@@ -84,6 +84,7 @@ namespace
         HttpWriteResponseBytesFn writeFn = nullptr;
         HTTP_DATA_CHUNK* fiberDescriptors = nullptr;
         void* fiberAllocationBase = nullptr;
+        void* fiber = nullptr;
         SIZE_T descriptorBytes = 0;
         SIZE_T descriptorOffset = 0;
         SIZE_T pageSize = 0;
@@ -95,22 +96,26 @@ namespace
 
     struct HeldAllocation
     {
-        void* reusedStack = nullptr;
+        void* suspendedFiber = nullptr;
         void* replacementPayload = nullptr;
-        SIZE_T stackReserve = 0;
         SIZE_T payloadBytes = 0;
     };
 
     std::mutex g_allocationLock;
     std::vector<HeldAllocation> g_heldAllocations;
 
-    void WINAPI FiberCallProc(void* parameter)
+    // Keep the descriptor alloca in a distinct, non-inlined stack frame.
+    // Returning from this function ends that frame's lifetime while the outer
+    // FiberCallProc frame keeps the same physical stack pages committed.
+    __declspec(noinline) void InvokeWriteInExpiredStackFrame(FiberCall* call)
     {
-        auto* call = static_cast<FiberCall*>(parameter);
         SYSTEM_INFO systemInfo{};
         GetSystemInfo(&systemInfo);
         call->pageSize = systemInfo.dwPageSize;
-        const SIZE_T allocationBytes = call->descriptorBytes + call->pageSize;
+
+        // Leave an additional page between the descriptor page and the outer
+        // FiberCallProc frame so PAGE_GUARD cannot fire on the outer frame.
+        const SIZE_T allocationBytes = call->descriptorBytes + (call->pageSize * 2);
         void* raw = _alloca(allocationBytes);
         const uintptr_t aligned = (reinterpret_cast<uintptr_t>(raw) + call->pageSize - 1) &
                                   ~(static_cast<uintptr_t>(call->pageSize) - 1);
@@ -121,7 +126,6 @@ namespace
         if (VirtualQuery(descriptors, &mbi, sizeof(mbi)) != sizeof(mbi) || mbi.AllocationBase == nullptr)
         {
             call->virtualQueryError = GetLastError();
-            SwitchToFiber(call->parentFiber);
             return;
         }
 
@@ -136,9 +140,13 @@ namespace
             call->chunkCount,
             &call->completionExpected);
         call->apiReturned = true;
+        // Returning unwinds this exact descriptor frame before the parent resumes.
+    }
 
-        // Keep this Fiber's stack live only until the native API has returned.
-        // The parent deletes the Fiber immediately after this switch.
+    void WINAPI FiberCallProc(void* parameter)
+    {
+        auto* call = static_cast<FiberCall*>(parameter);
+        InvokeWriteInExpiredStackFrame(call);
         SwitchToFiber(call->parentFiber);
     }
 
@@ -256,57 +264,58 @@ HRESULT __cdecl IisFiberProbeWriteWithStackReclaim(
         return HRESULT_FROM_WIN32(error);
     }
 
+    call.fiber = fiber;
     SwitchToFiber(fiber);
-    DeleteFiber(fiber);
-
-    if (convertedThread && !ConvertFiberToThread())
-    {
-        return HRESULT_FROM_WIN32(GetLastError());
-    }
 
     if (!call.apiReturned || call.fiberAllocationBase == nullptr)
     {
+        DeleteFiber(fiber);
+        if (convertedThread) ConvertFiberToThread();
         return E_FAIL;
     }
 
     *descriptorAddress = reinterpret_cast<ULONG_PTR>(call.fiberDescriptors);
     *completionExpected = call.completionExpected;
-    *probeFlags |= 0x1; // The API call returned from a Fiber stack.
+    *probeFlags |= 0x1; // The API call returned from a Fiber stack frame.
 
     if (FAILED(call.hr) || !call.completionExpected)
+    {
+        DeleteFiber(fiber);
+        if (convertedThread && !ConvertFiberToThread())
+        {
+            return HRESULT_FROM_WIN32(GetLastError());
+        }
+        return call.hr;
+    }
+
+    // The async call is pending. The nested function that owned pDataChunks has
+    // returned, but the outer Fiber keeps the same stack mapping/physical pages.
+    // Convert the parent back to a normal thread without deleting the suspended
+    // child Fiber; it is retained until worker-process teardown after this probe.
+    if (convertedThread && !ConvertFiberToThread())
     {
         return call.hr;
     }
 
-    // The async call is still pending. Reacquire the exact virtual address range
-    // that backed the now-deleted Fiber stack, then replace the old descriptors
-    // with valid descriptors that point to a Z-filled payload buffer.
-    void* reusedStack = VirtualAlloc(
-        call.fiberAllocationBase,
-        kFiberStackReserve,
-        MEM_RESERVE | MEM_COMMIT,
-        PAGE_READWRITE);
-    if (reusedStack == nullptr || reusedStack != call.fiberAllocationBase)
-    {
-        if (reusedStack != nullptr) VirtualFree(reusedStack, 0, MEM_RELEASE);
-        return HRESULT_FROM_WIN32(GetLastError() == ERROR_SUCCESS ? ERROR_NOT_ENOUGH_MEMORY : GetLastError());
-    }
-
+    auto* replacementDescriptors = call.fiberDescriptors;
     if (call.descriptorOffset > kFiberStackReserve ||
         descriptorBytes > kFiberStackReserve - call.descriptorOffset ||
         (call.descriptorOffset % call.pageSize) != 0)
     {
-        VirtualFree(reusedStack, 0, MEM_RELEASE);
-        return HRESULT_FROM_WIN32(ERROR_INVALID_ADDRESS);
+        return call.hr;
     }
 
-    auto* replacementDescriptors = reinterpret_cast<HTTP_DATA_CHUNK*>(
-        static_cast<BYTE*>(reusedStack) + call.descriptorOffset);
-    if (replacementDescriptors != call.fiberDescriptors)
+    MEMORY_BASIC_INFORMATION originalStackInfo{};
+    if (VirtualQuery(replacementDescriptors, &originalStackInfo, sizeof(originalStackInfo)) != sizeof(originalStackInfo) ||
+        originalStackInfo.State != MEM_COMMIT ||
+        originalStackInfo.AllocationBase != call.fiberAllocationBase)
     {
-        VirtualFree(reusedStack, 0, MEM_RELEASE);
-        return HRESULT_FROM_WIN32(ERROR_INVALID_ADDRESS);
+        return call.hr;
     }
+
+    // Rewrite the descriptor in-place at the exact old pointer on the same
+    // physical stack page. This avoids a new-VA/new-PFN false negative if HTTP.sys
+    // locked the original user pages while the asynchronous request was pending.
     memcpy(replacementDescriptors, snapshot.data(), descriptorBytes);
 
     void* replacementPayload = VirtualAlloc(
@@ -316,9 +325,7 @@ HRESULT __cdecl IisFiberProbeWriteWithStackReclaim(
         PAGE_READWRITE);
     if (replacementPayload == nullptr)
     {
-        const DWORD error = GetLastError();
-        VirtualFree(reusedStack, 0, MEM_RELEASE);
-        return HRESULT_FROM_WIN32(error);
+        return call.hr;
     }
 
     memset(replacementPayload, 'Z', payloadBytes);
@@ -336,8 +343,7 @@ HRESULT __cdecl IisFiberProbeWriteWithStackReclaim(
         verify.AllocationBase != reusedStack)
     {
         VirtualFree(replacementPayload, 0, MEM_RELEASE);
-        VirtualFree(reusedStack, 0, MEM_RELEASE);
-        return HRESULT_FROM_WIN32(ERROR_INVALID_ADDRESS);
+        return call.hr;
     }
 
     if (g_guardHandler == nullptr)
@@ -347,8 +353,7 @@ HRESULT __cdecl IisFiberProbeWriteWithStackReclaim(
         {
             const DWORD error = GetLastError();
             VirtualFree(replacementPayload, 0, MEM_RELEASE);
-            VirtualFree(reusedStack, 0, MEM_RELEASE);
-            return HRESULT_FROM_WIN32(error);
+            return call.hr;
         }
     }
 
@@ -369,23 +374,21 @@ HRESULT __cdecl IisFiberProbeWriteWithStackReclaim(
         g_guardPageStart = g_guardPageEnd = 0;
         g_descriptorStart = g_descriptorEnd = 0;
         VirtualFree(replacementPayload, 0, MEM_RELEASE);
-        VirtualFree(reusedStack, 0, MEM_RELEASE);
-        return HRESULT_FROM_WIN32(error);
+        return call.hr;
     }
 
     {
         std::lock_guard<std::mutex> lock(g_allocationLock);
         g_heldAllocations.push_back(HeldAllocation{
-            reusedStack,
+            fiber,
             replacementPayload,
-            kFiberStackReserve,
             payloadBytes
         });
     }
 
-    *replacementBase = reinterpret_cast<ULONG_PTR>(reusedStack);
-    *probeFlags |= 0x2;  // Exact old Fiber-stack allocation base was reacquired.
-    *probeFlags |= 0x4;  // Descriptor contents were replaced at the old address.
+    *replacementBase = reinterpret_cast<ULONG_PTR>(call.fiberAllocationBase);
+    *probeFlags |= 0x2;  // Original Fiber-stack allocation remains committed at same VA/PFN.
+    *probeFlags |= 0x4;  // Descriptor contents were replaced in-place after nested-frame return.
     *probeFlags |= 0x8;  // Async completion was pending when the stack was reclaimed.
     *probeFlags |= 0x10; // Replacement descriptor pointer equals the old pDataChunks pointer.
     *probeFlags |= 0x20; // PAGE_GUARD is armed on the descriptor-only page.
@@ -470,11 +473,10 @@ int __cdecl IisFiberProbeReleaseAll()
         {
             ++released;
         }
-        if (allocation.reusedStack != nullptr &&
-            VirtualFree(allocation.reusedStack, 0, MEM_RELEASE))
-        {
-            ++released;
-        }
+        // The suspended Fiber owns the original stack mapping. It is intentionally
+        // left allocated until this short-lived IIS worker process is terminated;
+        // deleting it from an arbitrary completion thread would be unsafe.
+        (void)allocation.suspendedFiber;
     }
     if (g_guardHandler != nullptr)
     {

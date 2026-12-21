@@ -331,7 +331,7 @@ namespace Microsoft.AspNetCore.Server.IIS.Core.IO;
 // IIS-MANAGED-ONLY-TTD
 // Marker arrays stay pinned for exact managed lifetime markers. A separate native
 // VEH DLL records PAGE_GUARD accesses; ANCM itself remains unmodified.
-internal static class IisManagedTtdMarkers
+public static class IisManagedTtdMarkers
 {
 #pragma warning disable SYSLIB1054, IDE0011 // Test-only Win32 guard-page helpers and compact checks.
     private static readonly object DiagnosticLogGate = new();
@@ -379,6 +379,9 @@ internal static class IisManagedTtdMarkers
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate int GuardProbeUnregisterDelegate(int sequence);
 
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate void GuardProbeKernelBreakDelegate(int sequence, nint descriptorAddress, nuint descriptorBytes, nint completionEntryMarker, nint firstDescriptorSnapshot);
+
     private static readonly object GuardProbeLoadGate = new();
     private static nint _guardProbeModule;
     private static GuardProbeInstallDelegate? _guardProbeInstall;
@@ -392,6 +395,7 @@ internal static class IisManagedTtdMarkers
     private static GuardProbeGetCountDelegate? _guardProbeGetPreReturnCount;
     private static GuardProbeGetEventDelegate? _guardProbeGetEvent;
     private static GuardProbeUnregisterDelegate? _guardProbeUnregister;
+    private static GuardProbeKernelBreakDelegate? _guardProbeKernelBreak;
 
     private static void EnsureNativeGuardProbeLoaded()
     {
@@ -419,6 +423,7 @@ internal static class IisManagedTtdMarkers
                 _guardProbeGetPreReturnCount = Marshal.GetDelegateForFunctionPointer<GuardProbeGetCountDelegate>(NativeLibrary.GetExport(module, "GuardProbeGetPreReturnCount"));
                 _guardProbeGetEvent = Marshal.GetDelegateForFunctionPointer<GuardProbeGetEventDelegate>(NativeLibrary.GetExport(module, "GuardProbeGetEvent"));
                 _guardProbeUnregister = Marshal.GetDelegateForFunctionPointer<GuardProbeUnregisterDelegate>(NativeLibrary.GetExport(module, "GuardProbeUnregister"));
+                _guardProbeKernelBreak = Marshal.GetDelegateForFunctionPointer<GuardProbeKernelBreakDelegate>(NativeLibrary.GetExport(module, "GuardProbeBreakOnPendingReturn"));
                 _guardProbeModule = module;
                 Log($"IIS-GUARD-NATIVE-LOADED path={fullPath} result=PASS");
             }
@@ -613,12 +618,17 @@ internal static class IisManagedTtdMarkers
     private static readonly GCHandle CompletionExitPin = GCHandle.Alloc(CompletionExitMarkers, GCHandleType.Pinned);
 
     private static int _sequence;
+    private static int _kernelDebuggerBreakArmed;
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<int, StackPoisonRequest> PendingPoisonRequests = new();
 
 #pragma warning disable CA2255 // Test-only module initializer for diagnostic marker initialization.
     [ModuleInitializer]
     internal static void InitializeForTtd()
     {
+        // Load the native probe before the first request so the kernel-debugger
+        // breakpoint does not pay DLL-load or export-resolution costs after the
+        // stackalloc scope has ended.
+        EnsureNativeGuardProbeLoaded();
         // Pin marker storage before the first request so static initialization
         // cannot delay the post-InvokeOperation return marker.
         Console.Error.WriteLine($"IIS-MANAGED-TTD markerArrays return=0x{unchecked((ulong)ReturnPin.AddrOfPinnedObject().ToInt64()):X} postGc=0x{unchecked((ulong)PostGcPin.AddrOfPinnedObject().ToInt64()):X} completionEntry=0x{unchecked((ulong)CompletionEntryPin.AddrOfPinnedObject().ToInt64()):X} completionExit=0x{unchecked((ulong)CompletionExitPin.AddrOfPinnedObject().ToInt64()):X}");
@@ -1218,8 +1228,40 @@ internal static class IisManagedTtdMarkers
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static int AllocateSequence() => Interlocked.Increment(ref _sequence);
 
+    public static void EnableKernelDebuggerBreakpoint()
+    {
+        EnsureNativeGuardProbeLoaded();
+        Volatile.Write(ref _kernelDebuggerBreakArmed, 1);
+    }
+
     internal static void MarkPendingReturn(AsyncWriteOperationBase operation)
     {
+        // This is the first managed action after InvokeOperation returned. The native
+        // helper publishes the actual expired stack address and pre-return snapshot,
+        // then breaks into KD before the completion callback can run.
+        if (Volatile.Read(ref _kernelDebuggerBreakArmed) != 0 && !operation.DiagnosticHeapArray)
+        {
+            var address = operation.DiagnosticDescriptorAddress;
+            var chunks = operation.DiagnosticChunkCount;
+            var elementSize = operation.DiagnosticDescriptorSize;
+            var snapshot = operation.DiagnosticDescriptorSnapshot;
+            if (address == 0 || chunks <= 0 || elementSize < 32 || snapshot is null || snapshot.Length < 32)
+            {
+                throw new InvalidOperationException("Kernel-debugger proof was armed but the pending stack descriptor snapshot is unavailable.");
+            }
+            var sequenceForBreak = operation.DiagnosticSequence;
+            if (sequenceForBreak <= 0)
+            {
+                sequenceForBreak = Interlocked.Increment(ref _sequence);
+                operation.DiagnosticSequence = sequenceForBreak;
+            }
+            var completionMarker = SlotAddress(CompletionEntryPin, sequenceForBreak);
+            fixed (byte* firstDescriptorSnapshot = snapshot)
+            {
+                _guardProbeKernelBreak!(sequenceForBreak, address, (nuint)checked(chunks * elementSize), completionMarker, (nint)firstDescriptorSnapshot);
+            }
+        }
+
         var sequence = operation.DiagnosticSequence;
         if (sequence <= 0)
         {

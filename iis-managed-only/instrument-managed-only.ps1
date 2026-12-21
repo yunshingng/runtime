@@ -401,12 +401,15 @@ $writeCallReplacement = @'
                 Interlocked.CompareExchange(ref _fiberProbeUsed, 1, 0) == 0)
             {
                 var probeHr = IisFiberProbeNative.Write(requestHandler, dataChunks, (uint)chunkCount,
-                    out completionExpected, out var descriptorAddress, out var replacementBase, out var flags);
+                    out completionExpected, out var descriptorAddress, out var replacementBase,
+                    out var fiberReturnMarkerAddress, out var flags);
                 Console.Error.WriteLine("IIS-FIBER-PROBE hr=0x" +
                     unchecked((uint)probeHr).ToString("X8", System.Globalization.CultureInfo.InvariantCulture) +
                     " pending=" + completionExpected +
+                    " sequence=" + DiagnosticSequence.ToString(System.Globalization.CultureInfo.InvariantCulture) +
                     " descriptor=0x" + descriptorAddress.ToString("X", System.Globalization.CultureInfo.InvariantCulture) +
                     " replacementBase=0x" + replacementBase.ToString("X", System.Globalization.CultureInfo.InvariantCulture) +
+                    " fiberReturnMarker=0x" + fiberReturnMarkerAddress.ToString("X", System.Globalization.CultureInfo.InvariantCulture) +
                     " flags=0x" + flags.ToString("X", System.Globalization.CultureInfo.InvariantCulture) +
                     " chunks=" + chunkCount);
                 if (completionExpected && (flags & 0x3E) == 0x3E)
@@ -442,6 +445,7 @@ internal static unsafe class IisFiberProbeNative
         out int completionExpected,
         out nuint descriptorAddress,
         out nuint replacementBase,
+        out nuint fiberReturnMarkerAddress,
         out uint flags);
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -525,6 +529,7 @@ internal static unsafe class IisFiberProbeNative
         out bool completionExpected,
         out nuint descriptorAddress,
         out nuint replacementBase,
+        out nuint fiberReturnMarkerAddress,
         out uint flags)
     {
         EnsureLoaded();
@@ -534,7 +539,7 @@ internal static unsafe class IisFiberProbeNative
         {
             requestHandler.DangerousAddRef(ref addedRef);
             var hr = _write!(requestHandler.DangerousGetHandle(), source, count,
-                out pending, out descriptorAddress, out replacementBase, out flags);
+                out pending, out descriptorAddress, out replacementBase, out fiberReturnMarkerAddress, out flags);
             completionExpected = pending != 0;
             return hr;
         }

@@ -133,18 +133,22 @@ r
 kv
 ```
 
-Copy the descriptor address and completion marker address from the debugger output. Set three read/write watchpoints on fields of the **first original descriptor**, plus a write watchpoint on the completion-entry sentinel:
+From !process -1 0, copy the active EPROCESS address for w3wp.exe. The break is intentionally raised by the test app inside that process, so the process context should already be w3wp. Confirm it before setting a user-virtual-address watchpoint; kernel debugging requires the owning process context for user-space addresses. See [Changing Contexts](https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/changing-contexts).
+
+Set three read/write watchpoints on fields of the first original descriptor, plus a write watchpoint on the completion-entry sentinel. Restrict them to the w3wp process with /p so an unrelated process reusing the same virtual address does not create a false hit:
 
 ```text
-ba r4 <descriptor-address>
-ba r8 <descriptor-address-plus-8>
-ba r4 <descriptor-address-plus-16>
-ba w4 <completion-entry-marker-address>
+ba r4 /p <w3wp-EPROCESS> <descriptor-address>
+ba r8 /p <w3wp-EPROCESS> <descriptor-address-plus-8>
+ba r4 /p <w3wp-EPROCESS> <descriptor-address-plus-16>
+ba w4 /p <w3wp-EPROCESS> <completion-entry-marker-address>
 bl
 g
 ```
 
-On x64, `ba r` means **read or write**, not read-only. `ba w` means write-only. WinDbg documents these semantics, alignment requirements, and the four processor-breakpoint limit: [ba (Break on Access)](https://learn.microsoft.com/en-us/windows-hardware/drivers/debuggercmds/ba--break-on-access-) and [processor breakpoints](https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/processor-breakpoints---ba-breakpoints-). The three descriptor fields are at offsets 0, 8, and 16 in the x64 `HTTP_DATA_CHUNK` structure used by this build.
+On x64, ba r means read or write, not read-only. ba w means write-only. WinDbg documents the /p EPROCESS process filter, alignment requirements, and the four processor-breakpoint limit: [ba (Break on Access)](https://learn.microsoft.com/en-us/windows-hardware/drivers/debuggercmds/ba--break-on-access-) and [processor breakpoints](https://learn.microsoft.com/en-us/windows-hardware/drivers/debugger/processor-breakpoints---ba-breakpoints-). The three descriptor fields are at offsets 0, 8, and 16 in the x64 HTTP_DATA_CHUNK structure used by this build.
+
+A /p w3wp-EPROCESS breakpoint only fires when the access happens in that process context. If the I/O stack later accesses a different system-space alias or runs in another process context, a miss is not evidence that the original user address was never consumed. That is why a negative watchpoint run is classified as inconclusive.
 
 ## 5. Decide whether the break is proof
 

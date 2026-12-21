@@ -54,10 +54,52 @@ jobs:
             ConvertTo-Json -Depth 5 | Set-Content -Encoding UTF8 (Join-Path $outDir 'probe-manifest.json')
           Write-Host "KD_PROBE_BUILD=PASS SHA256=$hash"
 
+      - name: Clone exact ASP.NET Core release source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = Join-Path $env:RUNNER_TEMP 'aspnetcore-kd-proof'
+          git config --global core.longpaths true
+          git -c core.longpaths=true clone --depth 1 --branch v10.0.16 https://github.com/dotnet/aspnetcore.git $source
+          if ($LASTEXITCODE -ne 0) { throw 'ASP.NET Core v10.0.16 clone failed.' }
+          "ASPNETCORE_SOURCE=$source" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Set up exact .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.115'
+
+      - name: Build instrumented IIS managed assembly
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & (Join-Path $env:GITHUB_WORKSPACE 'iis-managed-only\\build-managed-only.ps1') -AspNetCoreRoot $env:ASPNETCORE_SOURCE -RuntimeVersion '10.0.16' -TargetFramework 'net10.0'
+          $manifest = Join-Path $env:RUNNER_TEMP 'instrumented-iis-assembly.json'
+          if (-not (Test-Path -LiteralPath $manifest)) { throw 'Instrumented IIS build manifest missing.' }
+          Get-Content -Raw $manifest | Write-Host
+
+      - name: Compile IIS test application against SDK reference pack
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $lab = Join-Path $env:GITHUB_WORKSPACE 'iis-async-chunk-lifetime'
+          $out = Join-Path $env:RUNNER_TEMP 'iis-kd-test-app-publish'
+          Push-Location $env:ASPNETCORE_SOURCE
+          try {
+            & dotnet publish (Join-Path $lab 'src\\IisAsyncChunkLifetimeLab.csproj') -c Release -f net10.0 '-p:TargetFramework=net10.0' '-p:ImportDirectoryBuildProps=false' '-p:ImportDirectoryBuildTargets=false' -o $out
+            if ($LASTEXITCODE -ne 0) { throw "IIS KD test app publish failed: $LASTEXITCODE" }
+          }
+          finally { Pop-Location }
+          if (-not (Test-Path -LiteralPath (Join-Path $out 'IisAsyncChunkLifetimeLab.dll'))) { throw 'Published IIS KD test app assembly missing.' }
+          Write-Host "IIS_KD_TEST_APP_BUILD=PASS OUTPUT=$out"
+
       - name: Upload KD probe artifact
         uses: actions/upload-artifact@v4
         with:
           name: iis-kd-native-probe
-          path: ${{ runner.temp }}/iis-kd-native-probe/**
+          path: |
+            ${{ runner.temp }}/iis-kd-native-probe/**
+            ${{ runner.temp }}/aspnetcore-iis-managed-only-build.log
+            ${{ runner.temp }}/instrumented-iis-assembly.json
           if-no-files-found: error
           retention-days: 7

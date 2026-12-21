@@ -18,7 +18,9 @@ jobs:
       - name: Checkout native probe source
         uses: actions/checkout@v4
         with:
-          sparse-checkout: iis-managed-only
+          sparse-checkout: |
+            iis-managed-only
+            iis-async-chunk-lifetime
           sparse-checkout-cone-mode: true
 
       - name: Build and verify x64 native probe

@@ -1235,7 +1235,7 @@ public static class IisManagedTtdMarkers
         Volatile.Write(ref _kernelDebuggerBreakArmed, 1);
     }
 
-    internal static void MarkPendingReturn(AsyncWriteOperationBase operation)
+    internal static unsafe void MarkPendingReturn(AsyncWriteOperationBase operation)
     {
         // This is the first managed action after InvokeOperation returned. The native
         // helper publishes the actual expired stack address and pre-return snapshot,

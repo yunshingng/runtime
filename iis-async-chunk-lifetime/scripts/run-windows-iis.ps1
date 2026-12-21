@@ -399,11 +399,9 @@ try {
         Start-Sleep -Seconds 2
         if ($client.HasExited) { throw "$Name response client exited early: $(Get-Content $err -Raw)" }
 
-        if (-not $DelayedPoisonPendingDescriptors -and $Name -notlike 'post-return-*') {
-            # For the focused post-return lifetime matrix, keep only the target HTTP request
-            # active so every captured descriptor sequence maps unambiguously to that response.
-            # The force-descriptor-GC marker still collects after each pending operation.
-            # Other diagnostic cases retain the separate allocation-pressure endpoint.
+        if (-not $DelayedPoisonPendingDescriptors -and -not $StackOnlyTtd -and $Name -notlike 'post-return-*') {
+            # The focused stack-only TTD case needs one isolated response and no
+            # unrelated allocations competing for the descriptor lifetime window.
             $gcSeconds = if ($PoisonPendingDescriptors -or $TtdTracePath) { 3 } else { 20 }
             $gcArgs = @()
             if ($python.Name -eq 'py.exe') { $gcArgs += '-3' }
@@ -543,17 +541,19 @@ try {
             Remove-Item $heapGuardMarkerPath,$guardPoisonMarkerPath -Force -ErrorAction SilentlyContinue
         }
     } elseif ($TtdTracePath) {
-        # Establish a clean response baseline against the stock ANCM before poisoning.
+        # One BodyWriter flush creates a single 19-chunk HTTP_DATA_CHUNK array.
+        # This keeps the TTD trace small and the exact stack descriptor sequence isolated.
+        $stackProbePath = '/stream-segments?segments=19&segmentSize=1048576'
         $stage = 'run-stack-baseline'
         Say "STAGE=$stage"
-        Run-IntegrityCase 'ttd-stack-baseline' '/stream?size=65536&iterations=304' 'stream' 1 65536 304
-        # Clear only expired stack descriptor bytes after InvokeOperation has returned.
+        Run-IntegrityCase 'ttd-stack-baseline' $stackProbePath 'segments' 1 65536 128 19 1048576
+        # Clear only the original expired stack descriptor bytes after InvokeOperation returns.
         $postReturnStackPoisonMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors'
         'Clear expired stack descriptor bytes after managed return.' | Set-Content -Encoding UTF8 $postReturnStackPoisonMarkerPath
         try {
             $stage = 'run-post-return-stack-poison'
             Say "STAGE=$stage"
-            Run-IntegrityCase 'ttd-stack-post-return-descriptor-poison' '/stream?size=65536&iterations=304' 'stream' 1 65536 304
+            Run-IntegrityCase 'ttd-stack-post-return-descriptor-poison' $stackProbePath 'segments' 1 65536 128 19 1048576
         } finally {
             Remove-Item $postReturnStackPoisonMarkerPath -Force -ErrorAction SilentlyContinue
         }

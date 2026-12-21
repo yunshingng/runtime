@@ -506,7 +506,7 @@ if ($FiberStaleDescriptorProbe) {
     if ($DirectStackTtdProbe) {
         $stage = 'direct-production-stackalloc-single-write-ttd-probe'
         Say "STAGE=$stage"
-        Run-IntegrityCase 'direct-production-stackalloc-single-write' '/stream-segments?segments=17&segmentSize=4096' 'segments' 1 65536 128 17 4096
+        Run-IntegrityCase 'direct-production-stackalloc-single-write' '/direct-write?size=278528' 'segments' 1 65536 128 17 16384
     } elseif ($FiberStaleDescriptorProbe) {
         $stage = 'fiber-stack-reclaim-descriptor-probe'
         Say "STAGE=$stage"
@@ -821,8 +821,11 @@ if ($FiberStaleDescriptorProbe) {
     $dmp = @(Get-ChildItem $dumps -Filter '*.dmp' -ErrorAction SilentlyContinue)
     if ($DirectStackTtdProbe) {
         if ($pending.Count -ne 1) { [void]$caseFailures.Add("Expected exactly one pending response write; observed $($pending.Count).") }
-        if ($stackSmall.Count -ne 1) { [void]$caseFailures.Add("Expected exactly one pending production stack descriptor write below 128 chunks; observed $($stackSmall.Count).") }
-        if ($heap.Count -gt 0) { [void]$caseFailures.Add("Expected no heap descriptor writes in the one-segment direct-stack workload; observed $($heap.Count).") }
+        if ($stack.Count -ne 1) { [void]$caseFailures.Add("Expected exactly one pending production stack descriptor write; observed $($stack.Count).") }
+        if (@($stack | Where-Object { $_ -notmatch 'chunks=(\d+)' -or [int]$Matches[1] -lt 1 -or [int]$Matches[1] -ge 128 }).Count -gt 0) {
+            [void]$caseFailures.Add('Direct production descriptor write did not stay below the 128-descriptor stackalloc threshold.')
+        }
+        if ($heap.Count -gt 0) { [void]$caseFailures.Add("Expected no heap descriptor writes in the direct-stack workload; observed $($heap.Count).") }
     } elseif ($FiberStaleDescriptorProbe) {
         if ($stack.Count -eq 0) { [void]$caseFailures.Add('No pending stack-descriptor samples were observed by the Fiber probe workload.') }
         if ($stackSmall.Count -eq 0) { [void]$caseFailures.Add('No pending stack-branch sample below the 128-descriptor threshold was observed by the Fiber probe workload.') }

@@ -162,12 +162,9 @@ $heapReplacement = @'
             else
             {
                 var poisonHeapDescriptors = System.IO.File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-poison-heap-descriptors");
-                if (poisonHeapDescriptors)
-                {
-                    // Allocate the test sequence before fixed() exits so no managed call
-                    // can trigger GC/move the array between unpinning and the poison write.
-                    DiagnosticSequence = IisManagedTtdMarkers.AllocateSequence();
-                }
+                // Allocate a TTD sequence for every heap write so the exact fixed()
+                // scope exit can be marked even when controlled poisoning is disabled.
+                DiagnosticSequence = IisManagedTtdMarkers.AllocateSequence();
                 var chunks = new HTTP_DATA_CHUNK[chunkCount];
                 DiagnosticDescriptorArray = new WeakReference(chunks);
                 fixed (HTTP_DATA_CHUNK* pDataChunks = chunks)
@@ -180,6 +177,12 @@ $heapReplacement = @'
                         DiagnosticDescriptorSize = sizeof(HTTP_DATA_CHUNK);
                         DiagnosticHeapArray = true;
                     }
+                }
+                // The original managed array is now unpinned: mark its exact production
+                // lifetime boundary before any further instrumentation, GC, or poisoning.
+                if (completionExpected)
+                {
+                    IisManagedTtdMarkers.MarkHeapDescriptorScopeExit(DiagnosticSequence);
                 }
                 // Poison immediately after fixed() has ended. The array remains strongly
                 // rooted by this local until KeepAlive, but the original address is no
@@ -810,6 +813,10 @@ internal static class IisManagedTtdMarkers
 
     internal static void MarkHeapDescriptorScopeExit(int sequence)
     {
+        // This is the first marker immediately after the real fixed(array) scope ends.
+        // TTD uses it as the heap descriptor lifetime boundary even when guard pages
+        // are disabled and the original managed array is passed directly to IIS.
+        Store(ReturnPin, sequence);
         if (!GuardPages.TryGetValue(sequence, out var state)) return;
         lock (state.Gate)
         {

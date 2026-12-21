@@ -12,6 +12,7 @@ $basePath = Join-Path $AspNetCoreRoot 'src\Servers\IIS\IIS\src\Core\IO\AsyncWrit
 $operationPath = Join-Path $AspNetCoreRoot 'src\Servers\IIS\IIS\src\Core\IO\AsyncIOOperation.cs'
 $enginePath = Join-Path $AspNetCoreRoot 'src\Servers\IIS\IIS\src\Core\IO\AsyncIOEngine.cs'
 $webSocketWritePath = Join-Path $AspNetCoreRoot 'src\Servers\IIS\IIS\src\Core\IO\WebSocketsAsyncIOEngine.Write.cs'
+$writePath = Join-Path $AspNetCoreRoot 'src\Servers\IIS\IIS\src\Core\IO\AsyncIOEngine.Write.cs'
 $markerPath = Join-Path $AspNetCoreRoot 'src\Servers\IIS\IIS\src\Core\IO\IisManagedTtdMarkers.cs'
 
 $base = [IO.File]::ReadAllText($basePath).Replace($crlf,$lf)
@@ -272,6 +273,27 @@ $operation = [IO.File]::ReadAllText($operationPath).Replace($crlf,$lf)
 $usingAnchor = 'using Microsoft.AspNetCore.Connections;'
 if (([regex]::Matches($operation,[regex]::Escape($usingAnchor))).Count -ne 1) { throw 'Expected AsyncIOOperation using anchor.' }
 $operation = $operation.Replace($usingAnchor,$usingAnchor + $lf + 'using Windows.Win32.Networking.HttpServer;')
+$probeFieldAnchor = '    private Exception? _exception;'
+if (([regex]::Matches($operation,[regex]::Escape($probeFieldAnchor))).Count -ne 1) { throw 'Expected one AsyncIOOperation exception field.' }
+$operation = $operation.Replace($probeFieldAnchor,$probeFieldAnchor + $lf + '    private int _fiberProbeMemoryPending;')
+$probeMethodAnchor = '    public virtual void FreeOperationResources(int hr, int bytes) { }'
+if (([regex]::Matches($operation,[regex]::Escape($probeMethodAnchor))).Count -ne 1) { throw 'Expected one AsyncIOOperation resource method.' }
+$probeMethodReplacement = $probeMethodAnchor + $lf + '    internal void MarkFiberProbeMemoryPending() => Volatile.Write(ref _fiberProbeMemoryPending, 1);'
+$operation = $operation.Replace($probeMethodAnchor,$probeMethodReplacement)
+$probeReleaseAnchor = '        FreeOperationResources(hr, bytes);'
+if (([regex]::Matches($operation,[regex]::Escape($probeReleaseAnchor))).Count -ne 1) { throw 'Expected one AsyncIOOperation completion resource release.' }
+$probeReleaseReplacement = @'
+        FreeOperationResources(hr, bytes);
+
+        if (Interlocked.Exchange(ref _fiberProbeMemoryPending, 0) != 0)
+        {
+            var released = IisFiberProbeNative.ReleaseAll();
+            Console.Error.WriteLine("IIS-FIBER-PROBE-RELEASE completion=true releasedAllocations=" +
+                released.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        }
+'@
+$probeReleaseReplacement = & $normalize $probeReleaseReplacement
+$operation = $operation.Replace($probeReleaseAnchor,$probeReleaseReplacement.TrimEnd())
 $invokeSignature = 'public AsyncContinuation? Invoke()'
 if (([regex]::Matches($operation,[regex]::Escape($invokeSignature))).Count -ne 1) { throw 'Expected one AsyncIOOperation.Invoke signature.' }
 $operation = $operation.Replace($invokeSignature,'public unsafe AsyncContinuation? Invoke()')
@@ -351,6 +373,136 @@ $invokeReplacement = @'
 $invokeReplacement = & $normalize $invokeReplacement
 $operation = $operation.Replace($invokeAnchor.TrimEnd(),$invokeReplacement.TrimEnd())
 [IO.File]::WriteAllText($operationPath,$operation,[Text.UTF8Encoding]::new($false))
+
+$write = [IO.File]::ReadAllText($writePath).Replace($crlf,$lf)
+if ($write.Contains('IIS-FIBER-STALE-DESCRIPTOR-PROBE')) { throw 'AsyncIOEngine.Write.cs already Fiber-probe instrumented.' }
+$writeUsingAnchor = 'using Windows.Win32.Networking.HttpServer;'
+if (([regex]::Matches($write,[regex]::Escape($writeUsingAnchor))).Count -ne 1) { throw 'Expected AsyncIOEngine.Write.cs using anchor.' }
+$write = $write.Replace($writeUsingAnchor,$writeUsingAnchor + $lf + 'using System.Runtime.InteropServices;')
+
+$writeFieldAnchor = '        private readonly AsyncIOEngine _engine;'
+if (([regex]::Matches($write,[regex]::Escape($writeFieldAnchor))).Count -ne 1) { throw 'Expected one AsyncWriteOperation engine field.' }
+$write = $write.Replace($writeFieldAnchor,$writeFieldAnchor + $lf + '        private static int _fiberProbeUsed; // IIS-FIBER-STALE-DESCRIPTOR-PROBE')
+
+$writeCallAnchor = '            return NativeMethods.HttpWriteResponseBytes(requestHandler, dataChunks, chunkCount, out completionExpected);'
+if (([regex]::Matches($write,[regex]::Escape($writeCallAnchor))).Count -ne 1) { throw 'Expected one HttpWriteResponseBytes call in AsyncIOEngine.Write.cs.' }
+$writeCallReplacement = @'
+            if (chunkCount > 0 && chunkCount < 128 &&
+                System.IO.File.Exists(@\"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-fiber-stale-descriptor-probe\") &&
+                Interlocked.CompareExchange(ref _fiberProbeUsed, 1, 0) == 0)
+            {
+                var probeHr = IisFiberProbeNative.Write(requestHandler, dataChunks, (uint)chunkCount,
+                    out completionExpected, out var descriptorAddress, out var replacementBase, out var flags);
+                Console.Error.WriteLine(\"IIS-FIBER-PROBE hr=0x\" +
+                    unchecked((uint)probeHr).ToString(\"X8\", System.Globalization.CultureInfo.InvariantCulture) +
+                    \" pending=\" + completionExpected +
+                    \" descriptor=0x\" + descriptorAddress.ToString(\"X\", System.Globalization.CultureInfo.InvariantCulture) +
+                    \" replacementBase=0x\" + replacementBase.ToString(\"X\", System.Globalization.CultureInfo.InvariantCulture) +
+                    \" flags=0x\" + flags.ToString(\"X\", System.Globalization.CultureInfo.InvariantCulture) +
+                    \" chunks=\" + chunkCount);
+                if (completionExpected && (flags & 0x0E) == 0x0E)
+                {
+                    MarkFiberProbeMemoryPending();
+                }
+                return probeHr;
+            }
+
+            return NativeMethods.HttpWriteResponseBytes(requestHandler, dataChunks, chunkCount, out completionExpected);
+'@
+$writeCallReplacement = & $normalize $writeCallReplacement
+$write = $write.Replace($writeCallAnchor,$writeCallReplacement.TrimEnd())
+
+$probeClass = @'
+ 
+// IIS-FIBER-STALE-DESCRIPTOR-PROBE
+// This test-only path submits descriptors from a disposable native Fiber stack,
+// then reuses the exact stack address while the IIS asynchronous write is pending.
+internal static unsafe class IisFiberProbeNative
+{
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate int FiberWriteDelegate(
+        nint handler,
+        HTTP_DATA_CHUNK* source,
+        uint count,
+        out int completionExpected,
+        out nuint descriptorAddress,
+        out nuint replacementBase,
+        out uint flags);
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate int FiberReleaseDelegate();
+
+    private static readonly object LoadGate = new();
+    private static nint _module;
+    private static FiberWriteDelegate? _write;
+    private static FiberReleaseDelegate? _release;
+
+    private static void EnsureLoaded()
+    {
+        if (_module != 0) return;
+        lock (LoadGate)
+        {
+            if (_module != 0) return;
+            var fullPath = System.IO.Path.Combine(AppContext.BaseDirectory, "IisFiberProbe.dll");
+            if (!System.IO.File.Exists(fullPath))
+            {
+                throw new DllNotFoundException("IIS Fiber probe DLL missing: " + fullPath);
+            }
+
+            var module = NativeLibrary.Load(fullPath);
+            try
+            {
+                _write = Marshal.GetDelegateForFunctionPointer<FiberWriteDelegate>(
+                    NativeLibrary.GetExport(module, "IisFiberProbeWriteWithStackReclaim"));
+                _release = Marshal.GetDelegateForFunctionPointer<FiberReleaseDelegate>(
+                    NativeLibrary.GetExport(module, "IisFiberProbeReleaseAll"));
+                _module = module;
+            }
+            catch
+            {
+                NativeLibrary.Free(module);
+                throw;
+            }
+        }
+    }
+
+    internal static int Write(
+        NativeSafeHandle requestHandler,
+        HTTP_DATA_CHUNK* source,
+        uint count,
+        out bool completionExpected,
+        out nuint descriptorAddress,
+        out nuint replacementBase,
+        out uint flags)
+    {
+        EnsureLoaded();
+        var addedRef = false;
+        var pending = 0;
+        try
+        {
+            requestHandler.DangerousAddRef(ref addedRef);
+            var hr = _write!(requestHandler.DangerousGetHandle(), source, count,
+                out pending, out descriptorAddress, out replacementBase, out flags);
+            completionExpected = pending != 0;
+            return hr;
+        }
+        finally
+        {
+            if (addedRef) requestHandler.DangerousRelease();
+        }
+    }
+
+    internal static int ReleaseAll()
+    {
+        if (_module == 0) return 0;
+        return _release!();
+    }
+}
+'@
+$probeClass = & $normalize $probeClass
+$write += $probeClass
+[IO.File]::WriteAllText($writePath,$write,[Text.UTF8Encoding]::new($false))
+
 
 $engine = [IO.File]::ReadAllText($enginePath).Replace($crlf,$lf)
 if ($engine.Contains('IIS-MANAGED-ONLY-TTD')) { throw 'AsyncIOEngine already instrumented.' }

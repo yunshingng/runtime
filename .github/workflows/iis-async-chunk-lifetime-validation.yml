@@ -716,10 +716,10 @@ jobs:
           retention-days: 1
 
       - name: Upload raw TTD trace only when native-read candidates exist
-        if: always() && steps.ttd_analysis.outcome == 'success' && steps.ttd_analysis.outputs.candidate_reads != '0'
+        if: always() && (steps.ttd_analysis.outcome == 'failure' || (steps.ttd_analysis.outcome == 'success' && steps.ttd_analysis.outputs.candidate_reads != '0'))
         uses: actions/upload-artifact@v4
         with:
           name: iis-managed-only-stock-ancm-raw-ttd
           path: iis-async-chunk-lifetime/evidence/managed-only-ttd/iis-worker.ttd.run
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 1

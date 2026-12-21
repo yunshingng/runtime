@@ -76,11 +76,12 @@ static bool TryGetDecimal(std::string const& line, char const* key, uint64_t& va
     return true;
 }
 
-static std::vector<PendingOperation> LoadPending(std::string const& path)
+static std::vector<PendingOperation> LoadPending(std::string const& path, size_t& skippedTruncatedFinalRecords)
 {
     std::ifstream input(path);
     if (!input) throw std::runtime_error("Cannot open native pending log: " + path);
 
+    skippedTruncatedFinalRecords = 0;
     std::vector<PendingOperation> operations;
     std::string line;
     while (std::getline(input, line))
@@ -99,6 +100,13 @@ static std::vector<PendingOperation> LoadPending(std::string const& path)
             !TryGetHex(line, "completionEntryMarker", op.completionEntryMarker) ||
             !TryGetHex(line, "completionExitMarker", op.completionExitMarker))
         {
+            // Console/file teardown can truncate the very last record. Keep all
+            // preceding complete records, but never accept a malformed mid-file row.
+            if (input.eof())
+            {
+                ++skippedTruncatedFinalRecords;
+                continue;
+            }
             throw std::runtime_error("PENDING record lacks TTD marker addresses: " + line);
         }
 
@@ -200,7 +208,9 @@ int main(int argc, char** argv)
 
     try
     {
-        auto operations = LoadPending(nativeLogPath);
+        size_t skippedTruncatedFinalRecords = 0;
+        auto operations = LoadPending(nativeLogPath, skippedTruncatedFinalRecords);
+        std::cout << "TTD_REPLAY_SKIPPED_TRUNCATED_FINAL_PENDING=" << skippedTruncatedFinalRecords << "\n";
 
         auto [engine, createResult] = MakeReplayEngine();
         if (createResult != 0 || engine == nullptr)

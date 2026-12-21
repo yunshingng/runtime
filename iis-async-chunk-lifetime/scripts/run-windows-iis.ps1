@@ -12,6 +12,7 @@ param(
     [switch]$PoisonPendingDescriptors,
     [switch]$DelayedPoisonPendingDescriptors,
     [switch]$PostReturnStackDescriptorPoison,
+    [switch]$StackOnlyTtd,
     [string]$TtdExecutablePath = '',
     [string]$TtdTracePath = '',
     [ValidatePattern('^[a-z0-9-]+$')][string]$EvidenceName = 'instrumented'
@@ -71,6 +72,9 @@ if ($PoisonPendingDescriptors -and $DelayedPoisonPendingDescriptors) {
 }
 if ($PostReturnStackDescriptorPoison -and ($UseStockAssembly -or $DelayedPoisonPendingDescriptors -or $PoisonPendingDescriptors -or $TtdTracePath)) {
     throw 'Post-return stack descriptor poison mode requires managed instrumentation and must run without the TTD recorder.'
+}
+if ($StackOnlyTtd -and -not $TtdTracePath) {
+    throw 'StackOnlyTtd requires a TTD trace.'
 }
 
 try {
@@ -553,10 +557,14 @@ try {
         } finally {
             Remove-Item $postReturnStackPoisonMarkerPath -Force -ErrorAction SilentlyContinue
         }
-        # Compare the heap descriptor path without intentional mutation.
-        $stage = 'run-heap-natural-control'
-        Say "STAGE=$stage"
-        Run-IntegrityCase 'ttd-heap-natural-request' '/stream-segments?segments=243&segmentSize=65536' 'segments' 1 65536 128 243 65536
+        if (-not $StackOnlyTtd) {
+            # Compare the heap descriptor path without intentional mutation.
+            $stage = 'run-heap-natural-control'
+            Say "STAGE=$stage"
+            Run-IntegrityCase 'ttd-heap-natural-request' '/stream-segments?segments=243&segmentSize=65536' 'segments' 1 65536 128 243 65536
+        } else {
+            Say 'STACK_ONLY_TTD=enabled; heap branch intentionally skipped for this focused run.'
+        }
     } else {
         try { Run-PressureCase 'stackalloc' '/stream-segments?segments=19&segmentSize=1048576' 8 }
         catch { [void]$caseFailures.Add("instrumented-stack-pressure: $($_.Exception.Message)"); Write-Warning $caseFailures[$caseFailures.Count - 1] }

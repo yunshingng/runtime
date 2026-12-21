@@ -705,7 +705,7 @@ jobs:
           Get-Content -Raw (Join-Path $evidence 'stock-ancm-ttd-summary.json')
 
       - name: Run dedicated PAGE_GUARD stale-access validation
-        if: ${{ always() && github.event_name == 'push' }}
+        if: ${{ success() && github.event_name == 'push' }}
         id: guard_page_validation
         shell: pwsh
         run: |

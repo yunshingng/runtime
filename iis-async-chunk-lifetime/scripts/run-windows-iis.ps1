@@ -13,6 +13,7 @@ param(
     [switch]$DelayedPoisonPendingDescriptors,
     [switch]$PostReturnStackDescriptorPoison,
     [switch]$StackOnlyTtd,
+    [switch]$KernelDebuggerStackOnly,
     [string]$TtdExecutablePath = '',
     [string]$TtdTracePath = '',
     [ValidatePattern('^[a-z0-9-]+$')][string]$EvidenceName = 'instrumented'
@@ -75,6 +76,9 @@ if ($PostReturnStackDescriptorPoison -and ($UseStockAssembly -or $DelayedPoisonP
 }
 if ($StackOnlyTtd -and -not $TtdTracePath) {
     throw 'StackOnlyTtd requires a TTD trace.'
+}
+if ($KernelDebuggerStackOnly -and ($UseStockAssembly -or $PostReturnStackDescriptorPoison -or $PoisonPendingDescriptors -or $DelayedPoisonPendingDescriptors -or $TtdTracePath -or $StackOnlyTtd)) {
+    throw 'KernelDebuggerStackOnly requires the instrumented assembly, stock ANCM, and no TTD or poison mode.'
 }
 
 try {
@@ -399,7 +403,7 @@ try {
         Start-Sleep -Seconds 2
         if ($client.HasExited) { throw "$Name response client exited early: $(Get-Content $err -Raw)" }
 
-        if (-not $DelayedPoisonPendingDescriptors -and -not $StackOnlyTtd -and $Name -notlike 'post-return-*') {
+        if (-not $DelayedPoisonPendingDescriptors -and -not $StackOnlyTtd -and -not $KernelDebuggerStackOnly -and $Name -notlike 'post-return-*') {
             # The focused stack-only TTD case needs one isolated response and no
             # unrelated allocations competing for the descriptor lifetime window.
             $gcSeconds = if ($PoisonPendingDescriptors -or $TtdTracePath) { 3 } else { 20 }
@@ -472,7 +476,14 @@ try {
         }
     }
 
-    if ($UseStockAssembly) {
+    if ($KernelDebuggerStackOnly) {
+        # One 19-chunk request arms the KD hook immediately before the pending
+        # stack descriptor operation. Attach KD and set the DLL function breakpoint
+        # before invoking this script with -KernelDebuggerStackOnly.
+        $stage = 'kernel-debugger-stack-descriptor'
+        Say 'KERNEL_DEBUGGER_STACK_ONLY=armed-by-target-query; waiting for KD watchpoints at IisGuardProbe!GuardProbeBreakOnPendingReturn'
+        Run-IntegrityCase 'kernel-debugger-stack-descriptor' '/stream-segments?kd=1&segments=19&segmentSize=1048576' 'segments' 1 65536 128 19 1048576
+    } elseif ($UseStockAssembly) {
         # The Pipe sequence exposes separate stack/heap descriptor counts; assert
         # threshold classes rather than brittle exact counts.
         if ($PoisonPendingDescriptors) {

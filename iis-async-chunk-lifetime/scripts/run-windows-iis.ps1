@@ -811,7 +811,10 @@ if ($FiberStaleDescriptorProbe) {
     $heapLarge = @($heap | Where-Object { $_ -match 'chunks=(\d+)' -and [int]$Matches[1] -ge 128 })
     $descriptorSizes = @($markers | ForEach-Object { if ($_ -match 'descriptorSize=(\d+)') { [int]$Matches[1] } } | Sort-Object -Unique)
     $dmp = @(Get-ChildItem $dumps -Filter '*.dmp' -ErrorAction SilentlyContinue)
-    if (-not $UseStockAssembly) {
+    if ($FiberStaleDescriptorProbe) {
+        if ($stack.Count -eq 0) { [void]$caseFailures.Add('No pending stack-descriptor samples were observed by the Fiber probe workload.') }
+        if ($stackSmall.Count -eq 0) { [void]$caseFailures.Add('No pending stack-branch sample below the 128-descriptor threshold was observed by the Fiber probe workload.') }
+    } elseif (-not $UseStockAssembly) {
         if ($stack.Count -eq 0) { [void]$caseFailures.Add('No pending stack-descriptor samples were observed.') }
         if ($heap.Count -eq 0) { [void]$caseFailures.Add('No pending heap-descriptor samples were observed.') }
         if ($stackSmall.Count -eq 0) { [void]$caseFailures.Add('No pending stack-branch sample below the 128-descriptor threshold was observed.') }

@@ -2,6 +2,20 @@
 #include <windows.h>
 #include <stdint.h>
 
+#include <intrin.h>
+
+// Kernel-debugger bridge for one real expired HTTP_DATA_CHUNK range.
+// These exported symbols let WinDbg read the exact address and completion sentinel.
+extern "C"
+{
+    __declspec(dllexport) volatile LONG g_KdBreakSequence = 0;
+    __declspec(dllexport) volatile LONG64 g_KdDescriptorAddress = 0;
+    __declspec(dllexport) volatile LONG64 g_KdDescriptorBytes = 0;
+    __declspec(dllexport) volatile LONG64 g_KdCompletionEntryMarker = 0;
+    __declspec(dllexport) volatile LONG g_KdBreakArmed = 0;
+    __declspec(dllexport) volatile ULONG64 g_KdFirstDescriptorSnapshot[4] = {};
+}
+
 namespace
 {
     constexpr LONG kMaxSequences = 4097;
@@ -311,4 +325,34 @@ extern "C" __declspec(dllexport) int __stdcall GuardProbeUnregister(int sequence
     }
     InterlockedExchange(&g_slots[sequence].Active, 0);
     return 1;
+}
+
+// Called only in the dedicated KD test after the managed stackalloc method has
+// returned with an asynchronous write still pending. It does not touch the expired
+// descriptor address; it publishes the original address and its pre-return snapshot,
+// then deliberately breaks into the configured kernel debugger.
+extern "C" __declspec(dllexport) __declspec(noinline) void __stdcall GuardProbeBreakOnPendingReturn(
+    int sequence, void* descriptorAddress, SIZE_T descriptorBytes,
+    void* completionEntryMarker, const void* firstDescriptorSnapshot)
+{
+    if (descriptorAddress == nullptr || descriptorBytes < sizeof(g_KdFirstDescriptorSnapshot) ||
+        completionEntryMarker == nullptr || firstDescriptorSnapshot == nullptr)
+    {
+        __debugbreak();
+        return;
+    }
+
+    g_KdBreakSequence = sequence;
+    g_KdDescriptorAddress = static_cast<LONG64>(reinterpret_cast<ULONG_PTR>(descriptorAddress));
+    g_KdDescriptorBytes = static_cast<LONG64>(descriptorBytes);
+    g_KdCompletionEntryMarker = static_cast<LONG64>(reinterpret_cast<ULONG_PTR>(completionEntryMarker));
+
+    const auto* snapshot = static_cast<const volatile ULONG64*>(firstDescriptorSnapshot);
+    g_KdFirstDescriptorSnapshot[0] = snapshot[0];
+    g_KdFirstDescriptorSnapshot[1] = snapshot[1];
+    g_KdFirstDescriptorSnapshot[2] = snapshot[2];
+    g_KdFirstDescriptorSnapshot[3] = snapshot[3];
+    MemoryBarrier();
+    g_KdBreakArmed = 1;
+    __debugbreak();
 }

@@ -266,11 +266,22 @@ jobs:
             throw "Expected one managed pending marker record for Fiber sequence $sequence; got $($matchingPending.Count)."
           }
 
-          $fiberPendingLine = $matchingPending[0]
+          # Replay both the production managed stackalloc pointer and the native
+          # Fiber pointer. The former retains the original managed return marker;
+          # the latter uses the exact marker written after the native descriptor frame returns.
+          $managedPendingLine = $matchingPending[0]
+          $managedDescriptorMatch = [regex]::Match($managedPendingLine,'descriptors=(0x[0-9a-fA-F]+)')
+          if (-not $managedDescriptorMatch.Success) { throw 'Production managed descriptor address missing from PENDING record.' }
+          $managedDescriptor = $managedDescriptorMatch.Groups[1].Value
+          $chunkMatch = [regex]::Match($managedPendingLine,'chunks=(\d+)')
+          if (-not $chunkMatch.Success) { throw 'Production PENDING record lacks chunk count.' }
+          $descriptorBytes = [int]$chunkMatch.Groups[1].Value * 32
+
+          $fiberPendingLine = $managedPendingLine
           $fiberPendingLine = [regex]::Replace($fiberPendingLine,'descriptors=0x[0-9a-fA-F]+',"descriptors=$descriptor")
           $fiberPendingLine = [regex]::Replace($fiberPendingLine,'returnMarker=0x[0-9a-fA-F]+',"returnMarker=$fiberReturnMarker")
           $fiberPending = Join-Path $evidence 'fiber-pending.log'
-          Set-Content -LiteralPath $fiberPending -Value $fiberPendingLine -Encoding UTF8
+          @($managedPendingLine,$fiberPendingLine) | Set-Content -LiteralPath $fiberPending -Encoding UTF8
 
           $analysis = Join-Path $evidence 'fiber-ttd-analysis'
           & (Join-Path $lab 'scripts\run-ttd-replay-analysis.ps1') -LabRoot $lab -TracePath $trace -NativeLogPath $fiberPending -OutputDirectory $analysis
@@ -280,17 +291,35 @@ jobs:
           if (-not (Test-Path -LiteralPath $csv)) { throw 'Fiber TTD descriptor access CSV missing.' }
           $rows = @(Import-Csv -LiteralPath $csv)
           $postReturn = @($rows | Where-Object { $_.phase -in @('AFTER_RETURN_BEFORE_POST_GC','AFTER_POST_GC_BEFORE_CALLBACK') })
-          $reads = @($postReturn | Where-Object { $_.access -eq 'READ' })
-          $writes = @($postReturn | Where-Object { $_.access -in @('WRITE','OVERWRITE') })
+          $managedBase = [Convert]::ToUInt64($managedDescriptor.Substring(2),16)
+          $fiberBase = [Convert]::ToUInt64($descriptor.Substring(2),16)
+          $managedEnd = $managedBase + [uint64]$descriptorBytes
+          $fiberEnd = $fiberBase + [uint64]$descriptorBytes
+          function Select-DescriptorAccesses($items,[uint64]$startAddress,[uint64]$endAddress) {
+            @($items | Where-Object {
+              if ($_.address -notmatch '^0x[0-9a-fA-F]+$') { return $false }
+              $address = [Convert]::ToUInt64($_.address.Substring(2),16)
+              $size = [uint64]$_.size
+              ($address -lt $endAddress) -and (($address + $size) -gt $startAddress)
+            })
+          }
+          $managedRows = @(Select-DescriptorAccesses $postReturn $managedBase $managedEnd)
+          $fiberRows = @(Select-DescriptorAccesses $postReturn $fiberBase $fiberEnd)
           $nativePattern = '(?i)(aspnetcorev2_inprocess|aspnetcorev2|iiscore|w3core|httpapi|webengine|webengine4)\.dll'
-          $nativeReads = @($reads | Where-Object { $_.module -match $nativePattern })
-          $nativeWrites = @($writes | Where-Object { $_.module -match $nativePattern })
-          $outcome = if ($nativeReads.Count -gt 0) {
-            'NATIVE_STALE_DESCRIPTOR_READ_PROVED'
-          } elseif ($nativeWrites.Count -gt 0) {
-            'NATIVE_STALE_DESCRIPTOR_WRITE_OBSERVED'
+          $managedNativeReads = @($managedRows | Where-Object { $_.access -eq 'READ' -and $_.module -match $nativePattern })
+          $managedNativeWrites = @($managedRows | Where-Object { $_.access -in @('WRITE','OVERWRITE') -and $_.module -match $nativePattern })
+          $fiberNativeReads = @($fiberRows | Where-Object { $_.access -eq 'READ' -and $_.module -match $nativePattern })
+          $fiberNativeWrites = @($fiberRows | Where-Object { $_.access -in @('WRITE','OVERWRITE') -and $_.module -match $nativePattern })
+          $outcome = if ($managedNativeReads.Count -gt 0) {
+            'PRODUCTION_STACKALLOC_NATIVE_READ_CANDIDATE'
+          } elseif ($managedNativeWrites.Count -gt 0) {
+            'PRODUCTION_STACKALLOC_NATIVE_WRITE_CANDIDATE'
+          } elseif ($fiberNativeReads.Count -gt 0) {
+            'FIBER_STACK_NATIVE_READ_CANDIDATE'
+          } elseif ($fiberNativeWrites.Count -gt 0) {
+            'FIBER_STACK_NATIVE_WRITE_CANDIDATE'
           } elseif ($postReturn.Count -gt 0) {
-            'DESCRIPTOR_PAGE_ACCESSED_AFTER_RETURN_NATIVE_ATTRIBUTION_REQUIRED'
+            'OTHER_POST_RETURN_DESCRIPTOR_RANGE_ACCESS_REQUIRES_REVIEW'
           } else {
             'NO_USERMODE_DESCRIPTOR_ACCESS_OBSERVED_IN_TTD'
           }
@@ -298,21 +327,34 @@ jobs:
           $summary = [ordered]@{
             outcome = $outcome
             sequence = $sequence
+            productionManagedDescriptor = $managedDescriptor
             fiberDescriptor = $descriptor
+            descriptorBytes = $descriptorBytes
             fiberFrameReturnMarker = $fiberReturnMarker
             markerPairs = ((Get-Content -Raw (Join-Path $analysis 'ttd-replay-stdout.txt') | Select-String -Pattern 'markerPairs=(\d+)' -AllMatches).Matches | ForEach-Object { [int]$_.Groups[1].Value } | Select-Object -First 1)
             allDescriptorAccessRows = $rows.Count
-            accessesAfterFiberFrameReturnBeforeCompletion = $postReturn.Count
-            readsAfterFiberFrameReturnBeforeCompletion = $reads.Count
-            nativeReadsAfterFiberFrameReturnBeforeCompletion = $nativeReads.Count
-            nativeWritesAfterFiberFrameReturnBeforeCompletion = $nativeWrites.Count
-            nativeReadSamples = @($nativeReads | Select-Object -First 100)
-            nativeWriteSamples = @($nativeWrites | Select-Object -First 100)
+            allPostReturnDescriptorAccessRows = $postReturn.Count
+            productionManagedPointer = @{
+              reads = @($managedRows | Where-Object { $_.access -eq 'READ' }).Count
+              writes = @($managedRows | Where-Object { $_.access -in @('WRITE','OVERWRITE') }).Count
+              nativeReads = $managedNativeReads.Count
+              nativeWrites = $managedNativeWrites.Count
+              nativeReadSamples = @($managedNativeReads | Select-Object -First 100)
+              nativeWriteSamples = @($managedNativeWrites | Select-Object -First 100)
+            }
+            fiberPointer = @{
+              reads = @($fiberRows | Where-Object { $_.access -eq 'READ' }).Count
+              writes = @($fiberRows | Where-Object { $_.access -in @('WRITE','OVERWRITE') }).Count
+              nativeReads = $fiberNativeReads.Count
+              nativeWrites = $fiberNativeWrites.Count
+              nativeReadSamples = @($fiberNativeReads | Select-Object -First 100)
+              nativeWriteSamples = @($fiberNativeWrites | Select-Object -First 100)
+            }
             csv = 'fiber-ttd-analysis\descriptor-accesses.csv'
           }
           $summaryPath = Join-Path $evidence 'fiber-native-ttd-proof.json'
           $summary | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $summaryPath -Encoding UTF8
-          Write-Host "FIBER_NATIVE_TTD_PROOF=$outcome READS=$($nativeReads.Count) WRITES=$($nativeWrites.Count) TOTAL_ROWS=$($rows.Count)"
+          Write-Host "FIBER_NATIVE_TTD_PROOF=$outcome PRODUCTION_READS=$($managedNativeReads.Count) PRODUCTION_WRITES=$($managedNativeWrites.Count) FIBER_READS=$($fiberNativeReads.Count) FIBER_WRITES=$($fiberNativeWrites.Count) TOTAL_ROWS=$($rows.Count)"
           Get-Content -Raw $summaryPath
 
       - name: Upload Fiber stale-descriptor evidence

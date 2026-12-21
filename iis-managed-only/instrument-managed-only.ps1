@@ -404,6 +404,12 @@ $writeCallReplacement = @'
                 {
                     MarkFiberProbeMemoryPending();
                 }
+                else if (!completionExpected)
+                {
+                    // Synchronous writes do not consume the async descriptor lifetime.
+                    // Allow the next write to be probed until we catch a pending stack write.
+                    Interlocked.Exchange(ref _fiberProbeUsed, 0);
+                }
                 return probeHr;
             }
 

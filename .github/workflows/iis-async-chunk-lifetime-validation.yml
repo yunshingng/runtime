@@ -705,160 +705,40 @@ jobs:
           Get-Content -Raw (Join-Path $evidence 'stock-ancm-ttd-summary.json')
 
       - name: Download original candidate trace from run 323
-        if: \${{ always() && github.event_name == 'push' }}
+        if: ${{ always() && github.event_name == 'push' && steps.ttd_analysis.outcome == 'success' }}
         uses: actions/download-artifact@v4
         with:
           name: iis-managed-only-stock-ancm-raw-ttd
           run-id: 50817376469
-          github-token: \${{ secrets.GITHUB_TOKEN }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
           repository: yunshingng/runtime
-          path: \${{ runner.temp }}/run323-raw
+          path: ${{ runner.temp }}/run323-raw
 
       - name: Download original candidate markers from run 323
-        if: \${{ always() && github.event_name == 'push' }}
+        if: ${{ always() && github.event_name == 'push' && steps.ttd_analysis.outcome == 'success' }}
         uses: actions/download-artifact@v4
         with:
           name: iis-managed-only-stock-ancm-summary
           run-id: 50817376469
-          github-token: \${{ secrets.GITHUB_TOKEN }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
           repository: yunshingng/runtime
-          path: \${{ runner.temp }}/run323-summary
+          path: ${{ runner.temp }}/run323-summary
 
-      - name: Replay run 323 candidate with native register capture
-        if: \${{ always() && github.event_name == 'push' }}
+      - name: Replay original run 323 candidate with register capture
+        if: ${{ always() && github.event_name == 'push' && steps.ttd_analysis.outcome == 'success' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $lab = Join-Path $env:GITHUB_WORKSPACE 'iis-async-chunk-lifetime'
-          $rawRoot = Join-Path $env:RUNNER_TEMP 'run323-raw'
-          $summaryRoot = Join-Path $env:RUNNER_TEMP 'run323-summary'
-          $trace = Get-ChildItem -LiteralPath $rawRoot -Filter 'iis-worker.ttd.run' -File -Recurse | Select-Object -First 1
-          $nativeLog = Get-ChildItem -LiteralPath $summaryRoot -Filter 'managed-pending.log' -File -Recurse | Select-Object -First 1
-          if (-not $trace) { throw 'Could not find run 323 raw IIS TTD trace.' }
-          if (-not $nativeLog) { throw 'Could not find run 323 managed-pending.log.' }
-
           $output = Join-Path $env:RUNNER_TEMP 'run323-register-replay'
-          & (Join-Path $lab 'scripts\run-ttd-replay-analysis.ps1') -LabRoot $lab -TracePath $trace.FullName -NativeLogPath $nativeLog.FullName -OutputDirectory $output
-          if ($LASTEXITCODE -ne 0) { throw "Run 323 register replay failed with $LASTEXITCODE." }
-
-          $csvPath = Join-Path $output 'descriptor-accesses.csv'
-          if (-not (Test-Path -LiteralPath $csvPath)) { throw 'Run 323 register replay CSV missing.' }
-          $rows = @(Import-Csv -LiteralPath $csvPath)
-
-          $candidateReads = @($rows | Where-Object {
-            $_.access -eq 'READ' -and
-            $_.phase -eq 'AFTER_POST_GC_BEFORE_CALLBACK' -and
-            $_.module -match '(?i)\\iiscore\.dll        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: iis-managed-only-stock-ancm-summary
-          path: |
-            iis-async-chunk-lifetime/evidence/managed-only-ttd/**
-            !iis-async-chunk-lifetime/evidence/managed-only-ttd/iis-worker.ttd.run
-            ${{ runner.temp }}/aspnetcore-iis-managed-only-build.log
-          if-no-files-found: warn
-          retention-days: 1
-
-      - name: Upload raw TTD trace only when native-read candidates exist
-        if: always() && (steps.ttd_analysis.outcome == 'failure' || (steps.ttd_analysis.outcome == 'success' && steps.ttd_analysis.outputs.candidate_reads != '0'))
-        uses: actions/upload-artifact@v4
-        with:
-          name: iis-managed-only-stock-ancm-raw-ttd
-          path: iis-async-chunk-lifetime/evidence/managed-only-ttd/iis-worker.ttd.run
-          if-no-files-found: warn
-          retention-days: 1
- -and
-            $_.pc -match '^0x[0-9a-fA-F]+        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: iis-managed-only-stock-ancm-summary
-          path: |
-            iis-async-chunk-lifetime/evidence/managed-only-ttd/**
-            !iis-async-chunk-lifetime/evidence/managed-only-ttd/iis-worker.ttd.run
-            ${{ runner.temp }}/aspnetcore-iis-managed-only-build.log
-          if-no-files-found: warn
-          retention-days: 1
-
-      - name: Upload raw TTD trace only when native-read candidates exist
-        if: always() && (steps.ttd_analysis.outcome == 'failure' || (steps.ttd_analysis.outcome == 'success' && steps.ttd_analysis.outputs.candidate_reads != '0'))
-        uses: actions/upload-artifact@v4
-        with:
-          name: iis-managed-only-stock-ancm-raw-ttd
-          path: iis-async-chunk-lifetime/evidence/managed-only-ttd/iis-worker.ttd.run
-          if-no-files-found: warn
-          retention-days: 1
-
-          })
-
-          $directLoads = @()
-          foreach ($row in $candidateReads) {
-            if ($row.instruction_bytes -notmatch '(?i)^44 8b 02(?:\s|$)') { continue }
-            try {
-              $readAddress = [Convert]::ToUInt64(($row.address -replace '^0x',''),16)
-              $baseRegister = [Convert]::ToUInt64(($row.rdx -replace '^0x',''),16)
-              $descriptorOffset = [Convert]::ToUInt64(($row.descriptor_offset -replace '^0x',''),16)
-              $chunkIndex = [int]$row.chunk_index
-              $fieldOffset = [int]$row.field_offset
-              $descriptorBytes = ($row.descriptor_bytes_at_access -split '\s+')
-            } catch {
-              continue
-            }
-
-            if ($readAddress -eq $baseRegister -and
-                $fieldOffset -eq 0 -and
-                $descriptorOffset -eq ($chunkIndex * 32) -and
-                $descriptorBytes.Count -ge 4 -and
-                ($descriptorBytes[0..3] -join ' ') -eq '02 00 00 00') {
-              $directLoads += [ordered]@{
-                sequence = [int]$row.sequence
-                descriptorAddress = $row.address
-                accessAddress = $row.address
-                descriptorOffset = $row.descriptor_offset
-                chunkIndex = $chunkIndex
-                fieldOffset = $fieldOffset
-                accessSize = [int]$row.size
-                instructionPointer = $row.pc
-                instructionBytes = $row.instruction_bytes
-                baseRegisterRdx = $row.rdx
-                stackPointerRsp = $row.rsp
-                descriptorBytesAtRead = $row.descriptor_bytes_at_access
-                phase = $row.phase
-                module = $row.module
-                threadId = $row.thread_id
-                returnPosition = "$($row.return_sequence):$($row.return_step)"
-                postGcPosition = "$($row.post_gc_sequence):$($row.post_gc_step)"
-                completionEntryPosition = "$($row.completion_entry_sequence):$($row.completion_entry_step)"
-              }
-            }
-          }
-
-          $result = [ordered]@{
-            sourceRun = 50817376469
-            runtime = '10.0.16'
-            descriptorSize = 32
-            candidateIiscoreReadsAfterGcBeforeCallback = $candidateReads.Count
-            exactRdxBasedTypeLoads = $directLoads.Count
-            candidates = @($candidateReads | Select-Object -First 100 | ForEach-Object {
-              [ordered]@{
-                sequence=$_.sequence; address=$_.address; pc=$_.pc
-                instructionBytes=$_.instruction_bytes; rdx=$_.rdx; rsp=$_.rsp
-                descriptorOffset=$_.descriptor_offset; chunkIndex=$_.chunk_index
-                fieldOffset=$_.field_offset; descriptorBytes=$_.descriptor_bytes_at_access
-              }
-            })
-            exactMatches = @($directLoads)
-            verdict = $(if ($directLoads.Count -gt 0) { 'NATIVE_STALE_DESCRIPTOR_READ_CONFIRMED' } else { 'CANDIDATE_NOT_CONFIRMED_BY_REGISTER_REPLAY' })
-          }
-          $result | ConvertTo-Json -Depth 10 | Set-Content -Encoding UTF8 (Join-Path $output 'run323-register-verdict.json')
-          Get-Content -Raw (Join-Path $output 'run323-register-verdict.json')
-          Write-Host "RUN323_EXACT_STALE_DESCRIPTOR_READS=$($directLoads.Count)"
+          & (Join-Path $lab 'scripts\replay-run323-register.ps1') -LabRoot $lab -RawTraceRoot (Join-Path $env:RUNNER_TEMP 'run323-raw') -SummaryArtifactRoot (Join-Path $env:RUNNER_TEMP 'run323-summary') -OutputDirectory $output
 
       - name: Upload run 323 register replay evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: iis-run323-register-replay
-          path: \${{ runner.temp }}/run323-register-replay/**
+          path: ${{ runner.temp }}/run323-register-replay/**
           if-no-files-found: warn
           retention-days: 1
 

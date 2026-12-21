@@ -11,8 +11,8 @@ permissions:
   actions: read
 
 concurrency:
-  group: iis-fiber-stale-descriptor-${{ github.ref }}-${{ github.run_id }}
-  cancel-in-progress: false
+  group: iis-fiber-stale-descriptor-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   fiber-stack-reclaim:
@@ -160,6 +160,37 @@ jobs:
           Write-Host "IIS_GUARD_PROBE=$guardDll SHA256=$guardHash"
           Write-Host "IIS_FIBER_PROBE=$fiberDll SHA256=$fiberHash"
 
+      - name: Install Microsoft TTD recorder
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ttdRoot = Join-Path $env:RUNNER_TEMP 'ttd-fiber-probe'
+          $ttdTemp = Join-Path $ttdRoot 'TempTtd'
+          New-Item -ItemType Directory -Force -Path $ttdRoot,$ttdTemp | Out-Null
+          Invoke-WebRequest 'https://aka.ms/ttd/download' -OutFile (Join-Path $ttdTemp 'ttd.appinstaller')
+          $appInstaller = [xml](Get-Content -Raw (Join-Path $ttdTemp 'ttd.appinstaller'))
+          $bundleUri = [string]$appInstaller.AppInstaller.MainBundle.Uri
+          if (-not $bundleUri) { throw 'Could not resolve TTD bundle URI.' }
+          Invoke-WebRequest $bundleUri -OutFile (Join-Path $ttdTemp 'ttd.zip')
+          Expand-Archive -LiteralPath (Join-Path $ttdTemp 'ttd.zip') -DestinationPath (Join-Path $ttdTemp 'bundle') -Force
+          $msix = Join-Path $ttdTemp 'bundle\TTD-x64.msix'
+          if (-not (Test-Path -LiteralPath $msix)) { throw 'TTD x64 MSIX missing.' }
+          $msixZip = Join-Path $ttdTemp 'TTD-x64.zip'
+          Copy-Item -LiteralPath $msix -Destination $msixZip
+          Expand-Archive -LiteralPath $msixZip -DestinationPath $ttdRoot -Force
+          $ttdExe = Get-ChildItem -LiteralPath $ttdRoot -Filter 'TTD.exe' -File -Recurse | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $ttdExe) { throw 'TTD.exe was not found.' }
+          $eulaTrace = Join-Path $ttdTemp 'eula.run'
+          $eulaOut = Join-Path $ttdTemp 'eula.out.txt'
+          $eulaErr = Join-Path $ttdTemp 'eula.err.txt'
+          $proc = Start-Process -FilePath $ttdExe -ArgumentList @('-accepteula','-noUI','-out',$eulaTrace,'-launch',$env:ComSpec,'/c','exit') -PassThru -Wait -WindowStyle Hidden -RedirectStandardOutput $eulaOut -RedirectStandardError $eulaErr
+          if ($proc.ExitCode -ne 0 -or -not (Test-Path $eulaTrace)) {
+            throw "TTD EULA acceptance failed: $($proc.ExitCode) $(Get-Content $eulaErr -Raw -ErrorAction SilentlyContinue)"
+          }
+          Remove-Item -LiteralPath $eulaTrace -Force
+          "TTD_PATH=$ttdExe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "TTD_RECORDER=$ttdExe"
+
       - name: Run IIS native stale-descriptor probe
         shell: pwsh
         run: |
@@ -177,8 +208,104 @@ jobs:
             '-EvidenceName','fiber-stack-reclaim',
             '-FiberStaleDescriptorProbe'
           )
+          $trace = Join-Path $env:RUNNER_TEMP 'iis-fiber-native-descriptor.run'
+          $arguments += @('-TtdExecutablePath',$env:TTD_PATH,'-TtdTracePath',$trace)
           & $windowsPowerShell @arguments
           if ($LASTEXITCODE -ne 0) { throw "Fiber stale-descriptor validation failed with exit code $LASTEXITCODE." }
+
+      - name: Replay exact Fiber descriptor pointer in TTD
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $lab = Join-Path $env:GITHUB_WORKSPACE 'iis-async-chunk-lifetime'
+          $evidence = Join-Path $lab 'evidence\fiber-stack-reclaim'
+          $trace = Join-Path $evidence 'iis-worker.ttd.run'
+          if (-not (Test-Path -LiteralPath $trace)) {
+            Write-Warning 'TTD trace is absent; no native instruction-level conclusion can be drawn.'
+            exit 0
+          }
+
+          $stdoutFiles = @(Get-ChildItem -LiteralPath $evidence -Filter 'stdout*.log' -File)
+          $fiberLines = @()
+          $pendingLines = @()
+          foreach ($file in $stdoutFiles) {
+            $rows = @(Get-Content -LiteralPath $file.FullName)
+            $fiberLines += @($rows | Where-Object { $_ -match 'IIS-FIBER-PROBE .*pending=True' })
+            $pendingLines += @($rows | Where-Object { $_ -match 'IIS-NATIVE-PENDING-TRACE event=PENDING ' })
+          }
+          if ($fiberLines.Count -ne 1) {
+            throw "Expected exactly one pending Fiber probe record; got $($fiberLines.Count)."
+          }
+
+          $fiberLine = $fiberLines[0]
+          $seqMatch = [regex]::Match($fiberLine,'sequence=(\d+)')
+          $descriptorMatch = [regex]::Match($fiberLine,'descriptor=(0x[0-9a-fA-F]+)')
+          $returnMarkerMatch = [regex]::Match($fiberLine,'fiberReturnMarker=(0x[0-9a-fA-F]+)')
+          $flagsMatch = [regex]::Match($fiberLine,'flags=(0x[0-9a-fA-F]+)')
+          if (-not ($seqMatch.Success -and $descriptorMatch.Success -and $returnMarkerMatch.Success -and $flagsMatch.Success)) {
+            throw "Fiber probe record is missing sequence/descriptor/return marker/flags: $fiberLine"
+          }
+          if ([Convert]::ToUInt32($flagsMatch.Groups[1].Value.Substring(2),16) -ne 0x3F) {
+            throw "Fiber probe did not establish all return/reclaim/guard flags: $($flagsMatch.Groups[1].Value)"
+          }
+
+          $sequence = $seqMatch.Groups[1].Value
+          $descriptor = $descriptorMatch.Groups[1].Value
+          $fiberReturnMarker = $returnMarkerMatch.Groups[1].Value
+          $matchingPending = @($pendingLines | Where-Object { $_ -match "event=PENDING sequence=$sequence(\s|$)" })
+          if ($matchingPending.Count -ne 1) {
+            throw "Expected one managed pending marker record for Fiber sequence $sequence; got $($matchingPending.Count)."
+          }
+
+          $fiberPendingLine = $matchingPending[0]
+          $fiberPendingLine = [regex]::Replace($fiberPendingLine,'descriptors=0x[0-9a-fA-F]+',"descriptors=$descriptor")
+          $fiberPendingLine = [regex]::Replace($fiberPendingLine,'returnMarker=0x[0-9a-fA-F]+',"returnMarker=$fiberReturnMarker")
+          $fiberPending = Join-Path $evidence 'fiber-pending.log'
+          Set-Content -LiteralPath $fiberPending -Value $fiberPendingLine -Encoding UTF8
+
+          $analysis = Join-Path $evidence 'fiber-ttd-analysis'
+          & (Join-Path $lab 'scripts\run-ttd-replay-analysis.ps1') -LabRoot $lab -TracePath $trace -NativeLogPath $fiberPending -OutputDirectory $analysis
+          if ($LASTEXITCODE -ne 0) { throw "Fiber TTD replay script failed with exit code $LASTEXITCODE." }
+
+          $csv = Join-Path $analysis 'descriptor-accesses.csv'
+          if (-not (Test-Path -LiteralPath $csv)) { throw 'Fiber TTD descriptor access CSV missing.' }
+          $rows = @(Import-Csv -LiteralPath $csv)
+          $postReturn = @($rows | Where-Object { $_.phase -in @('AFTER_RETURN_BEFORE_POST_GC','AFTER_POST_GC_BEFORE_CALLBACK') })
+          $reads = @($postReturn | Where-Object { $_.access -eq 'READ' })
+          $writes = @($postReturn | Where-Object { $_.access -in @('WRITE','OVERWRITE') })
+          $nativePattern = '(?i)(aspnetcorev2_inprocess|aspnetcorev2|iiscore|w3core|httpapi|webengine|webengine4)\.dll'
+          $nativeReads = @($reads | Where-Object { $_.module -match $nativePattern })
+          $nativeWrites = @($writes | Where-Object { $_.module -match $nativePattern })
+          $outcome = if ($nativeReads.Count -gt 0) {
+            'NATIVE_STALE_DESCRIPTOR_READ_PROVED'
+          } elseif ($nativeWrites.Count -gt 0) {
+            'NATIVE_STALE_DESCRIPTOR_WRITE_OBSERVED'
+          } elseif ($postReturn.Count -gt 0) {
+            'DESCRIPTOR_PAGE_ACCESSED_AFTER_RETURN_NATIVE_ATTRIBUTION_REQUIRED'
+          } else {
+            'NO_USERMODE_DESCRIPTOR_ACCESS_OBSERVED_IN_TTD'
+          }
+
+          $summary = [ordered]@{
+            outcome = $outcome
+            sequence = $sequence
+            fiberDescriptor = $descriptor
+            fiberFrameReturnMarker = $fiberReturnMarker
+            markerPairs = ((Get-Content -Raw (Join-Path $analysis 'ttd-replay-stdout.txt') | Select-String -Pattern 'markerPairs=(\d+)' -AllMatches).Matches | ForEach-Object { [int]$_.Groups[1].Value } | Select-Object -First 1)
+            allDescriptorAccessRows = $rows.Count
+            accessesAfterFiberFrameReturnBeforeCompletion = $postReturn.Count
+            readsAfterFiberFrameReturnBeforeCompletion = $reads.Count
+            nativeReadsAfterFiberFrameReturnBeforeCompletion = $nativeReads.Count
+            nativeWritesAfterFiberFrameReturnBeforeCompletion = $nativeWrites.Count
+            nativeReadSamples = @($nativeReads | Select-Object -First 100)
+            nativeWriteSamples = @($nativeWrites | Select-Object -First 100)
+            csv = 'fiber-ttd-analysis\descriptor-accesses.csv'
+          }
+          $summaryPath = Join-Path $evidence 'fiber-native-ttd-proof.json'
+          $summary | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $summaryPath -Encoding UTF8
+          Write-Host "FIBER_NATIVE_TTD_PROOF=$outcome READS=$($nativeReads.Count) WRITES=$($nativeWrites.Count) TOTAL_ROWS=$($rows.Count)"
+          Get-Content -Raw $summaryPath
 
       - name: Upload Fiber stale-descriptor evidence
         if: always()

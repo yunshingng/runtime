@@ -86,7 +86,7 @@ jobs:
           $out = Join-Path $env:RUNNER_TEMP 'iis-kd-test-app-publish'
           Push-Location $env:ASPNETCORE_SOURCE
           try {
-            & dotnet publish (Join-Path $lab 'src\\IisAsyncChunkLifetimeLab.csproj') -c Release -f net10.0 '-p:TargetFramework=net10.0' '-p:ImportDirectoryBuildProps=false' '-p:ImportDirectoryBuildTargets=false' -o $out
+            & dotnet publish (Join-Path $lab 'src\IisAsyncChunkLifetimeLab.csproj') -c Release -f net10.0 '-p:TargetFramework=net10.0' '-p:ImportDirectoryBuildProps=false' '-p:ImportDirectoryBuildTargets=false' -o $out
             if ($LASTEXITCODE -ne 0) { throw "IIS KD test app publish failed: $LASTEXITCODE" }
           }
           finally { Pop-Location }

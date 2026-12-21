@@ -338,7 +338,16 @@ extern "C" __declspec(dllexport) __declspec(noinline) void __stdcall GuardProbeB
     if (descriptorAddress == nullptr || descriptorBytes < sizeof(g_KdFirstDescriptorSnapshot) ||
         completionEntryMarker == nullptr || firstDescriptorSnapshot == nullptr)
     {
-        __debugbreak();
+        return;
+    }
+
+    // If completion won the race before the managed post-return marker got here,
+    // do not stop. Leave the one-shot armed state clear so a later pending write
+    // can be considered.
+    auto* completion = static_cast<volatile LONG*>(completionEntryMarker);
+    if (InterlockedCompareExchange(completion, 0, 0) != 0 ||
+        InterlockedCompareExchange(&g_KdBreakArmed, 1, 0) != 0)
+    {
         return;
     }
 
@@ -353,6 +362,5 @@ extern "C" __declspec(dllexport) __declspec(noinline) void __stdcall GuardProbeB
     g_KdFirstDescriptorSnapshot[2] = snapshot[2];
     g_KdFirstDescriptorSnapshot[3] = snapshot[3];
     MemoryBarrier();
-    g_KdBreakArmed = 1;
     __debugbreak();
 }

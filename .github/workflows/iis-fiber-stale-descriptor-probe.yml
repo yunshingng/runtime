@@ -1,6 +1,9 @@
 name: IIS native stale HTTP_DATA_CHUNK descriptor probe (Fiber stack reclaim)
 
 on:
+  push:
+    branches:
+      - research/iis-fiber-stale-descriptor-net10-20261222
   workflow_dispatch:
 
 permissions:

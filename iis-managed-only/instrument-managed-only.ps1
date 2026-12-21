@@ -246,6 +246,9 @@ $base = $base.Replace($returnAnchor,$returnReplacement.TrimEnd())
 [IO.File]::WriteAllText($basePath,$base,[Text.UTF8Encoding]::new($false))
 
 $operation = [IO.File]::ReadAllText($operationPath).Replace($crlf,$lf)
+$invokeSignature = 'public AsyncContinuation? Invoke()'
+if (([regex]::Matches($operation,[regex]::Escape($invokeSignature))).Count -ne 1) { throw 'Expected one AsyncIOOperation.Invoke signature.' }
+$operation = $operation.Replace($invokeSignature,'public unsafe AsyncContinuation? Invoke()')
 if ($operation.Contains('IIS-MANAGED-ONLY-TTD')) { throw 'AsyncIOOperation already instrumented.' }
 $invokeAnchor = @'
         if (InvokeOperation(out var hr, out var bytes))
@@ -257,15 +260,46 @@ $invokeAnchor = @'
 $invokeAnchor = & $normalize $invokeAnchor
 if (([regex]::Matches($operation,[regex]::Escape($invokeAnchor.TrimEnd()))).Count -ne 1) { throw 'Expected one AsyncIOOperation.Invoke body.' }
 $invokeReplacement = @'
-        if (InvokeOperation(out var hr, out var bytes))
+        var completed = InvokeOperation(out var hr, out var bytes);
+        if (completed)
         {
             return Complete(hr, bytes);
         }
-        // IIS-MANAGED-ONLY-TTD: InvokeOperation has returned; its stackalloc/fixed
-        // descriptor scope has ended. The production ANCM DLL remains unmodified.
-        if (this is AsyncWriteOperationBase writeOperation)
+
+        // Poison the original stackalloc inline, immediately after InvokeOperation returns
+        // and before any helper call can reuse the expired stack range.
+        if (this is AsyncWriteOperationBase writeOperation &&
+            writeOperation.DiagnosticPoisonMarkerExists &&
+            writeOperation.DiagnosticDescriptorSnapshot is byte[] snapshot &&
+            writeOperation.DiagnosticDescriptorAddress != 0 &&
+            writeOperation.DiagnosticChunkCount > 0 &&
+            writeOperation.DiagnosticDescriptorSize > 0)
         {
-            IisManagedTtdMarkers.MarkPendingReturn(writeOperation);
+            var descriptorBytes = checked(writeOperation.DiagnosticChunkCount * writeOperation.DiagnosticDescriptorSize);
+            if (snapshot.Length == descriptorBytes)
+            {
+                var descriptorAddress = (byte*)writeOperation.DiagnosticDescriptorAddress;
+                var unchanged = true;
+                for (var i = 0; i < descriptorBytes; i++)
+                {
+                    if (descriptorAddress[i] != snapshot[i]) { unchanged = false; break; }
+                }
+
+                if (unchanged)
+                {
+                    for (var i = 0; i < descriptorBytes; i++) descriptorAddress[i] = 0xA5;
+                    writeOperation.DiagnosticPoisonApplied = true;
+                    Console.Error.WriteLine("IIS-POST-RETURN-STACK-DESCRIPTOR-OVERWRITE-INLINE sequence=" +
+                        writeOperation.DiagnosticSequence + " descriptors=0x" +
+                        unchecked((ulong)writeOperation.DiagnosticDescriptorAddress).ToString("X") +
+                        " bytes=" + descriptorBytes + " stage=immediately-after-InvokeOperation-return");
+                }
+            }
+        }
+
+        if (this is AsyncWriteOperationBase diagnosticWriteOperation)
+        {
+            IisManagedTtdMarkers.MarkPendingReturn(diagnosticWriteOperation);
         }
         return null;
 '@
@@ -1243,10 +1277,6 @@ internal static class IisManagedTtdMarkers
         // schedule a one-shot overwrite of the original expired stack descriptors.
         ProtectGuardPageAfterReturn(sequence);
         PoisonGuardPageDescriptors(sequence, operation);
-        if (!operation.DiagnosticHeapArray && operation.DiagnosticPoisonMarkerExists && operation.DiagnosticDescriptorSnapshot is not null)
-        {
-            SchedulePostReturnStackPoison(operation);
-        }
         PublishReturnBoundary(sequence);
         MarkPendingReturnDiagnostics(operation, sequence);
     }

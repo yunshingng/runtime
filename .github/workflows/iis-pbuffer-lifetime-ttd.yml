@@ -1,9 +1,9 @@
-name: IIS pBuffer lifetime TTD attribution proof
+name: IIS heap HTTP_DATA_CHUNK lifetime TTD proof
 
 on:
   push:
     branches:
-      - research/iis-pbuffer-lifetime-20261223
+      - research/iis-heap-descriptor-forcegc-20261223
   workflow_dispatch:
 
 permissions:
@@ -11,7 +11,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: iis-native-api-call-window-targeted-${{ github.ref }}
+  group: iis-heap-descriptor-forcegc-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -211,7 +211,7 @@ jobs:
           "TTD_PATH=$ttdExe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Write-Host "TTD_RECORDER=$ttdExe"
 
-      - name: Run IIS native stale-descriptor probe
+      - name: Run IIS direct heap-descriptor lifetime probe
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -225,13 +225,13 @@ jobs:
             '-TargetFramework',$env:TARGET_FRAMEWORK,
             '-Port','8087',
             '-ClientSeconds','20',
-            '-DirectStackTtdProbe',
+            '-DirectHeapTtdProbe',
             '-EvidenceName','concurrent-gcpressure'
           )
-          $trace = Join-Path $env:RUNNER_TEMP 'iis-fiber-native-descriptor.run'
+          $trace = Join-Path $env:RUNNER_TEMP 'iis-heap-native-descriptor.run'
           $arguments += @('-TtdExecutablePath',$env:TTD_PATH,'-TtdTracePath',$trace)
           & $windowsPowerShell @arguments
-          if ($LASTEXITCODE -ne 0) { throw "Fiber stale-descriptor validation failed with exit code $LASTEXITCODE." }
+          if ($LASTEXITCODE -ne 0) { throw "heap descriptor lifetime validation failed with exit code $LASTEXITCODE." }
 
       - name: Upload raw trace and probe evidence before replay
         if: always()
@@ -273,15 +273,15 @@ jobs:
           if ($pendingOperations.Count -eq 0) { throw 'No pending operation records were found across the captured IIS requests.' }
           if ($apiCallRecords.Count -eq 0) { throw 'No native API-call records were found; cannot disambiguate stack reuse.' }
 
-          # The direct production probe intentionally produces one 112-entry stackalloc
+          # The direct production probe intentionally produces one 224-entry heap-array
           # descriptor array. Replay only that target range, while retaining every API-call
           # marker from the same focused run so overlapping WriteEntityChunks calls remain
           # visible and can be correlated with native reads.
           $targetPending = @($pendingOperations | Where-Object {
-            $_ -match 'chunks=112(?:\s|$)'
+            $_ -match 'chunks=224(?:\s|$)'
           } | Select-Object -First 1)
           if ($targetPending.Count -ne 1) {
-            throw "Expected one 112-descriptor stack target; found $($targetPending.Count)."
+            throw "Expected one 224-descriptor heap target; found $($targetPending.Count)."
           }
           $pendingOperations = $targetPending
           $targetSequence = [int]([regex]::Match($pendingOperations[0], 'sequence=(\d+)').Groups[1].Value)

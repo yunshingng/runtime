@@ -242,12 +242,22 @@ jobs:
             $m = [regex]::Match($_,'chunks=(\d+)')
             $m.Success -and [int]$m.Groups[1].Value -ge 1 -and [int]$m.Groups[1].Value -lt 128
           })
-          if ($stackLines.Count -ne 1) {
-            throw "Expected exactly one real production pending stack write; got $($stackLines.Count): $($stackLines -join ' | ')"
+          # One large response may become several pending native writes. The direct
+          # workload disables the GC-pressure side request, so select every production
+          # stack operation with the expected 112-descriptor signature.
+          $targetStackLines = @($stackLines | Where-Object {
+            $m = [regex]::Match($_,'chunks=(\d+)')
+            $m.Success -and [int]$m.Groups[1].Value -eq 112
+          })
+          if ($targetStackLines.Count -eq 0) {
+            throw "No real production 112-descriptor pending stack write was observed; stackWrites=$($stackLines.Count)"
+          }
+          if ($targetStackLines.Count -ne $stackLines.Count) {
+            throw "Unexpected stack descriptor shape in direct probe; target112=$($targetStackLines.Count), allStack=$($stackLines.Count)"
           }
 
           $pendingPath = Join-Path $evidence 'direct-stack-pending.log'
-          Set-Content -LiteralPath $pendingPath -Value $stackLines[0] -Encoding UTF8
+          Set-Content -LiteralPath $pendingPath -Value $targetStackLines -Encoding UTF8
           $analysis = Join-Path $evidence 'direct-stack-ttd-analysis'
           & (Join-Path $lab 'scripts\run-ttd-replay-analysis.ps1') -LabRoot $lab -TracePath $trace -NativeLogPath $pendingPath -OutputDirectory $analysis
           if ($LASTEXITCODE -ne 0) { throw "Direct stack TTD replay failed with exit code $LASTEXITCODE." }
@@ -264,7 +274,8 @@ jobs:
           })
           $summary = [ordered]@{
             outcome = if ($nativeReads.Count -gt 0) { 'NATIVE_STALE_DESCRIPTOR_READ_CANDIDATE' } elseif ($nativeWrites.Count -gt 0) { 'NATIVE_STALE_DESCRIPTOR_WRITE_CANDIDATE' } else { 'NO_IIS_NATIVE_DESCRIPTOR_ACCESS_OBSERVED' }
-            pendingRecord = $stackLines[0]
+            pendingRecords = $targetStackLines
+            pendingOperationCount = $targetStackLines.Count
             markerPairs = ((Get-Content -Raw (Join-Path $analysis 'ttd-replay-stdout.txt') | Select-String -Pattern 'markerPairs=(\d+)' -AllMatches).Matches | ForEach-Object { [int]$_.Groups[1].Value } | Select-Object -First 1)
             allDescriptorAccessRows = $rows.Count
             allPostReturnDescriptorAccessRows = $postReturn.Count

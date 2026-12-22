@@ -1,0 +1,149 @@
+name: IIS pBuffer cross-operation lifetime reanalysis
+
+on:
+  push:
+    branches:
+      - research/iis-pbuffer-crossop-reanalysis-20261223
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: iis-pbuffer-crossop-reanalysis-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  cross-operation-ttd-reanalysis:
+    name: Replay original Server 2022 trace with all buffer owners
+    runs-on: windows-2022
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout TTD analyzer
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            iis-async-chunk-lifetime
+          sparse-checkout-cone-mode: true
+
+      - name: Download original raw IIS TTD evidence
+        uses: actions/download-artifact@v4
+        with:
+          name: iis-net11-server2022-pbuffer-raw-evidence
+          path: ${{ runner.temp }}/iis-pbuffer-raw
+          run-id: 51131530397
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build all-operation marker log
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $raw = Join-Path $env:RUNNER_TEMP 'iis-pbuffer-raw'
+          $trace = Join-Path $raw 'iis-worker.ttd.run'
+          if (-not (Test-Path -LiteralPath $trace -PathType Leaf)) {
+            throw "Original TTD trace missing: $trace"
+          }
+
+          $stdoutFiles = @(Get-ChildItem -LiteralPath $raw -Filter 'stdout*.log' -File)
+          if ($stdoutFiles.Count -eq 0) { throw 'No captured IIS stdout log was found in the raw artifact.' }
+
+          $records = @()
+          foreach ($file in $stdoutFiles) {
+            $records += @(Get-Content -LiteralPath $file.FullName | Where-Object {
+              $_ -match 'IIS-NATIVE-PENDING-TRACE event=PENDING ' -or
+              $_ -match 'IIS-NATIVE-API-CALL event=CALL ' -or
+              $_ -match 'IIS-NATIVE-PBUFFER-RANGE '
+            })
+          }
+          $records = @($records | Sort-Object -Unique)
+          $pending = @($records | Where-Object { $_ -match 'IIS-NATIVE-PENDING-TRACE event=PENDING ' })
+          $apiCalls = @($records | Where-Object { $_ -match 'IIS-NATIVE-API-CALL event=CALL ' })
+          $pBuffers = @($records | Where-Object { $_ -match 'IIS-NATIVE-PBUFFER-RANGE ' })
+
+          if ($pending.Count -lt 10) { throw "Expected all pending operations (at least 10); found $($pending.Count)." }
+          if ($apiCalls.Count -lt 10) { throw "Expected all native API-call records (at least 10); found $($apiCalls.Count)." }
+          if ($pBuffers.Count -lt 1000) { throw "Expected all pBuffer ranges (at least 1000); found $($pBuffers.Count)." }
+
+          $output = Join-Path $raw 'all-operations-native-log.txt'
+          Set-Content -LiteralPath $output -Value $records -Encoding UTF8
+          Write-Host "ALL_PENDING_OPERATIONS=$($pending.Count)"
+          Write-Host "ALL_NATIVE_API_CALLS=$($apiCalls.Count)"
+          Write-Host "ALL_PBUFFER_RANGES=$($pBuffers.Count)"
+          Write-Host "RAW_TRACE_BYTES=$((Get-Item -LiteralPath $trace).Length)"
+          Write-Host "ALL_OPERATIONS_LOG=$output"
+
+      - name: Replay all descriptor and payload ranges across the original trace
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $raw = Join-Path $env:RUNNER_TEMP 'iis-pbuffer-raw'
+          $trace = Join-Path $raw 'iis-worker.ttd.run'
+          $nativeLog = Join-Path $raw 'all-operations-native-log.txt'
+          $lab = Join-Path $env:GITHUB_WORKSPACE 'iis-async-chunk-lifetime'
+          $analysis = Join-Path $env:RUNNER_TEMP 'iis-pbuffer-crossop-analysis'
+
+          & (Join-Path $lab 'scripts\run-ttd-replay-analysis.ps1') `
+            -LabRoot $lab `
+            -TracePath $trace `
+            -NativeLogPath $nativeLog `
+            -OutputDirectory $analysis
+          if ($LASTEXITCODE -ne 0) {
+            throw "Cross-operation TTD replay failed: $LASTEXITCODE"
+          }
+
+          $pbufferCsv = Join-Path $analysis 'pbuffer-accesses.csv'
+          $eventsCsv = Join-Path $analysis 'pbuffer-event-attribution.csv'
+          if (-not (Test-Path -LiteralPath $pbufferCsv)) { throw 'pbuffer-accesses.csv missing.' }
+          if (-not (Test-Path -LiteralPath $eventsCsv)) { throw 'pbuffer-event-attribution.csv missing.' }
+
+          $events = @(Import-Csv -LiteralPath $eventsCsv)
+          $nativePattern = '(?i)(aspnetcorev2_inprocess|aspnetcorev2|iiscore|w3core|httpapi|webengine|webengine4)\.dll'
+          $readEvents = @($events | Where-Object { $_.access -eq 'READ' })
+          $afterRelease = @($readEvents | Where-Object { $_.owners_after_release -ne '' })
+          $afterGc = @($readEvents | Where-Object { $_.owners_after_gc -ne '' })
+          $nativeAfterRelease = @($afterRelease | Where-Object { $_.module -match $nativePattern })
+          $nativeAfterGc = @($afterGc | Where-Object { $_.module -match $nativePattern })
+          $unmappedAfterRelease = @($afterRelease | Where-Object { $_.module -eq '<unmapped>' })
+          $crossReuse = @($afterRelease | Where-Object { $_.cross_operation_reuse -eq 'true' })
+          $activeApiAfterRelease = @($afterRelease | Where-Object { $_.active_api_call_sequences -ne '' })
+
+          $replayText = Get-Content -Raw (Join-Path $analysis 'ttd-replay-stdout.txt')
+          $replaySummary = [regex]::Match($replayText, 'TTD_PBUFFER_COMPLETE[^\r\n]+')
+          if (-not $replaySummary.Success) { throw 'TTD_PBUFFER_COMPLETE summary not found.' }
+
+          $summary = [ordered]@{
+            pendingOperations = $pending.Count
+            nativeApiCallRecords = $apiCalls.Count
+            pBufferRangeRecords = $pBuffers.Count
+            eventRows = $events.Count
+            uniqueReadEvents = $readEvents.Count
+            uniqueReadsAfterAnyOwnerRelease = $afterRelease.Count
+            uniqueReadsAfterAnyOwnerGc = $afterGc.Count
+            nativeReadsAfterRelease = $nativeAfterRelease.Count
+            nativeReadsAfterGc = $nativeAfterGc.Count
+            unmappedReadsAfterRelease = $unmappedAfterRelease.Count
+            crossOperationReuseReads = $crossReuse.Count
+            readsInsideAnyNativeApiCallAfterRelease = $activeApiAfterRelease.Count
+            nativeReadAfterReleaseSamples = @($nativeAfterRelease | Select-Object -First 100)
+            unmappedAfterReleaseSamples = @($unmappedAfterRelease | Select-Object -First 100)
+            crossOperationReuseSamples = @($crossReuse | Select-Object -First 100)
+            replaySummary = $replaySummary.Value
+          }
+          $summaryPath = Join-Path $analysis 'pbuffer-crossop-summary.json'
+          $summary | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $summaryPath -Encoding UTF8
+
+          Write-Host "PBUFFER_CROSSOP_SUMMARY=$($summaryPath)"
+          Write-Host "PBUFFER_CROSSOP_PENDING=$($pending.Count) API_CALLS=$($apiCalls.Count) RANGES=$($pBuffers.Count) EVENT_ROWS=$($events.Count)"
+          Write-Host "PBUFFER_READS_AFTER_RELEASE=$($afterRelease.Count) AFTER_GC=$($afterGc.Count) NATIVE_AFTER_RELEASE=$($nativeAfterRelease.Count) UNMAPPED_AFTER_RELEASE=$($unmappedAfterRelease.Count) CROSS_OPERATION_REUSE=$($crossReuse.Count)"
+          Write-Host $replaySummary.Value
+
+      - name: Upload cross-operation attribution evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: iis-net11-pbuffer-crossop-reanalysis
+          path: ${{ runner.temp }}/iis-pbuffer-crossop-analysis/**
+          if-no-files-found: warn
+          retention-days: 7
+          compression-level: 6

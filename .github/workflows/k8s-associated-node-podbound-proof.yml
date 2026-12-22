@@ -380,12 +380,26 @@ jobs:
             docker exec assoc-node-control-plane /usr/local/bin/kube-apiserver --version > evidence/api-server-binary-version.txt 2>&1 || true
           fi
 
+      - name: Prepare sanitized runtime evidence
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence/safe/results
+          for file in kubectl-version.yaml kubectl-version.stderr kubectl-version-final.yaml kubectl-version-final.stderr kube-apiserver-version.json kube-apiserver-version-final.json kube-apiserver-server-git-commit.txt kube-apiserver-source-revision.txt kube-apiserver-build-revision.txt kube-apiserver-version.txt kube-apiserver-container-image-version.txt kube-apiserver-binary.sha256 nodes.txt nodes-final.txt; do
+            [[ ! -f "evidence/$file" ]] || cp "evidence/$file" evidence/safe/
+          done
+          for file in direct-pod-get.json direct-secret-get.json step4-secret-response.json pod-a-as-node-b.json direct-node-as-node-b.json wrong-sa-response.json summary.txt; do
+            [[ ! -f "evidence/results/$file" ]] || cp "evidence/results/$file" evidence/safe/results/
+          done
+          # Never upload TokenRequest responses/JWTs, client keys, CA private key,
+          # kubeconfigs, or client certificates from this ephemeral test cluster.
       - name: Upload runtime evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: k8s-associated-node-podbound-runtime-evidence
-          path: evidence/
+          path: evidence/safe/
           if-no-files-found: warn
           retention-days: 14
 

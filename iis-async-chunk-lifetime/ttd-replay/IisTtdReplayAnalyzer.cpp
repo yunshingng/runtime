@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -215,6 +216,9 @@ struct PayloadEventAttribution
     std::string module;
     std::string instructionBytes;
     std::string activeApiSequences;
+    uint64_t callerReturnAddress = 0;
+    std::string callerModule;
+    std::string frameChain;
     std::set<LONG> ownersBeforeManagedReturn;
     std::set<LONG> ownersBeforeRelease;
     std::set<LONG> ownersAfterRelease;
@@ -270,6 +274,16 @@ static std::wstring ModuleForPc(IReplayEngineView const& engine, uint64_t pc, Po
         }
     }
     return L"<unmapped>";
+}
+
+static std::string ModuleForPcAscii(IReplayEngineView const& engine, uint64_t pc, Position const& position)
+{
+    const std::wstring module = ModuleForPc(engine, pc, position);
+    std::string result;
+    result.reserve(module.size());
+    for (wchar_t ch : module)
+        result.push_back((ch >= 0 && ch <= 0x7f) ? static_cast<char>(ch) : '?');
+    return result;
 }
 
 static bool InRange(uint64_t address, uint64_t size, uint64_t start, uint64_t end)
@@ -915,6 +929,9 @@ int main(int argc, char** argv)
                 RegisterContext const registerContext = pcCursor->GetCrossPlatformContext();
                 auto const* x64Context = reinterpret_cast<AMD64_CONTEXT const*>(&registerContext);
                 std::string pbufferStackSnapshot;
+                uint64_t callerReturnAddress = 0;
+                std::string callerModule = "<unmapped>";
+                std::ostringstream frameChain;
                 const uint64_t pbufferRsp = static_cast<uint64_t>(x64Context->Rsp);
                 if (pbufferRsp != 0)
                 {
@@ -926,7 +943,37 @@ int main(int argc, char** argv)
                             128, static_cast<uint64_t>(stackRange.Memory.Size)));
                         pbufferStackSnapshot = FormatInstructionBytes(
                             static_cast<uint8_t const*>(stackRange.Memory.BaseAddress), stackByteCount);
+                        if (stackRange.Memory.Size >= sizeof(uint64_t))
+                        {
+                            std::memcpy(&callerReturnAddress, stackRange.Memory.BaseAddress, sizeof(uint64_t));
+                            if (callerReturnAddress != 0)
+                                callerModule = ModuleForPcAscii(*engine, callerReturnAddress, event.position);
+                        }
                     }
+                }
+
+                // Also record a best-effort RBP frame chain. Optimized/JIT code may
+                // omit frame pointers, so these entries are diagnostic only.
+                uint64_t framePointer = static_cast<uint64_t>(x64Context->Rbp);
+                for (size_t depth = 0; depth < 6 && framePointer != 0; ++depth)
+                {
+                    const auto frameRange = pcCursor->QueryMemoryRange(
+                        GuestAddress{framePointer}, QueryMemoryPolicy::GloballyAggressive);
+                    if (frameRange.Memory.Size < sizeof(uint64_t) * 2 ||
+                        frameRange.Memory.BaseAddress == nullptr) break;
+                    uint64_t previousFrame = 0, returnAddress = 0;
+                    std::memcpy(&previousFrame, frameRange.Memory.BaseAddress, sizeof(uint64_t));
+                    std::memcpy(&returnAddress,
+                        static_cast<uint8_t const*>(frameRange.Memory.BaseAddress) + sizeof(uint64_t),
+                        sizeof(uint64_t));
+                    if (returnAddress != 0)
+                    {
+                        if (depth != 0) frameChain << ";";
+                        frameChain << "0x" << std::hex << returnAddress << "@"
+                                   << ModuleForPcAscii(*engine, returnAddress, event.position);
+                    }
+                    if (previousFrame <= framePointer || previousFrame - framePointer > 0x100000) break;
+                    framePointer = previousFrame;
                 }
 
                 std::vector<LONG> activeApiSequences;
@@ -956,6 +1003,9 @@ int main(int argc, char** argv)
                 attribution.module = narrowModule;
                 attribution.instructionBytes = instructionBytes;
                 attribution.activeApiSequences = activeApiList.str();
+                attribution.callerReturnAddress = callerReturnAddress;
+                attribution.callerModule = callerModule;
+                attribution.frameChain = frameChain.str();
 
                 const bool nativeModule =
                     narrowModule.find("iiscore.dll") != std::string::npos ||
@@ -1117,6 +1167,40 @@ int main(int argc, char** argv)
         }
         eventAttributionOutput.close();
 
+        const auto callerOutputPath = std::filesystem::path(outputPath).parent_path() / "pbuffer-callers.csv";
+        std::ofstream callerOutput(callerOutputPath, std::ios::out | std::ios::trunc);
+        if (!callerOutput) throw std::runtime_error("Cannot create pBuffer caller output CSV.");
+        callerOutput << "access_sequence,access_step,address,size,pc,module,instruction_bytes,thread_id,first_return_address,first_return_module,rbp_frame_chain,owners_after_release,owners_after_gc,owners_after_completion_exit\n";
+        for (auto const& [key, attribution] : eventAttributions)
+        {
+            const auto [accessSequence, accessStep, address, size, accessKind, threadId, pc] = key;
+            if (accessKind != static_cast<int>(DataAccessType::Read) || attribution.ownersAfterRelease.empty()) continue;
+            auto JoinOwners = [](std::set<LONG> const& owners)
+            {
+                std::ostringstream stream;
+                for (auto it = owners.begin(); it != owners.end(); ++it)
+                {
+                    if (it != owners.begin()) stream << ";";
+                    stream << *it;
+                }
+                return stream.str();
+            };
+            callerOutput << accessSequence << "," << accessStep << ","
+                << "0x" << std::hex << address << std::dec << "," << size << ","
+                << "0x" << std::hex << pc << std::dec << ","
+                << attribution.module << ","
+                << "\"" << attribution.instructionBytes << "\","
+                << threadId << ","
+                << "0x" << std::hex << attribution.callerReturnAddress << std::dec << ","
+                << attribution.callerModule << ","
+                << "\"" << attribution.frameChain << "\","
+                << "\"" << JoinOwners(attribution.ownersAfterRelease) << "\","
+                << "\"" << JoinOwners(attribution.ownersAfterGc) << "\","
+                << "\"" << JoinOwners(attribution.ownersAfterCompletionExit) << "\"\n";
+        }
+        callerOutput.close();
+
+        std::cout << "TTD_PBUFFER_CALLERS=" << callerOutputPath.string() << "\n";
         std::cout << "TTD_PBUFFER_COMPLETE"
                   << " ranges=" << payloadRanges.size()
                   << " pairedOperations=" << payloadOperationsPaired

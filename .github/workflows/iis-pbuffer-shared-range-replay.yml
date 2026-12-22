@@ -3,7 +3,7 @@ name: IIS pBuffer cross-operation lifetime reanalysis
 on:
   push:
     branches:
-      - research/iis-pbuffer-crossop-reanalysis-20261223
+      - research/iis-pbuffer-shared-range-replay-20261223
 
 permissions:
   contents: read

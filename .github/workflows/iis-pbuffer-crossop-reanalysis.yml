@@ -98,6 +98,10 @@ jobs:
           if (-not (Test-Path -LiteralPath $eventsCsv)) { throw 'pbuffer-event-attribution.csv missing.' }
 
           $events = @(Import-Csv -LiteralPath $eventsCsv)
+          $records = @(Get-Content -LiteralPath $nativeLog)
+          $pending = @($records | Where-Object { $_ -match 'IIS-NATIVE-PENDING-TRACE event=PENDING ' })
+          $apiCalls = @($records | Where-Object { $_ -match 'IIS-NATIVE-API-CALL event=CALL ' })
+          $pBuffers = @($records | Where-Object { $_ -match 'IIS-NATIVE-PBUFFER-RANGE ' })
           $nativePattern = '(?i)(aspnetcorev2_inprocess|aspnetcorev2|iiscore|w3core|httpapi|webengine|webengine4)\.dll'
           $readEvents = @($events | Where-Object { $_.access -eq 'READ' })
           $afterRelease = @($readEvents | Where-Object { $_.owners_after_release -ne '' })

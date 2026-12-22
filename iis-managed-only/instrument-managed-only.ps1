@@ -16,6 +16,8 @@ $writePath = Join-Path $AspNetCoreRoot 'src\Servers\IIS\IIS\src\Core\IO\AsyncIOE
 $markerPath = Join-Path $AspNetCoreRoot 'src\Servers\IIS\IIS\src\Core\IO\IisManagedTtdMarkers.cs'
 
 $base = [IO.File]::ReadAllText($basePath).Replace($crlf,$lf)
+if (([regex]::Matches($base,[regex]::Escape('using System.Diagnostics;'))).Count -ne 1) { throw 'Expected one AsyncWriteOperationBase diagnostics using.' }
+$base = $base.Replace('using System.Diagnostics;','using System.Diagnostics;' + $lf + 'using System.Runtime.InteropServices;')
 if ($base.Contains('IIS-MANAGED-ONLY-TTD')) { throw 'Managed-only TTD source already instrumented.' }
 
 $fieldAnchor = '    private MemoryHandle[]? _handles;'
@@ -36,6 +38,7 @@ $fieldBlock = @'
     internal WeakReference? DiagnosticDescriptorArray { get; private set; }
     internal int DiagnosticSequence { get; set; }
     internal nint[]? DiagnosticPayloadAddresses { get; set; }
+    internal WeakReference[]? DiagnosticPayloadOwners { get; set; }
     internal bool DiagnosticPending { get; set; }
 '@
 $fieldBlock = & $normalize $fieldBlock
@@ -55,6 +58,7 @@ $base = $base.Replace($initAnchor, $initAnchor + $lf +
 '        DiagnosticDescriptorArray = null;' + $lf +
 '        DiagnosticSequence = 0;' + $lf +
 '        DiagnosticPayloadAddresses = null;' + $lf +
+'        DiagnosticPayloadOwners = null;' + $lf +
 '        DiagnosticPending = false;')
 
 $stackAnchor = @'
@@ -245,6 +249,7 @@ $populateAnchor = @'
 '@
 $populateReplacement = @'
         DiagnosticPayloadAddresses = new nint[nChunks];
+        DiagnosticPayloadOwners = new WeakReference[nChunks];
         foreach (var readOnlyMemory in buffer)
         {
             ref var handle = ref _handles[currentChunk];
@@ -255,6 +260,19 @@ $populateReplacement = @'
             chunk.Anonymous.FromMemory.BufferLength = (uint)readOnlyMemory.Length;
             chunk.Anonymous.FromMemory.pBuffer = handle.Pointer;
             DiagnosticPayloadAddresses[currentChunk] = (nint)handle.Pointer;
+            object? payloadOwner = null;
+            if (MemoryMarshal.TryGetArray(readOnlyMemory, out ArraySegment<byte> arraySegment) && arraySegment.Array is not null)
+            {
+                payloadOwner = arraySegment.Array;
+            }
+            else if (MemoryMarshal.TryGetMemoryManager<byte, MemoryManager<byte>>(readOnlyMemory, out var memoryManager, out _, out _))
+            {
+                payloadOwner = memoryManager;
+            }
+            if (payloadOwner is not null)
+            {
+                DiagnosticPayloadOwners[currentChunk] = new WeakReference(payloadOwner, trackResurrection: false);
+            }
 
             currentChunk++;
         }
@@ -317,6 +335,10 @@ $base = $base.Replace($writeChunksAnchor,$writeChunksReplacement.TrimEnd())
 $resetAnchor = '        _handles.AsSpan().Clear();'
 if (([regex]::Matches($base,[regex]::Escape($resetAnchor))).Count -ne 1) { throw 'Expected one ResetOperation handle clear.' }
 $base = $base.Replace($resetAnchor,$resetAnchor + $lf +
+'        if (DiagnosticPending && DiagnosticSequence > 0)' + $lf +
+'        {' + $lf +
+'            IisManagedTtdMarkers.MarkPayloadGcComplete(DiagnosticSequence, DiagnosticPayloadAddresses, DiagnosticPayloadOwners);' + $lf +
+'        }' + $lf +
 '        DiagnosticDescriptorAddress = 0;' + $lf +
 '        DiagnosticChunkCount = 0;' + $lf +
 '        DiagnosticDescriptorSize = 0;' + $lf +
@@ -328,6 +350,7 @@ $base = $base.Replace($resetAnchor,$resetAnchor + $lf +
 '        DiagnosticDescriptorArray = null;' + $lf +
 '        DiagnosticSequence = 0;' + $lf +
 '        DiagnosticPayloadAddresses = null;' + $lf +
+'        DiagnosticPayloadOwners = null;' + $lf +
 '        DiagnosticPending = false;')
 $returnAnchor = '        bytes = bufferLength;' + $lf + '        return !completionExpected;'
 if (([regex]::Matches($base,[regex]::Escape($returnAnchor))).Count -ne 1) { throw 'Expected one AsyncWriteOperationBase return boundary.' }
@@ -406,7 +429,6 @@ $freeReplacement = @'
                 }
             }
 
-            IisManagedTtdMarkers.MarkPayloadGcComplete(DiagnosticSequence);
         }
     }
 '@
@@ -1980,9 +2002,37 @@ internal static class IisManagedTtdMarkers
         if (sequence > 0 && sequence <= MaxOperations) Store(PayloadReleasePin, sequence);
     }
 
-    internal static void MarkPayloadGcComplete(int sequence)
+    internal static void MarkPayloadGcComplete(int sequence, nint[]? addresses, WeakReference[]? owners)
     {
-        if (sequence > 0 && sequence <= MaxOperations) Store(PayloadGcCompletePin, sequence);
+        if (sequence <= 0 || sequence > MaxOperations) return;
+
+        // _buffer has been cleared and all handles have been disposed before this
+        // method: verify whether any original payload-memory owner remains alive.
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+        GC.WaitForPendingFinalizers();
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+
+        var ownerCount = owners?.Length ?? 0;
+        var aliveCount = 0;
+        for (var index = 0; index < ownerCount; index++)
+        {
+            var ownerAlive = owners![index]?.IsAlive ?? false;
+            if (ownerAlive) aliveCount++;
+            var address = addresses != null && index < addresses.Length ? Hex(addresses[index]) : "0x0";
+            Console.Error.WriteLine(
+                "IIS-PBUFFER-OWNER-GC sequence=" + sequence.ToString(System.Globalization.CultureInfo.InvariantCulture) +
+                " index=" + index.ToString(System.Globalization.CultureInfo.InvariantCulture) +
+                " address=" + address +
+                " ownerWeakAlive=" + ownerAlive.ToString().ToLowerInvariant());
+        }
+
+        Console.Error.WriteLine(
+            "IIS-PBUFFER-OWNER-GC-SUMMARY sequence=" + sequence.ToString(System.Globalization.CultureInfo.InvariantCulture) +
+            " owners=" + ownerCount.ToString(System.Globalization.CultureInfo.InvariantCulture) +
+            " alive=" + aliveCount.ToString(System.Globalization.CultureInfo.InvariantCulture) +
+            " dead=" + (ownerCount - aliveCount).ToString(System.Globalization.CultureInfo.InvariantCulture));
+
+        Store(PayloadGcCompletePin, sequence);
     }
 }
 '@

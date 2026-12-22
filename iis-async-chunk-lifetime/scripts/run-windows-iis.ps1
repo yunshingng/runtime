@@ -597,7 +597,7 @@ if ($FiberStaleDescriptorProbe) {
         try {
             # Keep the same 64 KiB source segments and production heap-descriptor path,
             # but cap this fast replay at 4 MiB while retaining multiple 240-chunk batches.
-            Run-IntegrityCase 'direct-production-heap-descriptor-poison-240-chunks' '/stream-segments?segments=225&segmentSize=4096&batchSegments=225' 'structure-poison-segments' 1 4096 128 225 4096
+            Run-IntegrityCase 'direct-production-heap-descriptor-poison-240-chunks' '/stream-segments?segments=225&segmentSize=65536&batchSegments=225' 'structure-poison-segments' 1 65536 128 225 65536
         } finally {
             Remove-Item -LiteralPath $heapPoisonMarkerPath -Force -ErrorAction SilentlyContinue
             Remove-Item -LiteralPath $forceGcMarkerPath -Force -ErrorAction SilentlyContinue
@@ -608,7 +608,7 @@ if ($FiberStaleDescriptorProbe) {
         $heapLogText = ($heapLogFiles | ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw -ErrorAction SilentlyContinue }) -join "`n"
         $directHeapPoisonAppliedCount = [regex]::Matches($heapLogText,'IIS-POST-RETURN-HEAP-DESCRIPTOR-REPLACED').Count
         $directHeapPoisonSkippedCount = [regex]::Matches($heapLogText,'IIS-POST-RETURN-HEAP-DESCRIPTOR-REPLACE-SKIPPED').Count
-        $targetHeapLines = @([regex]::Matches($heapLogText,'(?m)^.*branch=heap chunks=225.*') | ForEach-Object { $_.Value })
+        $targetHeapLines = @([regex]::Matches($heapLogText,'(?m)^.*branch=heap chunks=240.*') | ForEach-Object { $_.Value })
         $forcedHeapGcLines = @($targetHeapLines | Where-Object { $_ -match 'forcedGcExecuted=true' })
         $invalidatedHeapLines = @($forcedHeapGcLines | Where-Object { $_ -match 'weakAliveAfterGC=false' -or $_ -match 'descriptorMovedAfterGC=true' })
         Say "DIRECT_PRODUCTION_HEAP_POISON_APPLIED=$directHeapPoisonAppliedCount SKIPPED=$directHeapPoisonSkippedCount TARGETS=$($targetHeapLines.Count) FORCED_GC=$($forcedHeapGcLines.Count) INVALIDATED=$($invalidatedHeapLines.Count)"

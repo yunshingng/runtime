@@ -62,6 +62,8 @@ jobs:
           cat > evidence/Dockerfile <<'DOCKER'
           FROM kindest/node:v1.37.0
           COPY kube-apiserver /usr/local/bin/kube-apiserver
+          COPY kube-apiserver /usr/bin/kube-apiserver
+          RUN chmod 0755 /usr/local/bin/kube-apiserver /usr/bin/kube-apiserver
           DOCKER
           docker build -t kindest/node:k8s-pr144936 -f evidence/Dockerfile evidence
 
@@ -87,7 +89,15 @@ jobs:
           kind get kubeconfig --name assoc-node > evidence/admin.kubeconfig
           kubectl --kubeconfig evidence/admin.kubeconfig version -o yaml | tee evidence/kubectl-version.yaml
           kubectl --kubeconfig evidence/admin.kubeconfig get nodes -o wide | tee evidence/nodes.txt
-          docker exec assoc-node-control-plane /usr/local/bin/kube-apiserver --version | tee evidence/kube-apiserver-version.txt
+          docker exec assoc-node-control-plane /usr/bin/kube-apiserver --version | tee evidence/kube-apiserver-version.txt
+          sha256sum evidence/kube-apiserver | tee evidence/kube-apiserver-binary.sha256
+          docker exec assoc-node-control-plane sha256sum /usr/bin/kube-apiserver | tee evidence/kube-apiserver-node-image.sha256
+          EXPECTED_SHA="$(awk '{print $1}' evidence/kube-apiserver-binary.sha256)"
+          ACTUAL_SHA="$(awk '{print $1}' evidence/kube-apiserver-node-image.sha256)"
+          test "$EXPECTED_SHA" = "$ACTUAL_SHA"
+          SERVER_COMMIT="$(kubectl --kubeconfig evidence/admin.kubeconfig version -o json | jq -r '.serverVersion.gitCommit')"
+          echo "$SERVER_COMMIT" | tee evidence/kube-apiserver-server-git-commit.txt
+          test "$SERVER_COMMIT" = "f0de8c7d4fd3828b6e23c24355b063f863eb4c52"
           docker cp assoc-node-control-plane:/etc/kubernetes/pki/ca.crt evidence/cluster-ca.crt
           docker cp assoc-node-control-plane:/etc/kubernetes/pki/ca.key evidence/cluster-ca.key
 
@@ -118,7 +128,7 @@ jobs:
           caller() { curl --silent --show-error --cacert "$CA" --cert "$ATTACKER_CERT" --key "$ATTACKER_KEY" "$@"; }
           check_code() {
             local expected="$1" actual="$2" label="$3" file="$4"
-            echo "$label HTTP $actual" | tee -a evidence/results/summary.txt
+            echo "$label HTTP $actual" | tee -a evidence/results/summary.txt >&2
             if [[ "$actual" != "$expected" ]]; then
               echo "Expected HTTP $expected for $label; response follows:" >&2
               cat "$file" >&2

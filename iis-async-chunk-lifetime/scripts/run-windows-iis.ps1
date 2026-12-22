@@ -513,7 +513,7 @@ if ($FiberStaleDescriptorProbe) {
         # No Fiber copy or alternate native descriptor array is used.
         New-Item -ItemType Directory -Force -Path $nativeTraceDirectory | Out-Null
         $directStackPoisonMarkerPath = Join-Path $nativeTraceDirectory 'enable-poison-stack-descriptors'
-        $directStackPoisonGrant = 'IIS AppPool\\' + $poolName + ':(OI)(CI)RX'
+        $directStackPoisonGrant = 'IIS AppPool\' + $poolName + ':(OI)(CI)RX'
         & icacls.exe $nativeTraceDirectory /grant $directStackPoisonGrant |
             Out-File (Join-Path $evidenceRoot 'direct-stack-poison-marker-acl.txt')
         if ($LASTEXITCODE -ne 0) { throw 'Could not grant the app pool read access to the direct stack-poison marker.' }

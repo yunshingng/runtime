@@ -654,18 +654,18 @@ if ($FiberStaleDescriptorProbe) {
         # Establish a clean response baseline against the stock ANCM before poisoning.
         $stage = 'run-stack-baseline'
         Say "STAGE=$stage"
-        Run-IntegrityCase 'ttd-stack-baseline' '/stream?size=65536&iterations=304' 'stream' 1 65536 304
+        Run-IntegrityCase 'ttd-stack-baseline-112-chunks' '/stream-segments?segments=19&segmentSize=458752' 'segments' 1 65536 128 19 458752
         # Clear only expired stack descriptor bytes after InvokeOperation has returned.
         $postReturnStackPoisonMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors'
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $postReturnStackPoisonMarkerPath) | Out-Null
     foreach ($guardMarker in @((Join-Path $nativeTraceDirectory 'enable-guard-page-descriptors'),(Join-Path $nativeTraceDirectory 'enable-guard-page-heap-descriptors'))) {
         if (Test-Path $guardMarker) { Remove-Item $guardMarker -Force -ErrorAction SilentlyContinue }
     }
-        'Clear expired stack descriptor bytes after managed return.' | Set-Content -Encoding UTF8 $postReturnStackPoisonMarkerPath
+        'Replace expired stack descriptor pBuffer fields with the pinned Z payload after managed return.' | Set-Content -Encoding UTF8 $postReturnStackPoisonMarkerPath
         try {
-            $stage = 'run-post-return-stack-poison'
+            $stage = 'run-post-return-stack-poison-112-chunks'
             Say "STAGE=$stage"
-            Run-IntegrityCase 'ttd-stack-post-return-descriptor-poison' '/stream?size=65536&iterations=304' 'structure-poison-stream' 1 65536 304
+            Run-IntegrityCase 'ttd-stack-post-return-descriptor-poison-112-chunks' '/stream-segments?segments=19&segmentSize=458752' 'structure-poison-segments' 1 65536 128 19 458752
         } finally {
             Remove-Item $postReturnStackPoisonMarkerPath -Force -ErrorAction SilentlyContinue
         }

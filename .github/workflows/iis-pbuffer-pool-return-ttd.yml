@@ -414,10 +414,30 @@ jobs:
           })
           if ($poolReturnMarkers.Count -eq 0) { throw "No PipeReader pool-return marker was captured for target sequence $targetSequence." }
           if ($poolBlockReturnRecords.Count -eq 0) { throw 'No physical PinnedBlockMemoryPool return records were captured.' }
+
+          $returnedBlockRanges = @()
+          foreach ($line in $poolBlockReturnRecords) {
+            $m = [regex]::Match($line, 'address=0x([0-9A-Fa-f]+)\s+length=(\d+)')
+            if ($m.Success) {
+              $start = [Convert]::ToUInt64($m.Groups[1].Value,16)
+              $returnedBlockRanges += [pscustomobject]@{ start=$start; end=($start + [UInt64]$m.Groups[2].Value) }
+            }
+          }
+          $pBufferPoolOverlaps = 0
+          foreach ($line in $pBufferRecords) {
+            $m = [regex]::Match($line, 'address=0x([0-9A-Fa-f]+)\s+length=(\d+)')
+            if (-not $m.Success) { continue }
+            $start = [Convert]::ToUInt64($m.Groups[1].Value,16)
+            $end = $start + [UInt64]$m.Groups[2].Value
+            if (@($returnedBlockRanges | Where-Object { $_.start -lt $end -and $start -lt $_.end }).Count -gt 0) {
+              $pBufferPoolOverlaps++
+            }
+          }
+          if ($pBufferPoolOverlaps -eq 0) { throw 'Target pBuffer ranges did not overlap any physically returned IIS memory-pool block.' }
           $pbufferText = Get-Content -Raw (Join-Path $analysis 'ttd-replay-stdout.txt')
           $pbufferSummary = [regex]::Match($pbufferText, 'TTD_PBUFFER_COMPLETE[^\r\n]+')
           if (-not $pbufferSummary.Success) { throw 'TTD analyzer did not emit TTD_PBUFFER_COMPLETE.' }
-          Write-Host "PBUFFER_ATTRIBUTION=COMPLETE TARGET_SEQUENCE=$targetSequence RANGES=$($pBufferRecords.Count) ACCESS_ROWS=$($pbufferRows.Count) NATIVE_READS_AFTER_RELEASE=$($postReleaseNativeReads.Count) NATIVE_READS_AFTER_POOL_RETURN=$($postPoolReturnNativeReads.Count) POOL_RETURN_MARKERS=$($poolReturnMarkers.Count) BLOCK_RETURNS=$($poolBlockReturnRecords.Count) BLOCK_RENTS=$($poolBlockRentRecords.Count)"
+          Write-Host "PBUFFER_ATTRIBUTION=COMPLETE TARGET_SEQUENCE=$targetSequence RANGES=$($pBufferRecords.Count) ACCESS_ROWS=$($pbufferRows.Count) NATIVE_READS_AFTER_RELEASE=$($postReleaseNativeReads.Count) NATIVE_READS_AFTER_POOL_RETURN=$($postPoolReturnNativeReads.Count) POOL_RETURN_MARKERS=$($poolReturnMarkers.Count) BLOCK_RETURNS=$($poolBlockReturnRecords.Count) BLOCK_RENTS=$($poolBlockRentRecords.Count) PBUFFER_POOL_RANGE_OVERLAPS=$pBufferPoolOverlaps/$($pBufferRecords.Count)"
           Write-Host $pbufferSummary.Value
           if ($postReleaseNativeReads.Count -gt 0) {
             Write-Warning 'NATIVE_PBUFFER_READ_AFTER_RELEASE_CANDIDATE: inspect pbuffer-accesses.csv, PC/registers and old/new relocation evidence.'

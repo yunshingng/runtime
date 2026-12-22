@@ -577,7 +577,7 @@ if ($FiberStaleDescriptorProbe) {
             throw 'No confirmed overwrite of the exact production stackalloc descriptor array occurred; stale-descriptor consumption result is inconclusive.'
         }
     } elseif ($DirectHeapTtdProbe) {
-        $stage = 'direct-production-heap-fixed-scope-post-return-poison-force-gc-224-chunks-ttd-probe'
+        $stage = 'direct-production-heap-fixed-scope-post-return-poison-force-gc-240-chunks-ttd-probe'
         Say "STAGE=$stage"
 
         New-Item -ItemType Directory -Force -Path $nativeTraceDirectory | Out-Null
@@ -595,9 +595,9 @@ if ($FiberStaleDescriptorProbe) {
             Set-Content -LiteralPath $forceGcMarkerPath -Encoding UTF8
 
         try {
-            # Pipe emits 224 non-empty chunks from 225 logical segments; this selects
-            # the >=128 heap descriptor path using one response write.
-            Run-IntegrityCase 'direct-production-heap-descriptor-poison-224-chunks' '/stream-segments?segments=225&segmentSize=65536&batchSegments=225' 'structure-poison-segments' 1 65536 128 225 65536
+            # IIS batches the 14.7 MiB streaming response into 240 non-empty pBuffer
+            # descriptors per pending heap write, exercising the production fixed(array) path.
+            Run-IntegrityCase 'direct-production-heap-descriptor-poison-240-chunks' '/stream-segments?segments=225&segmentSize=65536&batchSegments=225' 'structure-poison-segments' 1 65536 128 225 65536
         } finally {
             Remove-Item -LiteralPath $heapPoisonMarkerPath -Force -ErrorAction SilentlyContinue
             Remove-Item -LiteralPath $forceGcMarkerPath -Force -ErrorAction SilentlyContinue
@@ -608,7 +608,7 @@ if ($FiberStaleDescriptorProbe) {
         $heapLogText = ($heapLogFiles | ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw -ErrorAction SilentlyContinue }) -join "`n"
         $directHeapPoisonAppliedCount = [regex]::Matches($heapLogText,'IIS-POST-RETURN-HEAP-DESCRIPTOR-REPLACED').Count
         $directHeapPoisonSkippedCount = [regex]::Matches($heapLogText,'IIS-POST-RETURN-HEAP-DESCRIPTOR-REPLACE-SKIPPED').Count
-        $targetHeapLines = @([regex]::Matches($heapLogText,'(?m)^.*branch=heap chunks=224.*') | ForEach-Object { $_.Value })
+        $targetHeapLines = @([regex]::Matches($heapLogText,'(?m)^.*branch=heap chunks=240.*') | ForEach-Object { $_.Value })
         $forcedHeapGcLines = @($targetHeapLines | Where-Object { $_ -match 'forcedGcExecuted=true' })
         $invalidatedHeapLines = @($forcedHeapGcLines | Where-Object { $_ -match 'weakAliveAfterGC=false' -or $_ -match 'descriptorMovedAfterGC=true' })
         Say "DIRECT_PRODUCTION_HEAP_POISON_APPLIED=$directHeapPoisonAppliedCount SKIPPED=$directHeapPoisonSkippedCount TARGETS=$($targetHeapLines.Count) FORCED_GC=$($forcedHeapGcLines.Count) INVALIDATED=$($invalidatedHeapLines.Count)"
@@ -616,7 +616,7 @@ if ($FiberStaleDescriptorProbe) {
             throw 'No confirmed overwrite of the exact production heap HTTP_DATA_CHUNK array occurred; stale-descriptor consumption result is inconclusive.'
         }
         if ($targetHeapLines.Count -lt 1 -or $forcedHeapGcLines.Count -lt 1) {
-            throw 'No confirmed 224-chunk pending heap operation completed the forced-GC diagnostic window.'
+            throw 'No confirmed 240-chunk pending heap operation completed the forced-GC diagnostic window.'
         }
     } elseif ($FiberStaleDescriptorProbe) {
         $stage = 'fiber-stack-reclaim-descriptor-probe'
@@ -948,10 +948,10 @@ if ($FiberStaleDescriptorProbe) {
         }
     } elseif ($DirectHeapTtdProbe) {
         $directHeapTarget = @($heap | Where-Object {
-            $_ -match 'chunks=(\d+)' -and [int]$Matches[1] -eq 224
+            $_ -match 'chunks=(\d+)' -and [int]$Matches[1] -eq 240
         })
         if ($directHeapTarget.Count -eq 0) {
-            [void]$caseFailures.Add('No pending 224-descriptor production heap-array sample was observed.')
+            [void]$caseFailures.Add('No pending 240-descriptor production heap-array sample was observed.')
         }
         $forcedGcTarget = @($directHeapTarget | Where-Object { $_ -match 'forcedGcExecuted=true' })
         if ($forcedGcTarget.Count -eq 0) {

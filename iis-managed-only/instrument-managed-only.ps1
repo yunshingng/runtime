@@ -323,59 +323,87 @@ $invokeReplacement = @'
             return Complete(hr, bytes);
         }
 
-        // Poison the original stackalloc inline, immediately after InvokeOperation returns
-        // and before any helper call can reuse the expired stack range.
+        // Immediately after InvokeOperation returns, validate only the fields
+        // IIS consumes from each original HTTP_DATA_CHUNK. Padding or unrelated
+        // stack slots may have changed during the callee epilogue; requiring every
+        // byte to match was too strict and hid any still-live descriptor fields.
         if (this is AsyncWriteOperationBase writeOperation &&
             writeOperation.DiagnosticPoisonMarkerExists &&
             writeOperation.DiagnosticDescriptorSnapshot is byte[] snapshot &&
             writeOperation.DiagnosticDescriptorAddress != 0 &&
             writeOperation.DiagnosticChunkCount > 0 &&
-            writeOperation.DiagnosticDescriptorSize > 0)
+            writeOperation.DiagnosticDescriptorSize == sizeof(HTTP_DATA_CHUNK) &&
+            snapshot.Length == checked(writeOperation.DiagnosticChunkCount * writeOperation.DiagnosticDescriptorSize))
         {
-            var descriptorBytes = checked(writeOperation.DiagnosticChunkCount * writeOperation.DiagnosticDescriptorSize);
-            if (snapshot.Length == descriptorBytes)
+            var sequence = writeOperation.DiagnosticSequence;
+            var completionAlreadyEntered = sequence > 0 &&
+                System.Threading.Volatile.Read(ref IisManagedTtdMarkers.CompletionEntryMarkers[sequence]) == sequence;
+            if (!completionAlreadyEntered)
             {
-                var descriptorAddress = (byte*)writeOperation.DiagnosticDescriptorAddress;
-                var unchanged = true;
-                for (var i = 0; i < descriptorBytes; i++)
+                var verifiedDescriptors = 0;
+                var typeMismatch = 0;
+                var lengthMismatch = 0;
+                var pointerMismatch = 0;
+                var currentDescriptors = (HTTP_DATA_CHUNK*)writeOperation.DiagnosticDescriptorAddress;
+                fixed (byte* snapshotBase = snapshot)
                 {
-                    if (descriptorAddress[i] != snapshot[i]) { unchanged = false; break; }
+                    var expectedDescriptors = (HTTP_DATA_CHUNK*)snapshotBase;
+                    var replacementBuffer = (void*)IisManagedTtdMarkers.ReplacementPayloadAddress;
+                    for (var index = 0; index < writeOperation.DiagnosticChunkCount; index++)
+                    {
+                        if (currentDescriptors[index].DataChunkType != expectedDescriptors[index].DataChunkType ||
+                            currentDescriptors[index].DataChunkType != HTTP_DATA_CHUNK_TYPE.HttpDataChunkFromMemory)
+                        {
+                            typeMismatch++;
+                            continue;
+                        }
+
+                        if (currentDescriptors[index].Anonymous.FromMemory.BufferLength !=
+                            expectedDescriptors[index].Anonymous.FromMemory.BufferLength)
+                        {
+                            lengthMismatch++;
+                            continue;
+                        }
+
+                        if (currentDescriptors[index].Anonymous.FromMemory.pBuffer !=
+                            expectedDescriptors[index].Anonymous.FromMemory.pBuffer)
+                        {
+                            pointerMismatch++;
+                            continue;
+                        }
+
+                        verifiedDescriptors++;
+                        currentDescriptors[index].Anonymous.FromMemory.pBuffer = replacementBuffer;
+                    }
                 }
 
-                if (unchanged)
+                if (verifiedDescriptors > 0)
                 {
-                    var sequence = writeOperation.DiagnosticSequence;
-                    var completionAlreadyEntered = sequence > 0 &&
-                        System.Threading.Volatile.Read(ref IisManagedTtdMarkers.CompletionEntryMarkers[sequence]) == sequence;
-                    if (!completionAlreadyEntered)
-                    {
-                        var descriptorChunks = (HTTP_DATA_CHUNK*)writeOperation.DiagnosticDescriptorAddress;
-                        var replacementBuffer = (void*)IisManagedTtdMarkers.ReplacementPayloadAddress;
-                        for (var index = 0; index < writeOperation.DiagnosticChunkCount; index++)
-                        {
-                            // Replace only the payload pointer in the original, expired
-                            // stack descriptors. BufferLength and chunk type remain valid.
-                            descriptorChunks[index].Anonymous.FromMemory.pBuffer = replacementBuffer;
-                        }
-                        writeOperation.DiagnosticPoisonApplied = true;
-                        Console.Error.WriteLine("IIS-POST-RETURN-STACK-DESCRIPTOR-REPLACED-INLINE sequence=" +
-                            sequence + " descriptors=0x" +
-                            unchecked((ulong)writeOperation.DiagnosticDescriptorAddress).ToString("X", System.Globalization.CultureInfo.InvariantCulture) +
-                            " chunks=" + writeOperation.DiagnosticChunkCount +
-                            " replacement=Z stage=immediately-after-InvokeOperation-return");
-                    }
-                    else
-                    {
-                        Console.Error.WriteLine("IIS-POST-RETURN-STACK-DESCRIPTOR-REPLACE-SKIPPED-INLINE sequence=" +
-                            sequence + " reason=completion-already-entered");
-                    }
+                    writeOperation.DiagnosticPoisonApplied = true;
+                    Console.Error.WriteLine("IIS-POST-RETURN-STACK-DESCRIPTOR-REPLACED-INLINE sequence=" +
+                        sequence + " descriptors=0x" +
+                        unchecked((ulong)writeOperation.DiagnosticDescriptorAddress).ToString("X", System.Globalization.CultureInfo.InvariantCulture) +
+                        " chunks=" + writeOperation.DiagnosticChunkCount +
+                        " verifiedDescriptors=" + verifiedDescriptors +
+                        " typeMismatch=" + typeMismatch +
+                        " lengthMismatch=" + lengthMismatch +
+                        " pointerMismatch=" + pointerMismatch +
+                        " replacement=Z stage=immediately-after-InvokeOperation-return");
+                }
+                else
+                {
+                    Console.Error.WriteLine("IIS-POST-RETURN-STACK-DESCRIPTOR-REPLACE-SKIPPED-INLINE sequence=" +
+                        sequence + " reason=no-matching-native-fields" +
+                        " typeMismatch=" + typeMismatch +
+                        " lengthMismatch=" + lengthMismatch +
+                        " pointerMismatch=" + pointerMismatch);
                 }
             }
-        }
-
-        if (this is AsyncWriteOperationBase diagnosticWriteOperation)
-        {
-            IisManagedTtdMarkers.MarkPendingReturn(diagnosticWriteOperation);
+            else
+            {
+                Console.Error.WriteLine("IIS-POST-RETURN-STACK-DESCRIPTOR-REPLACE-SKIPPED-INLINE sequence=" +
+                    sequence + " reason=completion-already-entered");
+            }
         }
         return null;
 '@

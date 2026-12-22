@@ -224,7 +224,8 @@ jobs:
 
           $captured = @(Get-ChildItem -LiteralPath $evidence -Filter 'captured-stdout*.log' -File -ErrorAction SilentlyContinue)
           if ($captured.Count -eq 0) { $captured = @(Get-ChildItem -LiteralPath $evidence -Filter 'stdout*.log' -File -ErrorAction SilentlyContinue) }
-          if ($captured.Count -eq 0) { throw 'No IIS stdout logs were captured.' }
+          if ($captured.Count -eq 0) { $captured = @(Get-ChildItem -LiteralPath $evidence -Filter 'failure-stdout*.log' -File -ErrorAction SilentlyContinue) }
+          if ($captured.Count -eq 0) { throw 'No IIS stdout or failure stdout logs were captured.' }
 
           $pending = @()
           foreach ($file in $captured) {

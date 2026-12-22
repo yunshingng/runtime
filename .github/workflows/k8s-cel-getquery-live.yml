@@ -95,6 +95,7 @@ jobs:
           python3 tools/k8s-cel-getquery-live/live_probe.py --workdir artifacts --concurrency 4 | tee artifacts/live-probe-console.txt
 
       - name: Verify least-privilege attacker against ordinary authenticated API canaries and APF
+        if: always()
         shell: bash
         run: |
           set -euo pipefail

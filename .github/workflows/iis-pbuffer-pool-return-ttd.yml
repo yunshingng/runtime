@@ -279,7 +279,7 @@ jobs:
           # marker from the same focused run so overlapping WriteEntityChunks calls remain
           # visible and can be correlated with native reads.
           $targetPending = @($pendingOperations | Where-Object {
-            $_ -match 'chunks=240(?:\s|$)'
+            $_ -match 'chunks=225(?:\s|$)'
           } | Select-Object -First 1)
           if ($targetPending.Count -ne 1) {
             throw "Expected one 240-descriptor heap target; found $($targetPending.Count)."

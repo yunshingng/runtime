@@ -475,6 +475,7 @@ internal static unsafe class IisFiberProbeNative
     private static FiberSelfTestDelegate? _selfTest;
     private static FiberMarkCompletionDelegate? _markCompletionEntered;
     private static FiberGetGuardEventDelegate? _getGuardEvent;
+    private static FiberGetGuardEventDelegate? _getPreCallGuardEvent;
 
     private static void EnsureLoaded()
     {
@@ -507,6 +508,8 @@ internal static unsafe class IisFiberProbeNative
                     NativeLibrary.GetExport(module, "IisFiberProbeMarkCompletionEntered"));
                 _getGuardEvent = Marshal.GetDelegateForFunctionPointer<FiberGetGuardEventDelegate>(
                     NativeLibrary.GetExport(module, "IisFiberProbeGetGuardEvent"));
+                _getPreCallGuardEvent = Marshal.GetDelegateForFunctionPointer<FiberGetGuardEventDelegate>(
+                    NativeLibrary.GetExport(module, "IisFiberProbeGetPreCallGuardEvent"));
                 if (_selfTest!() != 1)
                 {
                     throw new InvalidOperationException("Native PAGE_GUARD self-test failed.");
@@ -560,15 +563,10 @@ internal static unsafe class IisFiberProbeNative
         }
     }
 
-    internal static int ReleaseAll()
+    private static void LogGuardEvent(string phase, FiberGetGuardEventDelegate getter)
     {
-        if (_module == 0)
-        {
-            return 0;
-        }
-
         var modulePath = new System.Text.StringBuilder(512);
-        var found = _getGuardEvent!(
+        var found = getter(
             out var faultAddress,
             out var instructionPointer,
             out var accessKind,
@@ -584,8 +582,8 @@ internal static unsafe class IisFiberProbeNative
                 accessKind == 1 ? "WRITE" :
                 accessKind == 8 ? "EXECUTE" : "OTHER";
             Console.Error.WriteLine(
-                "IIS-FIBER-PROBE-ACCESS address=0x" +
-                faultAddress.ToString("X", System.Globalization.CultureInfo.InvariantCulture) +
+                "IIS-FIBER-PROBE-ACCESS phase=" + phase +
+                " address=0x" + faultAddress.ToString("X", System.Globalization.CultureInfo.InvariantCulture) +
                 " ip=0x" + instructionPointer.ToString("X", System.Globalization.CultureInfo.InvariantCulture) +
                 " access=" + accessName +
                 " thread=" + threadId.ToString(System.Globalization.CultureInfo.InvariantCulture) +
@@ -595,9 +593,19 @@ internal static unsafe class IisFiberProbeNative
         }
         else
         {
-            Console.Error.WriteLine("IIS-FIBER-PROBE-ACCESS count=0 status=" + found);
+            Console.Error.WriteLine("IIS-FIBER-PROBE-ACCESS phase=" + phase + " count=0 status=" + found);
+        }
+    }
+
+    internal static int ReleaseAll()
+    {
+        if (_module == 0)
+        {
+            return 0;
         }
 
+        LogGuardEvent("DURING_NATIVE_CALL", _getPreCallGuardEvent!);
+        LogGuardEvent("AFTER_NATIVE_RETURN_PENDING", _getGuardEvent!);
         return _release!();
     }
 }

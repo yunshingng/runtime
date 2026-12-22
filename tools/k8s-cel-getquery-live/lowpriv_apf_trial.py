@@ -389,6 +389,24 @@ def main():
     if attacker_no_read.get("status") != 403:
         raise RuntimeError(f"attacker unexpectedly has namespace-read access: {attacker_no_read}")
 
+    # Prove this query shape actually reaches and is denied by the VAP before
+    # sending the expensive 50k-iteration requests. This also catches storage
+    # size limits or a payload that accidentally bypasses the intended policy.
+    shape_preflight=attack_request(identity,1,args.url_bytes,-1,args.query_shape)
+    if not shape_preflight.get("denial_message"):
+        write_json(args.workdir/"lowpriv-apf-trial.json",{
+            "environment":{"server_version":json.loads(kubectl("version","-o","json").stdout).get("serverVersion"),
+                           "attack_identity":identity["attacker_user"],"canary_identity":identity["canary_user"],
+                           "attack_rbac":identity["rbac_checks"],"attacker_namespace_read_probe":attacker_no_read},
+            "configuration":{"url_bytes":args.url_bytes,"query_shape":args.query_shape,
+                             "iterations_per_request":args.iterations},
+            "high_cardinality_shape_preflight":shape_preflight,
+            "conclusion":{"payload_reached_vap_and_was_denied":False,"high_persistent_dos_proven":False}
+        })
+        print(json.dumps({"high_cardinality_shape_preflight":shape_preflight,
+                          "conclusion":"STOPPED: payload did not produce the expected VAP denial"},indent=2),flush=True)
+        return 0
+
     before=collect_metrics()
     baseline=[]
     baseline_stop=threading.Event()
@@ -456,6 +474,7 @@ def main():
                        "request_limit_bytes":3*1024*1024,"monitor_interval_seconds":args.interval,
                        "recovery_observation_limit_seconds":args.recovery_seconds},
       "preflight_canaries":preflight,
+      "high_cardinality_shape_preflight":shape_preflight,
       "baseline":{"summary":baseline_summary,"samples":baseline},
       "attack":{"elapsed_seconds":attack_elapsed,"requests":attack_results,
                 "denial_responses":attack_denied,"canary_summary":during_summary,"canary_samples":during},

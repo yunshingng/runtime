@@ -38,10 +38,15 @@ struct PendingOperation
     uint64_t postGcMarker = 0;
     uint64_t completionEntryMarker = 0;
     uint64_t completionExitMarker = 0;
+    uint64_t payloadReleaseMarker = 0;
+    uint64_t payloadGcCompleteMarker = 0;
     Position returnPosition = Position::Invalid;
     Position postGcPosition = Position::Invalid;
     Position completionEntryPosition = Position::Invalid;
     Position completionExitPosition = Position::Invalid;
+    Position payloadReleasePosition = Position::Invalid;
+    Position payloadGcCompletePosition = Position::Invalid;
+    bool hasCompleteInterval = false;
 };
 
 struct ApiCall
@@ -115,7 +120,9 @@ static std::vector<PendingOperation> LoadPending(std::string const& path, size_t
             !TryGetHex(line, "returnMarker", op.returnMarker) ||
             !TryGetHex(line, "postGcMarker", op.postGcMarker) ||
             !TryGetHex(line, "completionEntryMarker", op.completionEntryMarker) ||
-            !TryGetHex(line, "completionExitMarker", op.completionExitMarker))
+            !TryGetHex(line, "completionExitMarker", op.completionExitMarker) ||
+            !TryGetHex(line, "payloadReleaseMarker", op.payloadReleaseMarker) ||
+            !TryGetHex(line, "payloadGcCompleteMarker", op.payloadGcCompleteMarker))
         {
             // Console/file teardown can truncate the very last record. Keep all
             // preceding complete records, but never accept a malformed mid-file row.
@@ -166,6 +173,41 @@ static std::vector<ApiCall> LoadApiCalls(std::string const& path)
     }
 
     return calls;
+}
+
+struct PayloadRange
+{
+    LONG sequence = 0;
+    uint64_t index = 0;
+    uint64_t address = 0;
+    uint64_t length = 0;
+};
+
+static std::vector<PayloadRange> LoadPayloadRanges(std::string const& path)
+{
+    std::ifstream input(path);
+    if (!input) throw std::runtime_error("Cannot open pBuffer range log: " + path);
+
+    std::vector<PayloadRange> ranges;
+    std::string line;
+    while (std::getline(input, line))
+    {
+        if (line.find("IIS-NATIVE-PBUFFER-RANGE ") == std::string::npos) continue;
+
+        PayloadRange range;
+        uint64_t sequence = 0;
+        if (!TryGetDecimal(line, "sequence", sequence) ||
+            !TryGetDecimal(line, "index", range.index) ||
+            !TryGetHex(line, "address", range.address) ||
+            !TryGetDecimal(line, "length", range.length))
+            throw std::runtime_error("Malformed IIS-NATIVE-PBUFFER-RANGE record: " + line);
+
+        range.sequence = static_cast<LONG>(sequence);
+        if (range.address == 0 || range.length == 0)
+            throw std::runtime_error("Null or empty pBuffer range: " + line);
+        ranges.push_back(range);
+    }
+    return ranges;
 }
 
 static bool __fastcall MemoryWatchpointCallback(
@@ -259,6 +301,9 @@ int main(int argc, char** argv)
         size_t skippedTruncatedFinalRecords = 0;
         auto operations = LoadPending(nativeLogPath, skippedTruncatedFinalRecords);
         auto apiCalls = LoadApiCalls(nativeLogPath);
+        auto payloadRanges = LoadPayloadRanges(nativeLogPath);
+        std::cout << "TTD_REPLAY_PBUFFER_RANGES=" << payloadRanges.size() << "\n";
+        if (payloadRanges.empty()) throw std::runtime_error("No IIS-NATIVE-PBUFFER-RANGE records found.");
         std::cout << "TTD_REPLAY_SKIPPED_TRUNCATED_FINAL_PENDING=" << skippedTruncatedFinalRecords << "\n";
         std::cout << "TTD_REPLAY_API_CALL_RECORDS=" << apiCalls.size() << "\n";
         if (apiCalls.empty())
@@ -284,6 +329,8 @@ int main(int argc, char** argv)
         std::set<uint64_t> postGcMarkers;
         std::set<uint64_t> completionEntryMarkers;
         std::set<uint64_t> completionExitMarkers;
+        std::set<uint64_t> payloadReleaseMarkers;
+        std::set<uint64_t> payloadGcCompleteMarkers;
         std::set<uint64_t> apiEntryMarkers;
         std::set<uint64_t> apiExitMarkers;
         for (auto const& op : operations)
@@ -293,7 +340,11 @@ int main(int argc, char** argv)
             postGcMarkers.insert(op.postGcMarker);
             completionEntryMarkers.insert(op.completionEntryMarker);
             completionExitMarkers.insert(op.completionExitMarker);
+            payloadReleaseMarkers.insert(op.payloadReleaseMarker);
+            payloadGcCompleteMarkers.insert(op.payloadGcCompleteMarker);
         }
+        for (auto const& payload : payloadRanges)
+            descriptorRanges.emplace(payload.address, payload.address + payload.length);
         for (auto const& call : apiCalls)
         {
             descriptorRanges.emplace(call.descriptors, call.descriptors + call.descriptorBytes);
@@ -338,6 +389,20 @@ int main(int argc, char** argv)
             cursor->AddMemoryWatchpoint(MemoryWatchpointData{
                 .Address = GuestAddress{address},
                 .Size = sizeof(LONG),
+                .AccessMask = DataAccessMask::Write | DataAccessMask::Overwrite
+            });
+        }
+        for (uint64_t address : payloadReleaseMarkers)
+        {
+            cursor->AddMemoryWatchpoint(MemoryWatchpointData{
+                .Address = GuestAddress{address}, .Size = sizeof(LONG),
+                .AccessMask = DataAccessMask::Write | DataAccessMask::Overwrite
+            });
+        }
+        for (uint64_t address : payloadGcCompleteMarkers)
+        {
+            cursor->AddMemoryWatchpoint(MemoryWatchpointData{
+                .Address = GuestAddress{address}, .Size = sizeof(LONG),
                 .AccessMask = DataAccessMask::Write | DataAccessMask::Overwrite
             });
         }
@@ -542,7 +607,30 @@ int main(int argc, char** argv)
             op.returnPosition = ret->position;
             op.postGcPosition = postGc->position;
             op.completionEntryPosition = completionEntry->position;
+            MemoryEvent const* payloadRelease = nullptr;
+            for (auto const* event : markerEvents(op.payloadReleaseMarker))
+            {
+                if (event->position > completionEntry->position &&
+                    (payloadRelease == nullptr || event->position < payloadRelease->position)) payloadRelease = event;
+            }
+            MemoryEvent const* payloadGcComplete = nullptr;
+            if (payloadRelease != nullptr)
+            {
+                for (auto const* event : markerEvents(op.payloadGcCompleteMarker))
+                {
+                    if (event->position > payloadRelease->position &&
+                        (payloadGcComplete == nullptr || event->position < payloadGcComplete->position)) payloadGcComplete = event;
+                }
+            }
+            if (payloadRelease == nullptr || payloadGcComplete == nullptr ||
+                !(completionEntry->position < payloadRelease->position) ||
+                !(payloadRelease->position < payloadGcComplete->position) ||
+                !(payloadGcComplete->position < completionExit->position)) continue;
+
             op.completionExitPosition = completionExit->position;
+            op.payloadReleasePosition = payloadRelease->position;
+            op.payloadGcCompletePosition = payloadGcComplete->position;
+            op.hasCompleteInterval = true;
             ++completePairs;
 
             for (auto const& event : context.events)
@@ -745,6 +833,105 @@ int main(int argc, char** argv)
             }
         }
         output.close();
+
+        const auto pbufferOutputPath = std::filesystem::path(outputPath).parent_path() / "pbuffer-accesses.csv";
+        std::ofstream pbufferOutput(pbufferOutputPath, std::ios::out | std::ios::trunc);
+        if (!pbufferOutput) throw std::runtime_error("Cannot create pBuffer output CSV: " + pbufferOutputPath.string());
+        pbufferOutput << "sequence,buffer_index,buffer_base,buffer_length,access_sequence,access_step,address,size,access,phase,pc,module,thread_id,rsi,rdi,rdx,rsp\n";
+
+        size_t pbufferAccesses = 0, pbufferReads = 0, pbufferWrites = 0;
+        size_t nativeReadsAfterRelease = 0, nativeReadsAfterGc = 0, payloadOperationsPaired = 0;
+
+        for (auto const& payload : payloadRanges)
+        {
+            auto op = std::find_if(operations.begin(), operations.end(), [&](PendingOperation const& candidate)
+            {
+                return candidate.sequence == payload.sequence;
+            });
+            if (op == operations.end() || !op->hasCompleteInterval) continue;
+
+            const uint64_t payloadEnd = payload.address + payload.length;
+            for (auto const& event : context.events)
+            {
+                if (!InRange(event.address, event.size, payload.address, payloadEnd)) continue;
+                if (event.access != DataAccessType::Read && !IsWriteAccess(event.access)) continue;
+
+                const char* phase = event.position < op->returnPosition
+                    ? "BEFORE_MANAGED_RETURN"
+                    : (event.position < op->postGcPosition
+                        ? "AFTER_RETURN_BEFORE_POST_GC"
+                        : (event.position < op->completionEntryPosition
+                            ? "AFTER_POST_GC_BEFORE_COMPLETION"
+                            : (event.position < op->payloadReleasePosition
+                                ? "IN_COMPLETION_BEFORE_RESOURCE_RELEASE"
+                                : (event.position < op->payloadGcCompletePosition
+                                    ? "AFTER_RELEASE_BEFORE_GC_COMPLETE"
+                                    : (event.position < op->completionExitPosition
+                                        ? "AFTER_GC_BEFORE_COMPLETION_EXIT"
+                                        : "AFTER_COMPLETION_EXIT")))));
+
+                pcCursor->SetPosition(event.position);
+                const uint64_t pc = static_cast<uint64_t>(pcCursor->GetProgramCounter());
+                const auto module = ModuleForPc(*engine, pc, event.position);
+                std::string narrowModule;
+                narrowModule.reserve(module.size());
+                for (wchar_t ch : module)
+                    narrowModule.push_back((ch >= 0 && ch <= 0x7f) ? static_cast<char>(ch) : '?');
+                std::transform(narrowModule.begin(), narrowModule.end(), narrowModule.begin(),
+                    [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+
+                RegisterContext const registerContext = pcCursor->GetCrossPlatformContext();
+                auto const* x64Context = reinterpret_cast<AMD64_CONTEXT const*>(&registerContext);
+
+                pbufferOutput << payload.sequence << "," << payload.index << ","
+                    << "0x" << std::hex << payload.address << std::dec << "," << payload.length << ","
+                    << static_cast<uint64_t>(event.position.Sequence) << ","
+                    << static_cast<uint64_t>(event.position.Steps) << ","
+                    << "0x" << std::hex << event.address << std::dec << "," << event.size << ","
+                    << AccessName(event.access) << "," << phase << ","
+                    << "0x" << std::hex << pc << std::dec << "," << narrowModule << ","
+                    << event.threadId << ","
+                    << "0x" << std::hex << static_cast<uint64_t>(x64Context->Rsi) << ","
+                    << "0x" << static_cast<uint64_t>(x64Context->Rdi) << ","
+                    << "0x" << static_cast<uint64_t>(x64Context->Rdx) << ","
+                    << "0x" << static_cast<uint64_t>(x64Context->Rsp) << "\n";
+
+                ++pbufferAccesses;
+                if (event.access == DataAccessType::Read)
+                {
+                    ++pbufferReads;
+                    const bool nativeModule =
+                        narrowModule.find("iiscore.dll") != std::string::npos ||
+                        narrowModule.find("aspnetcorev2.dll") != std::string::npos ||
+                        narrowModule.find("aspnetcorev2_inprocess.dll") != std::string::npos ||
+                        narrowModule.find("w3core.dll") != std::string::npos ||
+                        narrowModule.find("httpapi.dll") != std::string::npos ||
+                        narrowModule.find("webengine.dll") != std::string::npos ||
+                        narrowModule.find("webengine4.dll") != std::string::npos;
+                    const std::string phaseName(phase);
+                    if (nativeModule &&
+                        (phaseName == "AFTER_RELEASE_BEFORE_GC_COMPLETE" ||
+                         phaseName == "AFTER_GC_BEFORE_COMPLETION_EXIT" ||
+                         phaseName == "AFTER_COMPLETION_EXIT")) ++nativeReadsAfterRelease;
+                    if (nativeModule &&
+                        (phaseName == "AFTER_GC_BEFORE_COMPLETION_EXIT" ||
+                         phaseName == "AFTER_COMPLETION_EXIT")) ++nativeReadsAfterGc;
+                }
+                if (IsWriteAccess(event.access)) ++pbufferWrites;
+            }
+        }
+        for (auto const& op : operations) if (op.hasCompleteInterval) ++payloadOperationsPaired;
+        pbufferOutput.close();
+
+        std::cout << "TTD_PBUFFER_COMPLETE"
+                  << " ranges=" << payloadRanges.size()
+                  << " pairedOperations=" << payloadOperationsPaired
+                  << " accesses=" << pbufferAccesses
+                  << " reads=" << pbufferReads
+                  << " writes=" << pbufferWrites
+                  << " nativeReadsAfterRelease=" << nativeReadsAfterRelease
+                  << " nativeReadsAfterGc=" << nativeReadsAfterGc
+                  << " output=" << pbufferOutputPath.string() << "\n";
 
         std::cout << "TTD_REPLAY_COMPLETE"
                   << " markerPairs=" << completePairs

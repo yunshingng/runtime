@@ -84,7 +84,6 @@ jobs:
                 feature-gates: ConstrainedImpersonation=true
           YAML
           kind create cluster --name assoc-node --image kindest/node:k8s-pr144936 --config evidence/kind.yaml --wait 5m
-          kubectl taint nodes --all node-role.kubernetes.io/control-plane-
           kind get kubeconfig --name assoc-node > evidence/admin.kubeconfig
           kubectl --kubeconfig evidence/admin.kubeconfig version -o yaml | tee evidence/kubectl-version.yaml
           kubectl --kubeconfig evidence/admin.kubeconfig get nodes -o wide | tee evidence/nodes.txt

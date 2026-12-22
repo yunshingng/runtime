@@ -461,6 +461,17 @@ if ($FiberStaleDescriptorProbe) {
         })) {
             Write-Host "RESPONSE_MARKER[$Name] $markerLine"
         }
+        # The managed instrumentation records whether the original expired
+        # HTTP_DATA_CHUNK fields actually matched the snapshot and were replaced.
+        # Surface those records so NONE_ORIGINAL_S cannot be mistaken for a
+        # failed/no-op poison setup.
+        $managedMarkerFiles = @(Get-ChildItem -LiteralPath $evidenceRoot -Filter 'captured-stdout*.log' -File -ErrorAction SilentlyContinue)
+        foreach ($markerFile in $managedMarkerFiles) {
+            $managedMarkers = @(Select-String -LiteralPath $markerFile.FullName -Pattern 'IIS-POST-RETURN-STACK-DESCRIPTOR-(REPLACED|REPLACE-SKIPPED)-INLINE' -ErrorAction SilentlyContinue)
+            foreach ($managedMarker in ($managedMarkers | Select-Object -Last 50)) {
+                Write-Host "MANAGED_POISON_MARKER[$Name] $($managedMarker.Line)"
+            }
+        }
         "processExitCode=$($client.ExitCode); resultMarker=$([bool]($integrityOutput -match '(?m)^RESULT=PASS\b'))" |
             Set-Content (Join-Path $evidenceRoot "$Name-integrity-exit.txt")
         if ($integrityOutput -notmatch '(?m)^RESULT=PASS\b' -or $integrityOutput -match '(?m)^RESULT=FAIL') {

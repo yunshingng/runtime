@@ -1,16 +1,16 @@
-name: IIS heap descriptor-only TTD replay
+name: IIS heap descriptor-only TTD replay v2
 
 on:
   push:
     branches:
-      - research/iis-heap-descriptor-ttd-only-20261223
+      - research/iis-heap-descriptor-ttd-only-v2-20261223
 
 permissions:
   actions: read
   contents: read
 
 concurrency:
-  group: iis-heap-descriptor-ttd-only-${{ github.ref }}
+  group: iis-heap-descriptor-ttd-only-v2-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:

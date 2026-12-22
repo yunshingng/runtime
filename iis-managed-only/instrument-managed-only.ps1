@@ -35,6 +35,8 @@ $fieldBlock = @'
     internal byte[]? DiagnosticDescriptorSnapshot { get; private set; }
     internal WeakReference? DiagnosticDescriptorArray { get; private set; }
     internal int DiagnosticSequence { get; set; }
+    internal nint[]? DiagnosticPayloadAddresses { get; set; }
+    internal bool DiagnosticPending { get; set; }
 '@
 $fieldBlock = & $normalize $fieldBlock
 $base = $base.Replace($fieldAnchor,$fieldBlock.TrimEnd())
@@ -51,7 +53,9 @@ $base = $base.Replace($initAnchor, $initAnchor + $lf +
 '        DiagnosticPoisonMarkerExists = false;' + $lf +
 '        DiagnosticDescriptorSnapshot = null;' + $lf +
 '        DiagnosticDescriptorArray = null;' + $lf +
-'        DiagnosticSequence = 0;')
+'        DiagnosticSequence = 0;' + $lf +
+'        DiagnosticPayloadAddresses = null;' + $lf +
+'        DiagnosticPending = false;')
 
 $stackAnchor = @'
             var chunks = stackalloc HTTP_DATA_CHUNK[chunkCount];
@@ -225,12 +229,59 @@ $heapReplacement = @'
 $heapReplacement = & $normalize $heapReplacement
 $base = $base.Replace($heapAnchor.TrimEnd(),$heapReplacement.TrimEnd())
 
+$populateAnchor = @'
+        foreach (var readOnlyMemory in buffer)
+        {
+            ref var handle = ref _handles[currentChunk];
+            ref var chunk = ref pDataChunks[currentChunk];
+            handle = readOnlyMemory.Pin();
+
+            chunk.DataChunkType = HTTP_DATA_CHUNK_TYPE.HttpDataChunkFromMemory;
+            chunk.Anonymous.FromMemory.BufferLength = (uint)readOnlyMemory.Length;
+            chunk.Anonymous.FromMemory.pBuffer = handle.Pointer;
+
+            currentChunk++;
+        }
+'@
+$populateReplacement = @'
+        DiagnosticPayloadAddresses = new nint[nChunks];
+        foreach (var readOnlyMemory in buffer)
+        {
+            ref var handle = ref _handles[currentChunk];
+            ref var chunk = ref pDataChunks[currentChunk];
+            handle = readOnlyMemory.Pin();
+
+            chunk.DataChunkType = HTTP_DATA_CHUNK_TYPE.HttpDataChunkFromMemory;
+            chunk.Anonymous.FromMemory.BufferLength = (uint)readOnlyMemory.Length;
+            chunk.Anonymous.FromMemory.pBuffer = handle.Pointer;
+            DiagnosticPayloadAddresses[currentChunk] = (nint)handle.Pointer;
+
+            currentChunk++;
+        }
+'@
+$populateAnchor = & $normalize $populateAnchor
+$populateReplacement = & $normalize $populateReplacement
+if (([regex]::Matches($base,[regex]::Escape($populateAnchor.TrimEnd()))).Count -ne 1) { throw 'Expected one WriteSequence memory population loop.' }
+$base = $base.Replace($populateAnchor.TrimEnd(),$populateReplacement.TrimEnd())
+
 $writeChunksAnchor = '        return WriteChunks(requestHandler, nChunks, pDataChunks, out fCompletionExpected);'
 if (([regex]::Matches($base,[regex]::Escape($writeChunksAnchor))).Count -ne 1) { throw 'Expected one WriteChunks return in WriteSequence.' }
 $writeChunksReplacement = @'
         // Record every native write call, including calls that complete synchronously.
         // This lets TTD distinguish a deferred read of an expired stack range from a
         // later request legally reusing the same stack address inside its own API call.
+        if (DiagnosticSequence > 0)
+        {
+            for (var index = 0; index < nChunks; index++)
+            {
+                Console.Error.WriteLine(
+                    "IIS-NATIVE-PBUFFER-RANGE sequence=" + DiagnosticSequence.ToString(System.Globalization.CultureInfo.InvariantCulture) +
+                    " index=" + index.ToString(System.Globalization.CultureInfo.InvariantCulture) +
+                    " address=" + IisManagedTtdMarkers.Hex((nint)pDataChunks[index].Anonymous.FromMemory.pBuffer) +
+                    " length=" + pDataChunks[index].Anonymous.FromMemory.BufferLength.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            }
+        }
+
         var callSequence = DiagnosticSequence;
         if (callSequence > 0)
         {
@@ -275,7 +326,9 @@ $base = $base.Replace($resetAnchor,$resetAnchor + $lf +
 '        DiagnosticPoisonMarkerExists = false;' + $lf +
 '        DiagnosticDescriptorSnapshot = null;' + $lf +
 '        DiagnosticDescriptorArray = null;' + $lf +
-'        DiagnosticSequence = 0;')
+'        DiagnosticSequence = 0;' + $lf +
+'        DiagnosticPayloadAddresses = null;' + $lf +
+'        DiagnosticPending = false;')
 $returnAnchor = '        bytes = bufferLength;' + $lf + '        return !completionExpected;'
 if (([regex]::Matches($base,[regex]::Escape($returnAnchor))).Count -ne 1) { throw 'Expected one AsyncWriteOperationBase return boundary.' }
 $returnReplacement = @'
@@ -289,6 +342,78 @@ $returnReplacement = @'
 '@
 $returnReplacement = & $normalize $returnReplacement
 $base = $base.Replace($returnAnchor,$returnReplacement.TrimEnd())
+
+$freeAnchor = @'
+    public override void FreeOperationResources(int hr, int bytes)
+    {
+        if (_handles != null)
+        {
+            // Free the handles
+            foreach (var handle in _handles)
+            {
+                handle.Dispose();
+            }
+        }
+    }
+'@
+$freeReplacement = @'
+    public override unsafe void FreeOperationResources(int hr, int bytes)
+    {
+        if (_handles != null)
+        {
+            // Free the handles.
+            foreach (var handle in _handles)
+            {
+                handle.Dispose();
+            }
+        }
+
+        if (DiagnosticPending && DiagnosticSequence > 0)
+        {
+            // Exact boundary: all original MemoryHandle pins have been disposed.
+            IisManagedTtdMarkers.MarkPayloadRelease(DiagnosticSequence);
+
+            if (DiagnosticChunkCount == 112)
+            {
+                // Diagnostic-only relocation pressure for the production 112-chunk case.
+                // _buffer still roots the memories, so Pin() below reports their current addresses.
+                System.Runtime.GCSettings.LargeObjectHeapCompactionMode =
+                    System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+
+                var index = 0;
+                foreach (var memory in _buffer)
+                {
+                    var probeHandle = memory.Pin();
+                    try
+                    {
+                        var oldAddress = DiagnosticPayloadAddresses != null && index < DiagnosticPayloadAddresses.Length
+                            ? DiagnosticPayloadAddresses[index]
+                            : 0;
+                        var newAddress = (nint)probeHandle.Pointer;
+                        Console.Error.WriteLine(
+                            "IIS-PBUFFER-GC-RELOCATION sequence=" + DiagnosticSequence.ToString(System.Globalization.CultureInfo.InvariantCulture) +
+                            " index=" + index.ToString(System.Globalization.CultureInfo.InvariantCulture) +
+                            " old=" + IisManagedTtdMarkers.Hex(oldAddress) +
+                            " current=" + IisManagedTtdMarkers.Hex(newAddress) +
+                            " moved=" + (oldAddress != newAddress).ToString().ToLowerInvariant());
+                    }
+                    finally
+                    {
+                        probeHandle.Dispose();
+                    }
+                    index++;
+                }
+            }
+
+            IisManagedTtdMarkers.MarkPayloadGcComplete(DiagnosticSequence);
+        }
+    }
+'@
+$freeAnchor = & $normalize $freeAnchor
+$freeReplacement = & $normalize $freeReplacement
+if (([regex]::Matches($base,[regex]::Escape($freeAnchor.TrimEnd()))).Count -ne 1) { throw 'Expected one FreeOperationResources body.' }
+$base = $base.Replace($freeAnchor.TrimEnd(),$freeReplacement.TrimEnd())
 
 [IO.File]::WriteAllText($basePath,$base,[Text.UTF8Encoding]::new($false))
 
@@ -1081,6 +1206,8 @@ internal static class IisManagedTtdMarkers
     private static readonly int[] PostGcMarkers = new int[MaxOperations + 1];
     internal static readonly int[] CompletionEntryMarkers = new int[MaxOperations + 1];
     private static readonly int[] CompletionExitMarkers = new int[MaxOperations + 1];
+    private static readonly int[] PayloadReleaseMarkers = new int[MaxOperations + 1];
+    private static readonly int[] PayloadGcCompleteMarkers = new int[MaxOperations + 1];
     private static readonly int[] NativeCallEntryMarkers = new int[MaxOperations + 1];
     private static readonly int[] NativeCallExitMarkers = new int[MaxOperations + 1];
 
@@ -1088,6 +1215,8 @@ internal static class IisManagedTtdMarkers
     private static readonly GCHandle PostGcPin = GCHandle.Alloc(PostGcMarkers, GCHandleType.Pinned);
     private static readonly GCHandle CompletionEntryPin = GCHandle.Alloc(CompletionEntryMarkers, GCHandleType.Pinned);
     private static readonly GCHandle CompletionExitPin = GCHandle.Alloc(CompletionExitMarkers, GCHandleType.Pinned);
+    private static readonly GCHandle PayloadReleasePin = GCHandle.Alloc(PayloadReleaseMarkers, GCHandleType.Pinned);
+    private static readonly GCHandle PayloadGcCompletePin = GCHandle.Alloc(PayloadGcCompleteMarkers, GCHandleType.Pinned);
     private static readonly GCHandle NativeCallEntryPin = GCHandle.Alloc(NativeCallEntryMarkers, GCHandleType.Pinned);
     private static readonly GCHandle NativeCallExitPin = GCHandle.Alloc(NativeCallExitMarkers, GCHandleType.Pinned);
 
@@ -1100,7 +1229,7 @@ internal static class IisManagedTtdMarkers
     {
         // Pin marker storage before the first request so static initialization
         // cannot delay the post-InvokeOperation return marker.
-        Console.Error.WriteLine($"IIS-MANAGED-TTD markerArrays return=0x{unchecked((ulong)ReturnPin.AddrOfPinnedObject().ToInt64()):X} postGc=0x{unchecked((ulong)PostGcPin.AddrOfPinnedObject().ToInt64()):X} completionEntry=0x{unchecked((ulong)CompletionEntryPin.AddrOfPinnedObject().ToInt64()):X} completionExit=0x{unchecked((ulong)CompletionExitPin.AddrOfPinnedObject().ToInt64()):X}");
+        Console.Error.WriteLine($"IIS-MANAGED-TTD markerArrays return=0x{unchecked((ulong)ReturnPin.AddrOfPinnedObject().ToInt64()):X} postGc=0x{unchecked((ulong)PostGcPin.AddrOfPinnedObject().ToInt64()):X} completionEntry=0x{unchecked((ulong)CompletionEntryPin.AddrOfPinnedObject().ToInt64()):X} completionExit=0x{unchecked((ulong)CompletionExitPin.AddrOfPinnedObject().ToInt64()):X} payloadRelease=0x{unchecked((ulong)PayloadReleasePin.AddrOfPinnedObject().ToInt64()):X} payloadGcComplete=0x{unchecked((ulong)PayloadGcCompletePin.AddrOfPinnedObject().ToInt64()):X}");
     }
 #pragma warning restore CA2255
 
@@ -1749,6 +1878,7 @@ internal static class IisManagedTtdMarkers
 
         // Protect independent descriptor pages and, when explicitly requested,
         // schedule a one-shot overwrite of the original expired stack descriptors.
+        operation.DiagnosticPending = true;
         ProtectGuardPageAfterReturn(sequence);
         PoisonGuardPageDescriptors(sequence, operation);
         PublishReturnBoundary(sequence);
@@ -1770,6 +1900,8 @@ internal static class IisManagedTtdMarkers
         var postGcMarker = SlotAddress(PostGcPin, sequence);
         var completionEntryMarker = SlotAddress(CompletionEntryPin, sequence);
         var completionExitMarker = SlotAddress(CompletionExitPin, sequence);
+        var payloadReleaseMarker = SlotAddress(PayloadReleasePin, sequence);
+        var payloadGcCompleteMarker = SlotAddress(PayloadGcCompletePin, sequence);
 
         if (!operation.DiagnosticHeapArray)
         {
@@ -1777,7 +1909,7 @@ internal static class IisManagedTtdMarkers
                 $"IIS-PENDING-STACK-PROBE sequence={sequence} chunks={chunks} bufferBytes={operation.DiagnosticBufferLength} markerExists={operation.DiagnosticPoisonMarkerExists.ToString().ToLowerInvariant()} poisonApplied={operation.DiagnosticPoisonApplied.ToString().ToLowerInvariant()} descriptors={Hex(address)}");
         }
         Console.Error.WriteLine(
-            $"IIS-NATIVE-PENDING-TRACE event=PENDING sequence={sequence} operationType={operation.GetType().FullName} handler=0x0 descriptors={Hex(address)} chunks={chunks} descriptorSize={elementSize} returnMarker={Hex(returnMarker)} postGcMarker={Hex(postGcMarker)} completionEntryMarker={Hex(completionEntryMarker)} completionExitMarker={Hex(completionExitMarker)} tick={Environment.TickCount64} hr=0x00000000");
+            $"IIS-NATIVE-PENDING-TRACE event=PENDING sequence={sequence} operationType={operation.GetType().FullName} handler=0x0 descriptors={Hex(address)} chunks={chunks} descriptorSize={elementSize} returnMarker={Hex(returnMarker)} postGcMarker={Hex(postGcMarker)} completionEntryMarker={Hex(completionEntryMarker)} completionExitMarker={Hex(completionExitMarker)} payloadReleaseMarker={Hex(payloadReleaseMarker)} payloadGcCompleteMarker={Hex(payloadGcCompleteMarker)} tick={Environment.TickCount64} hr=0x00000000");
 
         var forceGcRequested = File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-force-descriptor-gc");
         var forcedGcExecuted = false;
@@ -1841,6 +1973,16 @@ internal static class IisManagedTtdMarkers
             PendingPoisonRequests.TryRemove(sequence, out _);
             ReleaseGuardPage(sequence, "completion-exit");
         }
+    }
+
+    internal static void MarkPayloadRelease(int sequence)
+    {
+        if (sequence > 0 && sequence <= MaxOperations) Store(PayloadReleasePin, sequence);
+    }
+
+    internal static void MarkPayloadGcComplete(int sequence)
+    {
+        if (sequence > 0 && sequence <= MaxOperations) Store(PayloadGcCompletePin, sequence);
     }
 }
 '@

@@ -94,6 +94,9 @@ namespace
         SIZE_T descriptorBytes = 0;
         SIZE_T descriptorOffset = 0;
         SIZE_T pageSize = 0;
+        void* replacementPayload = nullptr;
+        SIZE_T payloadBytes = 0;
+        bool postReturnGuardArmed = false;
         HRESULT hr = E_FAIL;
         BOOL completionExpected = FALSE;
         DWORD virtualQueryError = ERROR_SUCCESS;
@@ -178,6 +181,38 @@ namespace
             call->chunkCount,
             &call->completionExpected);
         call->apiReturned = true;
+
+        if (call->completionExpected && SUCCEEDED(call->hr))
+        {
+            // Repoint the expired descriptors at a safe Z payload immediately
+            // after the real ANCM export returns, then guard the descriptor page
+            // before this stack frame unwinds. There is no unguarded parent-frame
+            // gap in which a late native dereference can escape observation.
+            SIZE_T offset = 0;
+            for (DWORD index = 0; index < call->chunkCount; ++index)
+            {
+                descriptors[index].FromMemory.pBuffer =
+                    static_cast<BYTE*>(call->replacementPayload) + offset;
+                offset += descriptors[index].FromMemory.BufferLength;
+            }
+
+            DWORD oldProtect = 0;
+            if (!VirtualProtect(descriptors, call->pageSize,
+                                PAGE_READWRITE, &oldProtect))
+            {
+                call->hr = HRESULT_FROM_WIN32(GetLastError());
+                return;
+            }
+
+            InterlockedExchange(&g_guardPhase, 1);
+            if (!VirtualProtect(descriptors, call->pageSize,
+                                PAGE_READWRITE | PAGE_GUARD, &oldProtect))
+            {
+                call->hr = HRESULT_FROM_WIN32(GetLastError());
+                return;
+            }
+            call->postReturnGuardArmed = true;
+        }
         // Returning unwinds this exact descriptor frame before the parent resumes.
     }
 
@@ -278,10 +313,22 @@ HRESULT __cdecl IisFiberProbeWriteWithStackReclaim(
     SYSTEM_INFO systemInfo{};
     GetSystemInfo(&systemInfo);
     call.pageSize = systemInfo.dwPageSize;
+    call.payloadBytes = payloadBytes;
     if (descriptorBytes > call.pageSize)
     {
         return HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW);
     }
+
+    call.replacementPayload = VirtualAlloc(
+        nullptr,
+        payloadBytes,
+        MEM_RESERVE | MEM_COMMIT,
+        PAGE_READWRITE);
+    if (call.replacementPayload == nullptr)
+    {
+        return HRESULT_FROM_WIN32(GetLastError());
+    }
+    memset(call.replacementPayload, 'Z', payloadBytes);
 
     bool convertedThread = false;
     if (IsThreadAFiber())
@@ -307,6 +354,7 @@ HRESULT __cdecl IisFiberProbeWriteWithStackReclaim(
     if (fiber == nullptr)
     {
         const DWORD error = GetLastError();
+        VirtualFree(call.replacementPayload, 0, MEM_RELEASE);
         if (convertedThread) ConvertFiberToThread();
         return HRESULT_FROM_WIN32(error);
     }
@@ -317,6 +365,7 @@ HRESULT __cdecl IisFiberProbeWriteWithStackReclaim(
     if (!call.apiReturned || call.fiberAllocationBase == nullptr)
     {
         DeleteFiber(fiber);
+        if (call.replacementPayload != nullptr) VirtualFree(call.replacementPayload, 0, MEM_RELEASE);
         if (convertedThread) ConvertFiberToThread();
         return E_FAIL;
     }
@@ -328,6 +377,7 @@ HRESULT __cdecl IisFiberProbeWriteWithStackReclaim(
     if (FAILED(call.hr) || !call.completionExpected)
     {
         DeleteFiber(fiber);
+        if (call.replacementPayload != nullptr) VirtualFree(call.replacementPayload, 0, MEM_RELEASE);
         if (convertedThread && !ConvertFiberToThread())
         {
             return HRESULT_FROM_WIN32(GetLastError());
@@ -345,10 +395,12 @@ HRESULT __cdecl IisFiberProbeWriteWithStackReclaim(
     }
 
     auto* replacementDescriptors = call.fiberDescriptors;
-    if (call.descriptorOffset > kFiberStackReserve ||
+    if (!call.postReturnGuardArmed || call.replacementPayload == nullptr ||
+        call.descriptorOffset > kFiberStackReserve ||
         descriptorBytes > kFiberStackReserve - call.descriptorOffset ||
         (call.descriptorOffset % call.pageSize) != 0)
     {
+        VirtualFree(call.replacementPayload, 0, MEM_RELEASE);
         return call.hr;
     }
 
@@ -357,67 +409,13 @@ HRESULT __cdecl IisFiberProbeWriteWithStackReclaim(
         originalStackInfo.State != MEM_COMMIT ||
         originalStackInfo.AllocationBase != call.fiberAllocationBase)
     {
+        VirtualFree(call.replacementPayload, 0, MEM_RELEASE);
         return call.hr;
     }
 
-    // Rewrite the descriptor in-place at the exact old pointer on the same
-    // physical stack page. This avoids a new-VA/new-PFN false negative if HTTP.sys
-    // locked the original user pages while the asynchronous request was pending.
-    memcpy(replacementDescriptors, snapshot.data(), descriptorBytes);
-
-    void* replacementPayload = VirtualAlloc(
-        nullptr,
-        payloadBytes,
-        MEM_RESERVE | MEM_COMMIT,
-        PAGE_READWRITE);
-    if (replacementPayload == nullptr)
-    {
-        return call.hr;
-    }
-
-    memset(replacementPayload, 'Z', payloadBytes);
-    SIZE_T offset = 0;
-    for (DWORD index = 0; index < chunkCount; ++index)
-    {
-        replacementDescriptors[index].FromMemory.pBuffer =
-            static_cast<BYTE*>(replacementPayload) + offset;
-        offset += replacementDescriptors[index].FromMemory.BufferLength;
-    }
-
-    MEMORY_BASIC_INFORMATION verify{};
-    if (VirtualQuery(replacementDescriptors, &verify, sizeof(verify)) != sizeof(verify) ||
-        verify.State != MEM_COMMIT ||
-        verify.AllocationBase != call.fiberAllocationBase)
-    {
-        memcpy(replacementDescriptors, snapshot.data(), descriptorBytes);
-        VirtualFree(replacementPayload, 0, MEM_RELEASE);
-        return call.hr;
-    }
-
-    // Clear any still-armed pre-call guard before replacing the descriptor bytes.
-    // The pre-call event remains saved independently.
-    DWORD oldProtect = 0;
-    if (!VirtualProtect(replacementDescriptors, call.pageSize,
-                        PAGE_READWRITE, &oldProtect))
-    {
-        memcpy(replacementDescriptors, snapshot.data(), descriptorBytes);
-        VirtualFree(replacementPayload, 0, MEM_RELEASE);
-        return call.hr;
-    }
-
-    InterlockedExchange(&g_guardPhase, 1);
-    if (!VirtualProtect(replacementDescriptors, call.pageSize,
-                        PAGE_READWRITE | PAGE_GUARD, &oldProtect))
-    {
-        memcpy(replacementDescriptors, snapshot.data(), descriptorBytes);
-        RemoveVectoredExceptionHandler(g_guardHandler);
-        g_guardHandler = nullptr;
-        g_guardPageStart = g_guardPageEnd = 0;
-        g_descriptorStart = g_descriptorEnd = 0;
-        VirtualFree(replacementPayload, 0, MEM_RELEASE);
-        return call.hr;
-    }
-
+    // Descriptor mutation and post-return PAGE_GUARD setup already happened
+    // inside InvokeWriteInExpiredStackFrame, before that frame unwound.
+    void* replacementPayload = call.replacementPayload;
     {
         std::lock_guard<std::mutex> lock(g_allocationLock);
         g_heldAllocations.push_back(HeldAllocation{

@@ -270,13 +270,27 @@ jobs:
           $apiCallsPath = Join-Path $analysis 'api-calls.csv'
           if (-not (Test-Path -LiteralPath $apiCallsPath)) { throw 'TTD analyzer did not emit api-calls.csv.' }
           $apiCalls = @(Import-Csv -LiteralPath $apiCallsPath)
-          $apiCallPairs = @($apiCalls | Where-Object { $_.has_interval -eq 'true' }).Count
+          $pairedApiCalls = @($apiCalls | Where-Object { $_.has_interval -eq 'true' })
+          $apiCallPairs = $pairedApiCalls.Count
+          $firstPairedSequence = if ($apiCallPairs -gt 0) {
+            [int](($pairedApiCalls | Measure-Object -Property sequence -Minimum).Minimum)
+          } else { [int]::MaxValue }
+          # The IIS health endpoint executes before TTD attaches. Its entry/exit
+          # marker writes therefore cannot be present in the trace. Accept only a
+          # contiguous unpaired prefix; any unpaired call after the first in-trace
+          # pair means we failed to bracket a call that could overlap a watched read.
+          $preRecordingUnpairedCalls = @($apiCalls | Where-Object {
+            $_.has_interval -ne 'true' -and [int]$_.sequence -lt $firstPairedSequence
+          })
+          $unpairedInTraceCalls = @($apiCalls | Where-Object {
+            $_.has_interval -ne 'true' -and [int]$_.sequence -ge $firstPairedSequence
+          })
           $moduleCounts = @($postReturn | Group-Object module | Sort-Object Count -Descending | Select-Object -First 30 | ForEach-Object {
             [ordered]@{ module=$_.Name; count=$_.Count }
           })
 
-          $outcome = if ($apiCallPairs -lt $apiCalls.Count) {
-            'INCOMPLETE_API_CALL_WINDOWS'
+          $outcome = if ($apiCallPairs -eq 0 -or $unpairedInTraceCalls.Count -gt 0) {
+            'INCOMPLETE_IN_TRACE_API_CALL_WINDOWS'
           } elseif ($readsOutsideAllApiCalls.Count -gt 0) {
             'NATIVE_READ_OUTSIDE_ALL_WRITECHUNKS_CALLS_CANDIDATE'
           } elseif ($readsInsideDifferentSequenceApiCall.Count -gt 0) {
@@ -294,6 +308,9 @@ jobs:
             pendingOperationCount = $pendingOperations.Count
             nativeApiCallRecords = $apiCalls.Count
             nativeApiCallMarkerPairs = $apiCallPairs
+            firstInTraceApiCallSequence = $(if ($apiCallPairs -gt 0) { $firstPairedSequence } else { $null })
+            preRecordingUnpairedApiCalls = $preRecordingUnpairedCalls.Count
+            unpairedApiCallsInsideRecordedTrace = $unpairedInTraceCalls.Count
             stackPendingOperationCount = @($pendingOperations | Where-Object { [int]([regex]::Match($_,'chunks=(\d+)').Groups[1].Value) -lt 128 }).Count
             heapPendingOperationCount = @($pendingOperations | Where-Object { [int]([regex]::Match($_,'chunks=(\d+)').Groups[1].Value) -ge 128 }).Count
             markerPairs = ((Get-Content -Raw (Join-Path $analysis 'ttd-replay-stdout.txt') | Select-String -Pattern 'markerPairs=(\d+)' -AllMatches).Matches | ForEach-Object { [int]$_.Groups[1].Value } | Select-Object -First 1)
@@ -314,7 +331,7 @@ jobs:
           }
           $summaryPath = Join-Path $evidence 'all-pending-attribution-summary.json'
           $summary | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $summaryPath -Encoding UTF8
-          Write-Host "ALL_PENDING_ATTRIBUTION=$($summary.outcome) READS=$($nativeReads.Count) UNIQUE=$($uniqueNativeReads.Count) OUTSIDE_API=$($readsOutsideAllApiCalls.Count) OTHER_CALL=$($readsInsideDifferentSequenceApiCall.Count) API_PAIRS=$apiCallPairs/$($apiCalls.Count) PENDING=$($pendingOperations.Count)"
+          Write-Host "ALL_PENDING_ATTRIBUTION=$($summary.outcome) READS=$($nativeReads.Count) UNIQUE=$($uniqueNativeReads.Count) OUTSIDE_API=$($readsOutsideAllApiCalls.Count) OTHER_CALL=$($readsInsideDifferentSequenceApiCall.Count) API_PAIRS=$apiCallPairs/$($apiCalls.Count) PRE_RECORDING_UNPAIRED=$($preRecordingUnpairedCalls.Count) IN_TRACE_UNPAIRED=$($unpairedInTraceCalls.Count) PENDING=$($pendingOperations.Count)"
           Get-Content -Raw $summaryPath
 
       - name: Upload concurrent GC-pressure attribution evidence

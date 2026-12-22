@@ -21,6 +21,11 @@ jobs:
     steps:
       - name: Checkout test branch
         uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            .github/workflows
+            tools/k8s-cel-getquery-live
+          sparse-checkout-cone-mode: true
 
       - name: Install pinned kubectl and kind
         shell: bash

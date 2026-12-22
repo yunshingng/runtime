@@ -55,19 +55,19 @@ jobs:
           kind version
           kubectl version --client -o yaml
 
-      - name: Build a kind node image with the PR-head API server
+      - name: Build a kube-apiserver container image from the PR-head binary
         shell: bash
         run: |
           set -euxo pipefail
-          cat > evidence/Dockerfile <<'DOCKER'
-          FROM kindest/node:v1.37.0
-          COPY kube-apiserver /usr/local/bin/kube-apiserver
-          COPY kube-apiserver /usr/bin/kube-apiserver
-          RUN chmod 0755 /usr/local/bin/kube-apiserver /usr/bin/kube-apiserver
+          cat > evidence/Dockerfile.apiserver <<'DOCKER'
+          FROM registry.k8s.io/kube-apiserver:v1.37.0
+          COPY --chmod=0755 kube-apiserver /usr/local/bin/kube-apiserver
           DOCKER
-          docker build -t kindest/node:k8s-pr144936 -f evidence/Dockerfile evidence
+          docker build -t registry.k8s.io/kube-apiserver:k8s-pr144936 -f evidence/Dockerfile.apiserver evidence
+          docker run --rm --entrypoint /usr/local/bin/kube-apiserver registry.k8s.io/kube-apiserver:k8s-pr144936 --version | tee evidence/kube-apiserver-container-image-version.txt
+          sha256sum evidence/kube-apiserver | tee evidence/kube-apiserver-binary.sha256
 
-      - name: Create two-node cluster using the PR-head API server
+      - name: Create two-node cluster and replace the static-pod API server with PR head
         shell: bash
         run: |
           set -euxo pipefail
@@ -85,19 +85,42 @@ jobs:
                 authorization-mode: Node,RBAC
                 feature-gates: ConstrainedImpersonation=true
           YAML
-          kind create cluster --name assoc-node --image kindest/node:k8s-pr144936 --config evidence/kind.yaml --wait 5m
+          kind create cluster --name assoc-node --image kindest/node:v1.37.0 --config evidence/kind.yaml --wait 5m
           kind get kubeconfig --name assoc-node > evidence/admin.kubeconfig
+          kubectl --kubeconfig evidence/admin.kubeconfig get nodes -o wide | tee evidence/nodes-before-apiserver-swap.txt
+
+          # Load the custom API-server OCI image into the control-plane node's containerd.
+          kind load docker-image registry.k8s.io/kube-apiserver:k8s-pr144936 --name assoc-node
+
+          # kubeadm runs kube-apiserver as a static Pod; update the manifest image,
+          # not merely the host's kube-apiserver binary.
+          docker exec assoc-node-control-plane sh -ec '
+            grep -q "image: registry.k8s.io/kube-apiserver:v1.37.0" /etc/kubernetes/manifests/kube-apiserver.yaml
+            sed -i "s#image: registry.k8s.io/kube-apiserver:v1.37.0#image: registry.k8s.io/kube-apiserver:k8s-pr144936#" /etc/kubernetes/manifests/kube-apiserver.yaml
+            grep "image: registry.k8s.io/kube-apiserver:" /etc/kubernetes/manifests/kube-apiserver.yaml
+          '
+
+          # Wait until the API endpoint reports the exact git commit built from PR head.
+          SERVER_COMMIT=""
+          for attempt in $(seq 1 90); do
+            SERVER_COMMIT="$(kubectl --kubeconfig evidence/admin.kubeconfig version -o json 2>/dev/null | jq -r '.serverVersion.gitCommit // empty' 2>/dev/null || true)"
+            if [[ "$SERVER_COMMIT" == "f0de8c7d4fd3828b6e23c24355b063f863eb4c52" ]]; then
+              break
+            fi
+            sleep 2
+          done
+          echo "$SERVER_COMMIT" | tee evidence/kube-apiserver-server-git-commit.txt
+          if [[ "$SERVER_COMMIT" != "f0de8c7d4fd3828b6e23c24355b063f863eb4c52" ]]; then
+            docker exec assoc-node-control-plane cat /etc/kubernetes/manifests/kube-apiserver.yaml > evidence/kube-apiserver-static-pod.yaml || true
+            docker exec assoc-node-control-plane crictl ps -a > evidence/control-plane-containers.txt || true
+            echo "API server did not switch to the exact PR-head commit" >&2
+            exit 1
+          fi
+
           kubectl --kubeconfig evidence/admin.kubeconfig version -o yaml | tee evidence/kubectl-version.yaml
           kubectl --kubeconfig evidence/admin.kubeconfig get nodes -o wide | tee evidence/nodes.txt
-          docker exec assoc-node-control-plane /usr/bin/kube-apiserver --version | tee evidence/kube-apiserver-version.txt
-          sha256sum evidence/kube-apiserver | tee evidence/kube-apiserver-binary.sha256
-          docker exec assoc-node-control-plane sha256sum /usr/bin/kube-apiserver | tee evidence/kube-apiserver-node-image.sha256
-          EXPECTED_SHA="$(awk '{print $1}' evidence/kube-apiserver-binary.sha256)"
-          ACTUAL_SHA="$(awk '{print $1}' evidence/kube-apiserver-node-image.sha256)"
-          test "$EXPECTED_SHA" = "$ACTUAL_SHA"
-          SERVER_COMMIT="$(kubectl --kubeconfig evidence/admin.kubeconfig version -o json | jq -r '.serverVersion.gitCommit')"
-          echo "$SERVER_COMMIT" | tee evidence/kube-apiserver-server-git-commit.txt
-          test "$SERVER_COMMIT" = "f0de8c7d4fd3828b6e23c24355b063f863eb4c52"
+          APISERVER_POD="$(kubectl --kubeconfig evidence/admin.kubeconfig -n kube-system get pods -l component=kube-apiserver -o jsonpath='{.items[0].metadata.name}')"
+          kubectl --kubeconfig evidence/admin.kubeconfig -n kube-system exec "$APISERVER_POD" -- /usr/local/bin/kube-apiserver --version | tee evidence/kube-apiserver-version.txt
           docker cp assoc-node-control-plane:/etc/kubernetes/pki/ca.crt evidence/cluster-ca.crt
           docker cp assoc-node-control-plane:/etc/kubernetes/pki/ca.key evidence/cluster-ca.key
 

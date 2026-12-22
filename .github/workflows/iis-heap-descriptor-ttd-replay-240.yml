@@ -1,16 +1,16 @@
-name: IIS heap descriptor post-GC TTD reanalysis (240 chunks)
+name: IIS heap descriptor-only TTD replay
 
 on:
   push:
     branches:
-      - research/iis-heap-descriptor-ttd-replay-240-20261223
+      - research/iis-heap-descriptor-ttd-only-20261223
 
 permissions:
   actions: read
   contents: read
 
 concurrency:
-  group: iis-heap-descriptor-ttd-replay-240-${{ github.ref }}
+  group: iis-heap-descriptor-ttd-only-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -35,7 +35,7 @@ jobs:
           run-id: 51143742171
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Replay all 240-chunk heap descriptor owners
+      - name: Replay all descriptor owners without payload watchpoints
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -50,52 +50,31 @@ jobs:
           foreach ($file in $logFiles) {
             $records += @(Get-Content -LiteralPath $file.FullName | Where-Object {
               $_ -match 'IIS-NATIVE-PENDING-TRACE event=PENDING ' -or
-              $_ -match 'IIS-NATIVE-API-CALL event=CALL ' -or
-              $_ -match 'IIS-NATIVE-PBUFFER-RANGE '
+              $_ -match 'IIS-NATIVE-API-CALL event=CALL '
             })
           }
           $records = @($records | Sort-Object -Unique)
-          $allPending = @($records | Where-Object { $_ -match 'IIS-NATIVE-PENDING-TRACE event=PENDING ' })
-          $allApiCalls = @($records | Where-Object { $_ -match 'IIS-NATIVE-API-CALL event=CALL ' })
-          $targetPending = @($allPending | Where-Object { $_ -match 'chunks=240(?:\s|$)' })
-          if ($targetPending.Count -lt 1) {
-            $counts = @($allPending | ForEach-Object {
-              [regex]::Match($_,'chunks=(\d+)').Groups[1].Value
-            } | Group-Object | ForEach-Object { "$($_.Name):$($_.Count)" })
-            throw "No 240-chunk heap operations found. Observed chunk counts: $($counts -join ',')"
-          }
-          if ($allApiCalls.Count -eq 0) { throw 'No native API-call marker records were captured.' }
-
-          $targetSequences = @{}
-          foreach ($line in $targetPending) {
-            $seq = [int]([regex]::Match($line,'sequence=(\d+)').Groups[1].Value)
-            $targetSequences[$seq] = $true
-          }
-          $targetPBuffers = @($records | Where-Object {
-            $_ -match 'IIS-NATIVE-PBUFFER-RANGE ' -and
-            $targetSequences.ContainsKey([int]([regex]::Match($_,'sequence=(\d+)').Groups[1].Value))
+          $pendingOperations = @($records | Where-Object { $_ -match 'IIS-NATIVE-PENDING-TRACE event=PENDING ' })
+          $apiCallRecords = @($records | Where-Object { $_ -match 'IIS-NATIVE-API-CALL event=CALL ' })
+          $heapOperations = @($pendingOperations | Where-Object {
+            $m = [regex]::Match($_,'chunks=(\d+)')
+            $m.Success -and [int]$m.Groups[1].Value -ge 128
           })
-          $expectedRanges = 0
-          foreach ($line in $targetPending) {
-            $seq = [int]([regex]::Match($line,'sequence=(\d+)').Groups[1].Value)
-            $count = [int]([regex]::Match($line,'chunks=(\d+)').Groups[1].Value)
-            $found = @($targetPBuffers | Where-Object {
-              [int]([regex]::Match($_,'sequence=(\d+)').Groups[1].Value) -eq $seq
-            }).Count
-            if ($found -ne $count) { throw "Sequence $seq expected $count pBuffer ranges, found $found." }
-            $expectedRanges += $count
-          }
-
-          $nativeLog = Join-Path $env:RUNNER_TEMP 'iis-heap-targeted-native-log.txt'
-          Set-Content -LiteralPath $nativeLog -Value @($targetPending + $allApiCalls + $targetPBuffers) -Encoding UTF8
-          Write-Host "TARGET_HEAP_OPERATIONS=$($targetPending.Count)"
-          Write-Host "TARGET_HEAP_SEQUENCES=$(($targetSequences.Keys | Sort-Object) -join ',')"
-          Write-Host "TARGET_PBUFFER_RANGES=$expectedRanges"
-          Write-Host "API_CALL_MARKERS=$($allApiCalls.Count)"
+          if ($pendingOperations.Count -ne 29) { throw "Expected 29 pending operations; found $($pendingOperations.Count)." }
+          if ($heapOperations.Count -ne 13) { throw "Expected all 13 heap descriptor operations; found $($heapOperations.Count)." }
+          if ($apiCallRecords.Count -ne 30) { throw "Expected 30 native API-call records; found $($apiCallRecords.Count)." }
+          $heapChunkCounts = @($heapOperations | ForEach-Object {
+            [regex]::Match($_,'chunks=(\d+)').Groups[1].Value
+          } | Group-Object | ForEach-Object { "$($_.Name):$($_.Count)" })
+          $nativeLog = Join-Path $env:RUNNER_TEMP 'iis-heap-descriptor-only-native-log.txt'
+          Set-Content -LiteralPath $nativeLog -Value @($pendingOperations + $apiCallRecords) -Encoding UTF8
+          Write-Host "ALL_PENDING_OPERATIONS=$($pendingOperations.Count)"
+          Write-Host "HEAP_DESCRIPTOR_OPERATIONS=$($heapOperations.Count)"
+          Write-Host "HEAP_CHUNK_COUNTS=$($heapChunkCounts -join ',')"
+          Write-Host "API_CALL_RECORDS=$($apiCallRecords.Count)"
           Write-Host "TRACE_BYTES=$($traceFile.Length)"
           Write-Host "NATIVE_LOG=$nativeLog"
-
-          $analysis = Join-Path $env:RUNNER_TEMP 'iis-heap-descriptor-ttd-analysis'
+          $analysis = Join-Path $env:RUNNER_TEMP 'iis-heap-descriptor-only-analysis'
           & (Join-Path $lab 'scripts\run-ttd-replay-analysis.ps1') -LabRoot $lab -TracePath $traceFile.FullName -NativeLogPath $nativeLog -OutputDirectory $analysis
           if ($LASTEXITCODE -ne 0) { throw "TTD replay analyzer failed with exit code $LASTEXITCODE." }
 
@@ -124,11 +103,10 @@ jobs:
             [ordered]@{ module=$_.Name; accesses=$_.Count }
           })
           $summary = [ordered]@{
-            targetHeapOperations = $targetPending.Count
-            targetHeapSequences = @($targetSequences.Keys | Sort-Object)
-            targetDescriptorCountPerOperation = 240
-            targetPBufferRangeRecords = $expectedRanges
-            apiCallRecords = $allApiCalls.Count
+            pendingOperations = $pendingOperations.Count
+            heapDescriptorOperations = $heapOperations.Count
+            heapChunkCounts = $heapChunkCounts
+            apiCallRecords = $apiCallRecords.Count
             pairedApiCallIntervals = $pairedApiCalls.Count
             unpairedApiCallRecords = $unpairedInTrace.Count
             descriptorAccessRows = $descriptorRows.Count
@@ -143,6 +121,7 @@ jobs:
             topModulesAfterReturn = $moduleCounts
             descriptorCsv = $descriptorCsv
             pbufferCsv = if (Test-Path $pbufferCsv) { $pbufferCsv } else { $null }
+            payloadWatchpointsDisabled = $true
             apiCsv = $apiCsv
             tracePath = $traceFile.FullName
           }
@@ -155,7 +134,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: iis-net11-heap-descriptor-ttd-replay-240
+          name: iis-net11-heap-descriptor-only-ttd
           path: ${{ runner.temp }}/iis-heap-descriptor-ttd-analysis/**
           if-no-files-found: warn
           retention-days: 7

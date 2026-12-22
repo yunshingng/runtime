@@ -24,7 +24,9 @@ namespace
         ULONG_PTR InstructionPointer;
     };
 
-    GuardEvent g_guardEvent{};
+    GuardEvent g_preCallGuardEvent{};
+    GuardEvent g_postReturnGuardEvent{};
+    volatile LONG g_guardPhase = 0; // 0 = inside native API call; 1 = after API return.
     volatile LONG g_completionEntered = 0;
     volatile LONG g_fiberReturnMarker = 0;
     ULONG_PTR g_guardPageStart = 0;
@@ -52,18 +54,21 @@ namespace
             return EXCEPTION_CONTINUE_SEARCH;
         }
 
-        if (InterlockedCompareExchange(&g_guardEvent.Count, -1, 0) == 0)
+        GuardEvent* event = InterlockedCompareExchange(&g_guardPhase, 0, 0) == 0
+            ? &g_preCallGuardEvent
+            : &g_postReturnGuardEvent;
+        if (InterlockedCompareExchange(&event->Count, -1, 0) == 0)
         {
-            g_guardEvent.AccessKind = static_cast<DWORD>(record->ExceptionInformation[0]);
-            g_guardEvent.ThreadId = GetCurrentThreadId();
-            g_guardEvent.CompletionEntered = static_cast<DWORD>(
+            event->AccessKind = static_cast<DWORD>(record->ExceptionInformation[0]);
+            event->ThreadId = GetCurrentThreadId();
+            event->CompletionEntered = static_cast<DWORD>(
                 InterlockedCompareExchange(&g_completionEntered, 0, 0));
-            g_guardEvent.DescriptorAccess =
+            event->DescriptorAccess =
                 faultAddress >= g_descriptorStart && faultAddress < g_descriptorEnd ? 1u : 0u;
-            g_guardEvent.FaultAddress = faultAddress;
-            g_guardEvent.InstructionPointer = reinterpret_cast<ULONG_PTR>(record->ExceptionAddress);
+            event->FaultAddress = faultAddress;
+            event->InstructionPointer = reinterpret_cast<ULONG_PTR>(record->ExceptionAddress);
             MemoryBarrier();
-            InterlockedExchange(&g_guardEvent.Count, 1);
+            InterlockedExchange(&event->Count, 1);
         }
 
         // PAGE_GUARD is one-shot. Resume the exact instruction after recording it.
@@ -134,6 +139,38 @@ namespace
         call->fiberAllocationBase = mbi.AllocationBase;
         call->descriptorOffset = reinterpret_cast<uintptr_t>(descriptors) -
                                  reinterpret_cast<uintptr_t>(mbi.AllocationBase);
+
+        // Guard the descriptor-only page before entering the real ANCM export.
+        // The first event records any user-mode read/write performed synchronously
+        // while http_write_response_bytes / WriteEntityChunks is on the stack.
+        if (g_guardHandler == nullptr)
+        {
+            g_guardHandler = AddVectoredExceptionHandler(1, FiberDescriptorGuardHandler);
+        }
+        if (g_guardHandler == nullptr)
+        {
+            call->hr = HRESULT_FROM_WIN32(GetLastError());
+            call->apiReturned = true;
+            return;
+        }
+
+        ZeroMemory(&g_preCallGuardEvent, sizeof(g_preCallGuardEvent));
+        ZeroMemory(&g_postReturnGuardEvent, sizeof(g_postReturnGuardEvent));
+        InterlockedExchange(&g_completionEntered, 0);
+        InterlockedExchange(&g_guardPhase, 0);
+        g_guardPageStart = reinterpret_cast<ULONG_PTR>(descriptors);
+        g_guardPageEnd = g_guardPageStart + call->pageSize;
+        g_descriptorStart = reinterpret_cast<ULONG_PTR>(descriptors);
+        g_descriptorEnd = g_descriptorStart + call->descriptorBytes;
+
+        DWORD preCallOldProtect = 0;
+        if (!VirtualProtect(descriptors, call->pageSize,
+                            PAGE_READWRITE | PAGE_GUARD, &preCallOldProtect))
+        {
+            call->hr = HRESULT_FROM_WIN32(GetLastError());
+            call->apiReturned = true;
+            return;
+        }
 
         call->hr = call->writeFn(
             call->handler,
@@ -357,25 +394,18 @@ HRESULT __cdecl IisFiberProbeWriteWithStackReclaim(
         return call.hr;
     }
 
-    if (g_guardHandler == nullptr)
+    // Clear any still-armed pre-call guard before replacing the descriptor bytes.
+    // The pre-call event remains saved independently.
+    DWORD oldProtect = 0;
+    if (!VirtualProtect(replacementDescriptors, call.pageSize,
+                        PAGE_READWRITE, &oldProtect))
     {
-        g_guardHandler = AddVectoredExceptionHandler(1, FiberDescriptorGuardHandler);
-        if (g_guardHandler == nullptr)
-        {
-            memcpy(replacementDescriptors, snapshot.data(), descriptorBytes);
-            VirtualFree(replacementPayload, 0, MEM_RELEASE);
-            return call.hr;
-        }
+        memcpy(replacementDescriptors, snapshot.data(), descriptorBytes);
+        VirtualFree(replacementPayload, 0, MEM_RELEASE);
+        return call.hr;
     }
 
-    ZeroMemory(&g_guardEvent, sizeof(g_guardEvent));
-    InterlockedExchange(&g_completionEntered, 0);
-    g_guardPageStart = reinterpret_cast<ULONG_PTR>(replacementDescriptors);
-    g_guardPageEnd = g_guardPageStart + call.pageSize;
-    g_descriptorStart = reinterpret_cast<ULONG_PTR>(replacementDescriptors);
-    g_descriptorEnd = g_descriptorStart + descriptorBytes;
-
-    DWORD oldProtect = 0;
+    InterlockedExchange(&g_guardPhase, 1);
     if (!VirtualProtect(replacementDescriptors, call.pageSize,
                         PAGE_READWRITE | PAGE_GUARD, &oldProtect))
     {
@@ -428,8 +458,10 @@ int __cdecl IisFiberProbeSelfTest()
         return 0;
     }
 
-    ZeroMemory(&g_guardEvent, sizeof(g_guardEvent));
+    ZeroMemory(&g_preCallGuardEvent, sizeof(g_preCallGuardEvent));
+    ZeroMemory(&g_postReturnGuardEvent, sizeof(g_postReturnGuardEvent));
     InterlockedExchange(&g_completionEntered, 0);
+    InterlockedExchange(&g_guardPhase, 0);
     g_guardPageStart = reinterpret_cast<ULONG_PTR>(page);
     g_guardPageEnd = g_guardPageStart + systemInfo.dwPageSize;
     g_descriptorStart = g_guardPageStart;
@@ -449,19 +481,20 @@ int __cdecl IisFiberProbeSelfTest()
 
     volatile BYTE observed = *static_cast<volatile BYTE*>(page);
     (void)observed;
-    const LONG count = InterlockedCompareExchange(&g_guardEvent.Count, 0, 0);
+    const LONG count = InterlockedCompareExchange(&g_preCallGuardEvent.Count, 0, 0);
     const bool valid = count == 1 &&
-        g_guardEvent.AccessKind == 0 &&
-        g_guardEvent.FaultAddress == reinterpret_cast<ULONG_PTR>(page) &&
-        g_guardEvent.DescriptorAccess == 1 &&
-        g_guardEvent.CompletionEntered == 0;
+        g_preCallGuardEvent.AccessKind == 0 &&
+        g_preCallGuardEvent.FaultAddress == reinterpret_cast<ULONG_PTR>(page) &&
+        g_preCallGuardEvent.DescriptorAccess == 1 &&
+        g_preCallGuardEvent.CompletionEntered == 0;
 
     RemoveVectoredExceptionHandler(g_guardHandler);
     g_guardHandler = nullptr;
     g_guardPageStart = g_guardPageEnd = 0;
     g_descriptorStart = g_descriptorEnd = 0;
     VirtualFree(page, 0, MEM_RELEASE);
-    ZeroMemory(&g_guardEvent, sizeof(g_guardEvent));
+    ZeroMemory(&g_preCallGuardEvent, sizeof(g_preCallGuardEvent));
+    ZeroMemory(&g_postReturnGuardEvent, sizeof(g_postReturnGuardEvent));
     return valid ? 1 : 0;
 }
 
@@ -470,6 +503,62 @@ void __cdecl IisFiberProbeMarkCompletionEntered()
 {
     InterlockedExchange(&g_completionEntered, 1);
 }
+
+extern "C" __declspec(dllexport)
+int __cdecl IisFiberProbeGetPreCallGuardEvent(
+    ULONG_PTR* faultAddress,
+    ULONG_PTR* instructionPointer,
+    DWORD* accessKind,
+    DWORD* threadId,
+    DWORD* completionEntered,
+    DWORD* descriptorAccess,
+    wchar_t* modulePath,
+    DWORD modulePathCapacity)
+{
+    // AsyncIOOperation.Complete marks the callback boundary before resource cleanup.
+
+    if (faultAddress == nullptr || instructionPointer == nullptr ||
+        accessKind == nullptr || threadId == nullptr ||
+        completionEntered == nullptr || descriptorAccess == nullptr ||
+        modulePath == nullptr || modulePathCapacity == 0)
+    {
+        return -1;
+    }
+
+    LONG count = InterlockedCompareExchange(&g_preCallGuardEvent.Count, 0, 0);
+    while (count == -1)
+    {
+        YieldProcessor();
+        count = InterlockedCompareExchange(&g_preCallGuardEvent.Count, 0, 0);
+    }
+
+    modulePath[0] = L'\0';
+    if (count == 0)
+    {
+        return 0;
+    }
+
+    *faultAddress = g_preCallGuardEvent.FaultAddress;
+    *instructionPointer = g_preCallGuardEvent.InstructionPointer;
+    *accessKind = g_preCallGuardEvent.AccessKind;
+    *threadId = g_preCallGuardEvent.ThreadId;
+    *completionEntered = g_preCallGuardEvent.CompletionEntered;
+    *descriptorAccess = g_preCallGuardEvent.DescriptorAccess;
+
+    HMODULE module = nullptr;
+    if (*instructionPointer != 0 &&
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(*instructionPointer),
+            &module))
+    {
+        GetModuleFileNameW(module, modulePath, modulePathCapacity);
+        modulePath[modulePathCapacity - 1] = L'\0';
+    }
+
+    return 1;
+}
+
 
 extern "C" __declspec(dllexport)
 int __cdecl IisFiberProbeGetGuardEvent(
@@ -492,11 +581,11 @@ int __cdecl IisFiberProbeGetGuardEvent(
         return -1;
     }
 
-    LONG count = InterlockedCompareExchange(&g_guardEvent.Count, 0, 0);
+    LONG count = InterlockedCompareExchange(&g_postReturnGuardEvent.Count, 0, 0);
     while (count == -1)
     {
         YieldProcessor();
-        count = InterlockedCompareExchange(&g_guardEvent.Count, 0, 0);
+        count = InterlockedCompareExchange(&g_postReturnGuardEvent.Count, 0, 0);
     }
 
     modulePath[0] = L'\0';
@@ -505,12 +594,12 @@ int __cdecl IisFiberProbeGetGuardEvent(
         return 0;
     }
 
-    *faultAddress = g_guardEvent.FaultAddress;
-    *instructionPointer = g_guardEvent.InstructionPointer;
-    *accessKind = g_guardEvent.AccessKind;
-    *threadId = g_guardEvent.ThreadId;
-    *completionEntered = g_guardEvent.CompletionEntered;
-    *descriptorAccess = g_guardEvent.DescriptorAccess;
+    *faultAddress = g_postReturnGuardEvent.FaultAddress;
+    *instructionPointer = g_postReturnGuardEvent.InstructionPointer;
+    *accessKind = g_postReturnGuardEvent.AccessKind;
+    *threadId = g_postReturnGuardEvent.ThreadId;
+    *completionEntered = g_postReturnGuardEvent.CompletionEntered;
+    *descriptorAccess = g_postReturnGuardEvent.DescriptorAccess;
 
     HMODULE module = nullptr;
     if (*instructionPointer != 0 &&

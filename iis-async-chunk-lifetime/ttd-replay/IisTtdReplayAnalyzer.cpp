@@ -44,6 +44,22 @@ struct PendingOperation
     Position completionExitPosition = Position::Invalid;
 };
 
+struct ApiCall
+{
+    LONG sequence = 0;
+    uint64_t descriptors = 0;
+    uint64_t descriptorBytes = 0;
+    uint64_t chunkCount = 0;
+    uint64_t descriptorSize = 0;
+    uint64_t entryMarker = 0;
+    uint64_t exitMarker = 0;
+    Position entryPosition = Position::Invalid;
+    Position exitPosition = Position::Invalid;
+    uint32_t entryThreadId = 0;
+    uint32_t exitThreadId = 0;
+    bool hasInterval = false;
+};
+
 struct MemoryEvent
 {
     uint64_t address = 0;
@@ -119,6 +135,37 @@ static std::vector<PendingOperation> LoadPending(std::string const& path, size_t
 
     if (operations.empty()) throw std::runtime_error("No native PENDING records found.");
     return operations;
+}
+
+static std::vector<ApiCall> LoadApiCalls(std::string const& path)
+{
+    std::ifstream input(path);
+    if (!input) throw std::runtime_error("Cannot open API-call log: " + path);
+
+    std::vector<ApiCall> calls;
+    std::string line;
+    while (std::getline(input, line))
+    {
+        if (line.find("IIS-NATIVE-API-CALL event=CALL ") == std::string::npos) continue;
+
+        ApiCall call;
+        uint64_t sequence = 0;
+        if (!TryGetDecimal(line, "sequence", sequence) ||
+            !TryGetHex(line, "descriptors", call.descriptors) ||
+            !TryGetDecimal(line, "chunks", call.chunkCount) ||
+            !TryGetDecimal(line, "descriptorSize", call.descriptorSize) ||
+            !TryGetHex(line, "entryMarker", call.entryMarker) ||
+            !TryGetHex(line, "exitMarker", call.exitMarker))
+        {
+            throw std::runtime_error("Malformed IIS-NATIVE-API-CALL record: " + line);
+        }
+
+        call.sequence = static_cast<LONG>(sequence);
+        call.descriptorBytes = call.chunkCount * call.descriptorSize;
+        calls.push_back(call);
+    }
+
+    return calls;
 }
 
 static bool __fastcall MemoryWatchpointCallback(
@@ -211,7 +258,13 @@ int main(int argc, char** argv)
     {
         size_t skippedTruncatedFinalRecords = 0;
         auto operations = LoadPending(nativeLogPath, skippedTruncatedFinalRecords);
+        auto apiCalls = LoadApiCalls(nativeLogPath);
         std::cout << "TTD_REPLAY_SKIPPED_TRUNCATED_FINAL_PENDING=" << skippedTruncatedFinalRecords << "\n";
+        std::cout << "TTD_REPLAY_API_CALL_RECORDS=" << apiCalls.size() << "\n";
+        if (apiCalls.empty())
+        {
+            throw std::runtime_error("No IIS-NATIVE-API-CALL records found; cannot disambiguate stack reuse.");
+        }
 
         auto [engine, createResult] = MakeReplayEngine();
         if (createResult != 0 || engine == nullptr)
@@ -231,6 +284,8 @@ int main(int argc, char** argv)
         std::set<uint64_t> postGcMarkers;
         std::set<uint64_t> completionEntryMarkers;
         std::set<uint64_t> completionExitMarkers;
+        std::set<uint64_t> apiEntryMarkers;
+        std::set<uint64_t> apiExitMarkers;
         for (auto const& op : operations)
         {
             descriptorRanges.emplace(op.descriptors, op.descriptors + op.descriptorBytes);
@@ -238,6 +293,12 @@ int main(int argc, char** argv)
             postGcMarkers.insert(op.postGcMarker);
             completionEntryMarkers.insert(op.completionEntryMarker);
             completionExitMarkers.insert(op.completionExitMarker);
+        }
+        for (auto const& call : apiCalls)
+        {
+            descriptorRanges.emplace(call.descriptors, call.descriptors + call.descriptorBytes);
+            apiEntryMarkers.insert(call.entryMarker);
+            apiExitMarkers.insert(call.exitMarker);
         }
 
         for (auto const& range : descriptorRanges)
@@ -273,6 +334,22 @@ int main(int argc, char** argv)
             });
         }
         for (uint64_t address : completionExitMarkers)
+        {
+            cursor->AddMemoryWatchpoint(MemoryWatchpointData{
+                .Address = GuestAddress{address},
+                .Size = sizeof(LONG),
+                .AccessMask = DataAccessMask::Write | DataAccessMask::Overwrite
+            });
+        }
+        for (uint64_t address : apiEntryMarkers)
+        {
+            cursor->AddMemoryWatchpoint(MemoryWatchpointData{
+                .Address = GuestAddress{address},
+                .Size = sizeof(LONG),
+                .AccessMask = DataAccessMask::Write | DataAccessMask::Overwrite
+            });
+        }
+        for (uint64_t address : apiExitMarkers)
         {
             cursor->AddMemoryWatchpoint(MemoryWatchpointData{
                 .Address = GuestAddress{address},
@@ -332,6 +409,66 @@ int main(int argc, char** argv)
             return matching;
         };
 
+        size_t apiCallPairs = 0;
+        const auto apiOutputPath = std::filesystem::path(outputPath).parent_path() / "api-calls.csv";
+        std::ofstream apiOutput(apiOutputPath, std::ios::out | std::ios::trunc);
+        if (!apiOutput) throw std::runtime_error("Cannot create API-call output CSV: " + apiOutputPath.string());
+        apiOutput << "sequence,descriptor_base,descriptor_bytes,chunks,descriptor_size,entry_sequence,entry_step,entry_thread_id,exit_sequence,exit_step,exit_thread_id,has_interval\n";
+
+        for (auto& call : apiCalls)
+        {
+            auto entryEvents = markerEvents(call.entryMarker);
+            auto exitEvents = markerEvents(call.exitMarker);
+            MemoryEvent const* entry = nullptr;
+            for (auto const* event : entryEvents)
+            {
+                if (entry == nullptr || event->position < entry->position) entry = event;
+            }
+
+            MemoryEvent const* exit = nullptr;
+            if (entry != nullptr)
+            {
+                for (auto const* event : exitEvents)
+                {
+                    if (event->position > entry->position &&
+                        (exit == nullptr || event->position < exit->position))
+                    {
+                        exit = event;
+                    }
+                }
+            }
+
+            if (entry != nullptr && exit != nullptr && entry->position < exit->position)
+            {
+                call.entryPosition = entry->position;
+                call.exitPosition = exit->position;
+                call.entryThreadId = entry->threadId;
+                call.exitThreadId = exit->threadId;
+                call.hasInterval = true;
+                ++apiCallPairs;
+            }
+
+            apiOutput << call.sequence << ","
+                      << "0x" << std::hex << call.descriptors << std::dec << ","
+                      << call.descriptorBytes << ","
+                      << call.chunkCount << ","
+                      << call.descriptorSize << ",";
+            if (call.hasInterval)
+            {
+                apiOutput << static_cast<uint64_t>(call.entryPosition.Sequence) << ","
+                          << static_cast<uint64_t>(call.entryPosition.Steps) << ","
+                          << call.entryThreadId << ","
+                          << static_cast<uint64_t>(call.exitPosition.Sequence) << ","
+                          << static_cast<uint64_t>(call.exitPosition.Steps) << ","
+                          << call.exitThreadId << ",true\n";
+            }
+            else
+            {
+                apiOutput << ",,,,,,false\n";
+            }
+        }
+        apiOutput.close();
+
         size_t completePairs = 0;
         size_t totalDescriptorAccesses = 0;
         size_t descriptorReads = 0;
@@ -353,7 +490,7 @@ int main(int argc, char** argv)
 
         std::ofstream output(outputPath, std::ios::out | std::ios::trunc);
         if (!output) throw std::runtime_error("Cannot create output CSV: " + outputPath);
-        output << "sequence,branch,chunks,return_sequence,return_step,post_gc_sequence,post_gc_step,completion_entry_sequence,completion_entry_step,completion_exit_sequence,completion_exit_step,access_sequence,access_step,address,size,access,phase,pc,instruction_bytes,descriptor_bytes_at_access,descriptor_offset,chunk_index,field_offset,rax,rbx,rcx,rdx,rsi,rdi,rbp,rsp,r8,r9,r10,r11,r12,r13,r14,r15,thread_id,module\n";
+        output << "sequence,branch,chunks,return_sequence,return_step,post_gc_sequence,post_gc_step,completion_entry_sequence,completion_entry_step,completion_exit_sequence,completion_exit_step,access_sequence,access_step,address,size,access,phase,pc,instruction_bytes,descriptor_bytes_at_access,descriptor_offset,chunk_index,field_offset,rax,rbx,rcx,rdx,rsi,rdi,rbp,rsp,r8,r9,r10,r11,r12,r13,r14,r15,thread_id,module,active_api_call_count,active_api_call_sequences\\n";
         UniqueCursor pcCursor{ engine->NewCursor() };
         if (!pcCursor) throw std::runtime_error("Failed to create TTD cursor for instruction attribution.");
 
@@ -505,6 +642,22 @@ int main(int argc, char** argv)
                 std::transform(narrowModule.begin(), narrowModule.end(), narrowModule.begin(),
                     [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
 
+                std::vector<LONG> activeApiCallSequences;
+                for (auto const& call : apiCalls)
+                {
+                    if (!call.hasInterval) continue;
+                    if (event.threadId != call.entryThreadId || event.threadId != call.exitThreadId) continue;
+                    if (event.position < call.entryPosition || !(event.position < call.exitPosition)) continue;
+                    if (!InRange(event.address, event.size, call.descriptors, call.descriptors + call.descriptorBytes)) continue;
+                    activeApiCallSequences.push_back(call.sequence);
+                }
+                std::ostringstream activeApiCallList;
+                for (size_t apiIndex = 0; apiIndex < activeApiCallSequences.size(); ++apiIndex)
+                {
+                    if (apiIndex != 0) activeApiCallList << ";";
+                    activeApiCallList << activeApiCallSequences[apiIndex];
+                }
+
                 const char* phase = event.position < op.postGcPosition
                     ? "AFTER_RETURN_BEFORE_POST_GC"
                     : (event.position < op.completionEntryPosition
@@ -541,7 +694,7 @@ int main(int argc, char** argv)
                        << "0x" << std::hex << r13 << ","
                        << "0x" << std::hex << r14 << ","
                        << "0x" << std::hex << r15 << std::dec << ","
-                       << event.threadId << "," << narrowModule << "\n";
+                       << event.threadId << "," << narrowModule << "," << activeApiCallSequences.size() << "," << "\"" << activeApiCallList.str() << "\"\n";
 
                 ++totalDescriptorAccesses;
                 const bool isRead = event.access == DataAccessType::Read;
@@ -580,6 +733,8 @@ int main(int argc, char** argv)
 
         std::cout << "TTD_REPLAY_COMPLETE"
                   << " markerPairs=" << completePairs
+                  << " apiCallPairs=" << apiCallPairs
+                  << " apiCallRecords=" << apiCalls.size()
                   << " descriptorAccesses=" << totalDescriptorAccesses
                   << " descriptorReads=" << descriptorReads
                   << " descriptorWrites=" << descriptorWrites

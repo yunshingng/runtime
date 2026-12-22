@@ -99,7 +99,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 tools/k8s-cel-getquery-live/lowpriv_apf_trial.py --workdir artifacts --concurrency 8 --iterations 50000 --query-shape unique --url-bytes 900000 --recovery-seconds 120 | tee artifacts/lowpriv-apf-console.txt
+          python3 tools/k8s-cel-getquery-live/lowpriv_apf_trial.py --workdir artifacts --concurrency 8 --iterations 50000 --query-shape unique --url-bytes 600000 --recovery-seconds 120 | tee artifacts/lowpriv-apf-console.txt
 
       - name: Capture cluster diagnostics
         if: always()

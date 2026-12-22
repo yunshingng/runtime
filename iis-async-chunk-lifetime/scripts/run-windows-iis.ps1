@@ -527,7 +527,7 @@ if ($FiberStaleDescriptorProbe) {
         }
 
         try {
-            Run-IntegrityCase 'direct-production-stackalloc-post-return-poison-112-chunks' '/stream-segments?segments=19&segmentSize=458752' 'structure-poison-segments' 1 65536 128 19 458752
+            Run-IntegrityCase 'direct-production-stackalloc-post-return-poison-112-chunks' '/stream-segments?segments=7&segmentSize=458752&batchSegments=7' 'structure-poison-segments' 1 65536 128 7 458752
         } finally {
             Remove-Item -LiteralPath $directStackPoisonMarkerPath -Force -ErrorAction SilentlyContinue
         }

@@ -274,15 +274,15 @@ jobs:
           if ($pendingOperations.Count -eq 0) { throw 'No pending operation records were found across the captured IIS requests.' }
           if ($apiCallRecords.Count -eq 0) { throw 'No native API-call records were found; cannot disambiguate stack reuse.' }
 
-          # Select the 225-entry heap-array operation as the target for the
+          # Select the 240-entry heap-array operation as the target for the
           # Return/GC boundary checks, but feed *all* operations and pBuffer ranges
           # to the TTD analyzer. Without later owners, reads after this target's
           # pool return cannot be distinguished from legitimate next-lease access.
           $targetPending = @($pendingOperations | Where-Object {
-            $_ -match 'chunks=225(?:\s|$)'
+            $_ -match 'chunks=240(?:\s|$)'
           } | Select-Object -First 1)
           if ($targetPending.Count -ne 1) {
-            throw "Expected one 225-descriptor heap target; found $($targetPending.Count)."
+            throw "Expected one 240-descriptor heap target; found $($targetPending.Count)."
           }
           $targetSequence = [int]([regex]::Match($targetPending[0], 'sequence=(\d+)').Groups[1].Value)
           $targetChunks = [int]([regex]::Match($targetPending[0], 'chunks=(\d+)').Groups[1].Value)

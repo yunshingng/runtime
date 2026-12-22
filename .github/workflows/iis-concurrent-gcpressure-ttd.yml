@@ -205,7 +205,7 @@ jobs:
             '-TargetFramework',$env:TARGET_FRAMEWORK,
             '-Port','8087',
             '-ClientSeconds','20',
-            '-EvidenceName','concurrent-gcpressure',
+            '-EvidenceName','concurrent-gcpressure'
           )
           $trace = Join-Path $env:RUNNER_TEMP 'iis-fiber-native-descriptor.run'
           $arguments += @('-TtdExecutablePath',$env:TTD_PATH,'-TtdTracePath',$trace)
@@ -283,15 +283,6 @@ jobs:
           name: iis-net11-concurrent-gcpressure-ttd-evidence
           path: |
             iis-async-chunk-lifetime/evidence/concurrent-gcpressure/**
-          if-no-files-found: warn
-          retention-days: 7
-          compression-level: 6
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: iis-direct-stack-poison-proof-evidence
-          path: |
-            iis-async-chunk-lifetime/evidence/direct-stack-poison-proof/**
           if-no-files-found: warn
           retention-days: 7
           compression-level: 6

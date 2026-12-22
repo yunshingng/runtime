@@ -206,7 +206,6 @@ jobs:
             '-Port','8087',
             '-ClientSeconds','20',
             '-EvidenceName','concurrent-gcpressure',
-            '-DirectStackTtdProbe'
           )
           $trace = Join-Path $env:RUNNER_TEMP 'iis-fiber-native-descriptor.run'
           $arguments += @('-TtdExecutablePath',$env:TTD_PATH,'-TtdTracePath',$trace)
@@ -252,11 +251,6 @@ jobs:
           })
           $multiOperationEvents = @($eventGroups | Where-Object {
             (@($_.Group | Select-Object -ExpandProperty sequence -Unique)).Count -gt 1
-          })
-          $alignedReads = @($nativeReads | Where-Object {
-            $offset = 0
-            if ($_ -match '^$') { return $false }
-            $false
           })
           $moduleCounts = @($postReturn | Group-Object module | Sort-Object Count -Descending | Select-Object -First 30 | ForEach-Object {
             [ordered]@{ module=$_.Name; count=$_.Count }

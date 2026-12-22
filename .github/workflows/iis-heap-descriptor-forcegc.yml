@@ -1,0 +1,422 @@
+name: IIS heap descriptor post-fixed forced-GC proof
+
+on:
+  push:
+    branches:
+      - research/iis-heap-descriptor-forcegc-20261223
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: iis-heap-descriptor-postfixed-forcegc-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  heap-descriptor-postfixed-forcegc:
+    name: 224-chunk production heap descriptor post-fixed probe
+    runs-on: windows-2022
+    timeout-minutes: 120
+    env:
+      RUNTIME_VERSION: '11.0.1'
+      SOURCE_REF: 'v11.0.1'
+      TARGET_FRAMEWORK: 'net11.0'
+
+    steps:
+      - name: Verify isolated elevated Windows runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:OS -ne 'Windows_NT') { throw 'Windows is required.' }
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+          if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            throw "Runner identity '$($identity.Name)' is not elevated."
+          }
+          $os = Get-CimInstance Win32_OperatingSystem
+          Write-Host "RUNNER=$env:RUNNER_NAME OS=$($os.Caption) BUILD=$($os.BuildNumber) IDENTITY=$($identity.Name)"
+
+      - name: Checkout isolated Fiber probe branch
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            iis-managed-only
+            iis-async-chunk-lifetime
+          sparse-checkout-cone-mode: true
+
+      - name: Clone exact ASP.NET Core release source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git config --global core.longpaths true
+          $source = Join-Path $env:RUNNER_TEMP 'aspnetcore-fiber-probe'
+          if (Test-Path $source) { Remove-Item -LiteralPath $source -Recurse -Force }
+          git -c core.longpaths=true clone --depth 1 --branch $env:SOURCE_REF https://github.com/dotnet/aspnetcore.git $source
+          if ($LASTEXITCODE -ne 0) { throw 'ASP.NET Core source clone failed.' }
+          "ASPNETCORE_SOURCE=$source" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          git -C $source rev-parse HEAD
+
+      - name: Set up exact .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.100'
+
+      - name: Enable IIS and install matching Hosting Bundle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Get-Command Install-WindowsFeature -ErrorAction SilentlyContinue) {
+            $features = @('Web-Server','Web-WebSockets','Web-Http-Logging','Web-Mgmt-Tools','Web-Scripting-Tools')
+            $missing = @(Get-WindowsFeature -Name $features | Where-Object { -not $_.Installed })
+            if ($missing.Count -gt 0) {
+              Install-WindowsFeature -Name $missing.Name -IncludeManagementTools | Out-File (Join-Path $env:RUNNER_TEMP 'iis-features.txt')
+            }
+          } elseif (Get-Command Enable-WindowsOptionalFeature -ErrorAction SilentlyContinue) {
+            foreach ($feature in @('IIS-WebServerRole','IIS-WebServer','IIS-CommonHttpFeatures','IIS-HttpErrors','IIS-HttpLogging','IIS-WebSockets','IIS-ManagementConsole','IIS-ManagementScriptingTools')) {
+              Enable-WindowsOptionalFeature -Online -FeatureName $feature -All -NoRestart | Out-Null
+            }
+          } else {
+            throw 'No IIS feature-management cmdlets are available.'
+          }
+
+          $runtime = $env:RUNTIME_VERSION
+          $inProcess = Join-Path $env:ProgramFiles "dotnet\shared\Microsoft.AspNetCore.App\$runtime"
+          $modules = @()
+          if (Test-Path -LiteralPath $inProcess) {
+            $modules = @(Get-ChildItem -LiteralPath $inProcess -Filter 'aspnetcorev2_inprocess.dll' -File -Recurse -ErrorAction SilentlyContinue)
+          }
+          $runtimePresent = [bool](@(& dotnet --list-runtimes 2>&1) | Select-String -SimpleMatch "Microsoft.AspNetCore.App $runtime ")
+          $programFilesX86 = [Environment]::GetFolderPath('ProgramFilesX86')
+          $ancmCandidates = @(
+            "$env:ProgramFiles\IIS\Asp.Net Core Module\V2\aspnetcorev2.dll",
+            "$programFilesX86\IIS\Asp.Net Core Module\V2\aspnetcorev2.dll"
+          ) | Where-Object { Test-Path -LiteralPath $_ }
+          if ($modules.Count -eq 0 -or -not $runtimePresent -or $ancmCandidates.Count -eq 0) {
+            $installer = Join-Path $env:RUNNER_TEMP "dotnet-hosting-$runtime-win.exe"
+            $uri = "https://builds.dotnet.microsoft.com/dotnet/aspnetcore/Runtime/$runtime/dotnet-hosting-$runtime-win.exe"
+            Invoke-WebRequest -Uri $uri -OutFile $installer -TimeoutSec 300
+            $signature = Get-AuthenticodeSignature -FilePath $installer
+            if ($signature.Status -ne 'Valid') { throw "Hosting Bundle signature invalid: $($signature.Status)" }
+            $proc = Start-Process -FilePath $installer -ArgumentList @('/install','/quiet','/norestart','OPT_NO_X86=1') -PassThru -Wait
+            if ($proc.ExitCode -notin @(0,3010)) { throw "Hosting Bundle installer failed: $($proc.ExitCode)" }
+            $reset = Start-Process -FilePath (Join-Path $env:WINDIR 'System32\iisreset.exe') -ArgumentList '/restart' -PassThru -Wait -NoNewWindow
+            if ($reset.ExitCode -ne 0) { throw 'iisreset failed after Hosting Bundle installation.' }
+          }
+          $modules = @(Get-ChildItem -LiteralPath $inProcess -Filter 'aspnetcorev2_inprocess.dll' -File -Recurse -ErrorAction SilentlyContinue)
+          if ($modules.Count -eq 0) { throw "Installed in-process ANCM for $runtime was not found under $inProcess." }
+          $preferred = @($modules | Where-Object { $_.FullName -match '\\runtimes\\win-x64\\native\\aspnetcorev2_inprocess\.dll$' })
+          if ($preferred.Count -eq 1) { $modulePath = $preferred[0].FullName }
+          elseif ($modules.Count -eq 1) { $modulePath = $modules[0].FullName }
+          else { throw 'Ambiguous in-process ANCM DLL selection.' }
+          $nativeHash = (Get-FileHash -LiteralPath $modulePath -Algorithm SHA256).Hash
+          "STOCK_ANCM_PATH=$modulePath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "STOCK_ANCM_SHA256=$nativeHash" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "STOCK_ANCM=$modulePath SHA256=$nativeHash"
+
+          # Fingerprint the actual IIS native engine on this OS image. The original
+          # positive sequence-21 trace came from Server 2022, so the replay must
+          # preserve the same iiscore build rather than silently compare 2025 binaries.
+          $iisCorePath = Join-Path $env:WINDIR 'System32\inetsrv\iiscore.dll'
+          if (-not (Test-Path -LiteralPath $iisCorePath)) { throw "iiscore.dll not found: $iisCorePath" }
+          $iisCoreFile = Get-Item -LiteralPath $iisCorePath
+          $iisCoreHash = (Get-FileHash -LiteralPath $iisCorePath -Algorithm SHA256).Hash
+          $iisCoreInfo = [ordered]@{
+            path = $iisCorePath
+            fileVersion = $iisCoreFile.VersionInfo.FileVersion
+            productVersion = $iisCoreFile.VersionInfo.ProductVersion
+            length = $iisCoreFile.Length
+            sha256 = $iisCoreHash
+            osCaption = (Get-CimInstance Win32_OperatingSystem).Caption
+            osBuild = (Get-CimInstance Win32_OperatingSystem).BuildNumber
+          }
+          $iisCoreInfo | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'iiscore-build.json') -Encoding UTF8
+          "IISCORE_SHA256=$iisCoreHash" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "IISCORE_BUILD=$($iisCoreInfo | ConvertTo-Json -Compress)"
+
+      - name: Build managed diagnostic IIS assembly
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & (Join-Path $env:GITHUB_WORKSPACE 'iis-managed-only\build-managed-only.ps1') -AspNetCoreRoot $env:ASPNETCORE_SOURCE -RuntimeVersion $env:RUNTIME_VERSION -TargetFramework $env:TARGET_FRAMEWORK
+
+      - name: Build native guard and Fiber stack-reclaim probes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $programFilesX86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
+          $vswhere = Join-Path $programFilesX86 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (-not (Test-Path -LiteralPath $vswhere)) { throw "vswhere.exe not found: $vswhere" }
+          $vsInstall = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsInstall) { throw 'Visual Studio installation with C++ tools was not found.' }
+          $vcvars = Join-Path $vsInstall 'VC\Auxiliary\Build\vcvars64.bat'
+          if (-not (Test-Path -LiteralPath $vcvars)) { throw "vcvars64.bat not found: $vcvars" }
+
+          $guardSource = Join-Path $env:GITHUB_WORKSPACE 'iis-managed-only\guard-probe.cpp'
+          $fiberSource = Join-Path $env:GITHUB_WORKSPACE 'iis-managed-only\fiber-probe.cpp'
+          $outDir = Join-Path $env:RUNNER_TEMP 'iis-fiber-probes'
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $guardDll = Join-Path $outDir 'IisGuardProbe.dll'
+          $fiberDll = Join-Path $outDir 'IisFiberProbe.dll'
+          $fiberHeaders = Join-Path $outDir 'fiber-headers.txt'
+          $command = 'call "' + $vcvars + '" && ' +
+            'cl.exe /nologo /LD /MT /EHsc /std:c++17 /O2 /W4 "' + $guardSource + '" /link /OUT:"' + $guardDll + '" && ' +
+            'cl.exe /nologo /LD /MT /EHsc /std:c++17 /O2 /W4 "' + $fiberSource + '" /link /OUT:"' + $fiberDll + '" && ' +
+            'dumpbin /headers "' + $fiberDll + '" > "' + $fiberHeaders + '"'
+          & $env:ComSpec /d /s /c $command
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $guardDll) -or -not (Test-Path $fiberDll)) {
+            throw "Native probe build failed with exit code $LASTEXITCODE."
+          }
+          if ((Get-Content -Raw $fiberHeaders) -notmatch '8664 machine \(x64\)') {
+            throw 'Native Fiber probe DLL is not x64.'
+          }
+          $guardHash = (Get-FileHash -LiteralPath $guardDll -Algorithm SHA256).Hash
+          $fiberHash = (Get-FileHash -LiteralPath $fiberDll -Algorithm SHA256).Hash
+          "IIS_GUARD_PROBE_DLL=$guardDll" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "IIS_GUARD_PROBE_SHA256=$guardHash" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "IIS_FIBER_PROBE_DLL=$fiberDll" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "IIS_FIBER_PROBE_SHA256=$fiberHash" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "IIS_GUARD_PROBE=$guardDll SHA256=$guardHash"
+          Write-Host "IIS_FIBER_PROBE=$fiberDll SHA256=$fiberHash"
+
+      - name: Install Microsoft TTD recorder
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ttdRoot = Join-Path $env:RUNNER_TEMP 'ttd-fiber-probe'
+          $ttdTemp = Join-Path $ttdRoot 'TempTtd'
+          New-Item -ItemType Directory -Force -Path $ttdRoot,$ttdTemp | Out-Null
+          Invoke-WebRequest 'https://aka.ms/ttd/download' -OutFile (Join-Path $ttdTemp 'ttd.appinstaller')
+          $appInstaller = [xml](Get-Content -Raw (Join-Path $ttdTemp 'ttd.appinstaller'))
+          $bundleUri = [string]$appInstaller.AppInstaller.MainBundle.Uri
+          if (-not $bundleUri) { throw 'Could not resolve TTD bundle URI.' }
+          Invoke-WebRequest $bundleUri -OutFile (Join-Path $ttdTemp 'ttd.zip')
+          Expand-Archive -LiteralPath (Join-Path $ttdTemp 'ttd.zip') -DestinationPath (Join-Path $ttdTemp 'bundle') -Force
+          $msix = Join-Path $ttdTemp 'bundle\TTD-x64.msix'
+          if (-not (Test-Path -LiteralPath $msix)) { throw 'TTD x64 MSIX missing.' }
+          $msixZip = Join-Path $ttdTemp 'TTD-x64.zip'
+          Copy-Item -LiteralPath $msix -Destination $msixZip
+          Expand-Archive -LiteralPath $msixZip -DestinationPath $ttdRoot -Force
+          $ttdExe = Get-ChildItem -LiteralPath $ttdRoot -Filter 'TTD.exe' -File -Recurse | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $ttdExe) { throw 'TTD.exe was not found.' }
+          $eulaTrace = Join-Path $ttdTemp 'eula.run'
+          $eulaOut = Join-Path $ttdTemp 'eula.out.txt'
+          $eulaErr = Join-Path $ttdTemp 'eula.err.txt'
+          $proc = Start-Process -FilePath $ttdExe -ArgumentList @('-accepteula','-noUI','-out',$eulaTrace,'-launch',$env:ComSpec,'/c','exit') -PassThru -Wait -WindowStyle Hidden -RedirectStandardOutput $eulaOut -RedirectStandardError $eulaErr
+          if ($proc.ExitCode -ne 0 -or -not (Test-Path $eulaTrace)) {
+            throw "TTD EULA acceptance failed: $($proc.ExitCode) $(Get-Content $eulaErr -Raw -ErrorAction SilentlyContinue)"
+          }
+          Remove-Item -LiteralPath $eulaTrace -Force
+          "TTD_PATH=$ttdExe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "TTD_RECORDER=$ttdExe"
+
+      - name: Run IIS production heap descriptor post-fixed probe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $script = Join-Path $env:GITHUB_WORKSPACE 'iis-async-chunk-lifetime\scripts\run-windows-iis.ps1'
+          $windowsPowerShell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+          $arguments = @(
+            '-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-File',$script,
+            '-LabRoot',(Join-Path $env:GITHUB_WORKSPACE 'iis-async-chunk-lifetime'),
+            '-AspNetCoreRoot',$env:ASPNETCORE_SOURCE,
+            '-RuntimeVersion',$env:RUNTIME_VERSION,
+            '-TargetFramework',$env:TARGET_FRAMEWORK,
+            '-Port','8087',
+            '-ClientSeconds','20',
+            '-DirectHeapTtdProbe',
+            '-EvidenceName','heap-descriptor-forcegc'
+          )
+          $trace = Join-Path $env:RUNNER_TEMP 'iis-heap-descriptor-forcegc.run'
+          $arguments += @('-TtdExecutablePath',$env:TTD_PATH,'-TtdTracePath',$trace)
+          & $windowsPowerShell @arguments
+          if ($LASTEXITCODE -ne 0) { throw "Fiber stale-descriptor validation failed with exit code $LASTEXITCODE." }
+
+      - name: Upload raw trace and probe evidence before replay
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: iis-net11-server2022-heap-descriptor-forcegc-raw
+          path: |
+            iis-async-chunk-lifetime/evidence/heap-descriptor-forcegc/**
+          if-no-files-found: warn
+          retention-days: 7
+          compression-level: 0
+
+      - name: Replay production heap descriptors through fixed-scope exit and forced compacting GC
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $lab = Join-Path $env:GITHUB_WORKSPACE 'iis-async-chunk-lifetime'
+          $evidence = Join-Path $lab 'evidence\heap-descriptor-forcegc'
+          $trace = Join-Path $evidence 'iis-worker.ttd.run'
+          if (-not (Test-Path -LiteralPath $trace)) { throw 'TTD trace is absent; the concurrent-condition run is inconclusive.' }
+
+          $captured = @(Get-ChildItem -LiteralPath $evidence -Filter 'captured-stdout*.log' -File -ErrorAction SilentlyContinue)
+          if ($captured.Count -eq 0) { $captured = @(Get-ChildItem -LiteralPath $evidence -Filter 'stdout*.log' -File -ErrorAction SilentlyContinue) }
+          if ($captured.Count -eq 0) { $captured = @(Get-ChildItem -LiteralPath $evidence -Filter 'failure-stdout*.log' -File -ErrorAction SilentlyContinue) }
+          if ($captured.Count -eq 0) { throw 'No IIS stdout or failure stdout logs were captured.' }
+
+          $pending = @()
+          foreach ($file in $captured) {
+            $pending += @(Get-Content -LiteralPath $file.FullName | Where-Object {
+              $_ -match 'IIS-NATIVE-PENDING-TRACE event=PENDING ' -or
+              $_ -match 'IIS-NATIVE-API-CALL event=CALL ' -or
+              $_ -match 'IIS-NATIVE-PBUFFER-RANGE '
+            })
+          }
+          $pending = @($pending | Sort-Object -Unique)
+          $pendingOperations = @($pending | Where-Object { $_ -match 'IIS-NATIVE-PENDING-TRACE event=PENDING ' })
+          $apiCallRecords = @($pending | Where-Object { $_ -match 'IIS-NATIVE-API-CALL event=CALL ' })
+          if ($pendingOperations.Count -eq 0) { throw 'No pending operation records were found across the captured IIS requests.' }
+          if ($apiCallRecords.Count -eq 0) { throw 'No native API-call records were found; cannot disambiguate stack reuse.' }
+
+          # The direct production probe intentionally produces one 224-entry heap descriptor
+          # array using the production fixed(array) branch. Replay only that target range, while retaining every API-call
+          # marker from the same focused run so overlapping WriteEntityChunks calls remain
+          # visible and can be correlated with native reads.
+          $targetPending = @($pendingOperations | Where-Object {
+            $_ -match 'chunks=224(?:\s|$)'
+          } | Select-Object -First 1)
+          if ($targetPending.Count -ne 1) {
+            throw "Expected one 224-descriptor production heap target; found $($targetPending.Count)."
+          }
+          $pendingOperations = $targetPending
+          $targetSequence = [int]([regex]::Match($pendingOperations[0], 'sequence=(\d+)').Groups[1].Value)
+          $targetChunks = [int]([regex]::Match($pendingOperations[0], 'chunks=(\d+)').Groups[1].Value)
+          $pBufferRecords = @($pending | Where-Object { $_ -match "IIS-NATIVE-PBUFFER-RANGE sequence=$targetSequence(?:\s|$)" })
+          if ($pBufferRecords.Count -ne $targetChunks) {
+            throw "Expected $targetChunks pBuffer ranges for sequence $targetSequence; found $($pBufferRecords.Count)."
+          }
+          $pending = @($pendingOperations + $apiCallRecords + $pBufferRecords) | Sort-Object -Unique
+          Write-Host "TARGETED_HEAP_DESCRIPTOR_TTD_PENDING=$($pendingOperations[0]) API_CALL_RECORDS=$($apiCallRecords.Count)"
+
+          $pendingPath = Join-Path $evidence 'all-pending-operations.log'
+          Set-Content -LiteralPath $pendingPath -Value $pending -Encoding UTF8
+          $analysis = Join-Path $evidence 'all-pending-ttd-analysis'
+          & (Join-Path $lab 'scripts\run-ttd-replay-analysis.ps1') -LabRoot $lab -TracePath $trace -NativeLogPath $pendingPath -OutputDirectory $analysis
+          if ($LASTEXITCODE -ne 0) { throw "All-pending TTD replay failed: $LASTEXITCODE" }
+
+          $csv = Join-Path $analysis 'descriptor-accesses.csv'
+          $rows = @(Import-Csv -LiteralPath $csv)
+          $postReturn = @($rows | Where-Object { $_.phase -in @('AFTER_RETURN_BEFORE_POST_GC','AFTER_POST_GC_BEFORE_CALLBACK') })
+          $nativePattern = '(?i)(aspnetcorev2_inprocess|aspnetcorev2|iiscore|w3core|httpapi|webengine|webengine4)\.dll'
+          $nativeReads = @($postReturn | Where-Object { $_.access -eq 'READ' -and $_.module -match $nativePattern })
+          $nativeWrites = @($postReturn | Where-Object { $_.access -in @('WRITE','OVERWRITE') -and $_.module -match $nativePattern })
+
+          $eventGroups = @($nativeReads | Group-Object {
+            $_.access_sequence + ':' + $_.access_step + ':' + $_.address + ':' + $_.size + ':' + $_.access + ':' + $_.pc + ':' + $_.thread_id
+          })
+          $multiOperationEvents = @($eventGroups | Where-Object {
+            (@($_.Group | Select-Object -ExpandProperty sequence -Unique)).Count -gt 1
+          })
+          $uniqueNativeReads = @($eventGroups | ForEach-Object { $_.Group | Select-Object -First 1 })
+          $readsInsideAnyActiveApiCall = @($uniqueNativeReads | Where-Object { [int]$_.active_api_call_count -gt 0 })
+          $readsOutsideAllApiCalls = @($uniqueNativeReads | Where-Object { [int]$_.active_api_call_count -eq 0 })
+          $readsInsideDifferentSequenceApiCall = @($uniqueNativeReads | Where-Object {
+            $pendingSequence = [string]$_.sequence
+            $activeSequences = @(([string]$_.active_api_call_sequences -split ';') | Where-Object { $_ -ne '' })
+            @($activeSequences | Where-Object { $_ -ne $pendingSequence }).Count -gt 0
+          })
+          $apiCallsPath = Join-Path $analysis 'api-calls.csv'
+          if (-not (Test-Path -LiteralPath $apiCallsPath)) { throw 'TTD analyzer did not emit api-calls.csv.' }
+          $apiCalls = @(Import-Csv -LiteralPath $apiCallsPath)
+          $pairedApiCalls = @($apiCalls | Where-Object { $_.has_interval -eq 'true' })
+          $apiCallPairs = $pairedApiCalls.Count
+          $firstPairedSequence = if ($apiCallPairs -gt 0) {
+            [int](($pairedApiCalls | ForEach-Object { [int]$_.sequence } | Measure-Object -Minimum).Minimum)
+          } else { [int]::MaxValue }
+          # The IIS health endpoint executes before TTD attaches. Its entry/exit
+          # marker writes therefore cannot be present in the trace. Accept only a
+          # contiguous unpaired prefix; any unpaired call after the first in-trace
+          # pair means we failed to bracket a call that could overlap a watched read.
+          $preRecordingUnpairedCalls = @($apiCalls | Where-Object {
+            $_.has_interval -ne 'true' -and [int]$_.sequence -lt $firstPairedSequence
+          })
+          $unpairedInTraceCalls = @($apiCalls | Where-Object {
+            $_.has_interval -ne 'true' -and [int]$_.sequence -ge $firstPairedSequence
+          })
+          $moduleCounts = @($postReturn | Group-Object module | Sort-Object Count -Descending | Select-Object -First 30 | ForEach-Object {
+            [ordered]@{ module=$_.Name; count=$_.Count }
+          })
+
+          $outcome = if ($apiCallPairs -eq 0 -or $unpairedInTraceCalls.Count -gt 0) {
+            'INCOMPLETE_IN_TRACE_API_CALL_WINDOWS'
+          } elseif ($readsOutsideAllApiCalls.Count -gt 0) {
+            'NATIVE_READ_OUTSIDE_ALL_WRITECHUNKS_CALLS_CANDIDATE'
+          } elseif ($readsInsideDifferentSequenceApiCall.Count -gt 0) {
+            'NATIVE_READ_EXPLAINED_BY_OTHER_ACTIVE_WRITECHUNKS_CALL'
+          } elseif ($nativeReads.Count -gt 0) {
+            'NATIVE_READS_INSIDE_ACTIVE_WRITECHUNKS_CALLS'
+          } elseif ($nativeWrites.Count -gt 0) {
+            'NATIVE_WRITES_REQUIRE_OPERATION_ATTRIBUTION_REVIEW'
+          } else {
+            'NO_IIS_NATIVE_DESCRIPTOR_ACCESS_OBSERVED'
+          }
+
+          $summary = [ordered]@{
+            outcome = $outcome
+            pendingOperationCount = $pendingOperations.Count
+            nativeApiCallRecords = $apiCalls.Count
+            nativeApiCallMarkerPairs = $apiCallPairs
+            firstInTraceApiCallSequence = $(if ($apiCallPairs -gt 0) { $firstPairedSequence } else { $null })
+            preRecordingUnpairedApiCalls = $preRecordingUnpairedCalls.Count
+            unpairedApiCallsInsideRecordedTrace = $unpairedInTraceCalls.Count
+            stackPendingOperationCount = @($pendingOperations | Where-Object { [int]([regex]::Match($_,'chunks=(\d+)').Groups[1].Value) -lt 128 }).Count
+            heapPendingOperationCount = @($pendingOperations | Where-Object { [int]([regex]::Match($_,'chunks=(\d+)').Groups[1].Value) -ge 128 }).Count
+            markerPairs = ((Get-Content -Raw (Join-Path $analysis 'ttd-replay-stdout.txt') | Select-String -Pattern 'markerPairs=(\d+)' -AllMatches).Matches | ForEach-Object { [int]$_.Groups[1].Value } | Select-Object -First 1)
+            descriptorAccessRows = $rows.Count
+            postReturnAccessRows = $postReturn.Count
+            nativeReads = $nativeReads.Count
+            uniqueNativeReadEvents = $uniqueNativeReads.Count
+            nativeWrites = $nativeWrites.Count
+            uniqueNativeReadsInsideActiveApiCall = $readsInsideAnyActiveApiCall.Count
+            uniqueNativeReadsOutsideAllApiCalls = $readsOutsideAllApiCalls.Count
+            uniqueNativeReadsInsideDifferentSequenceApiCall = $readsInsideDifferentSequenceApiCall.Count
+            nativeReadEventsMappedToMultiplePendingOperations = $multiOperationEvents.Count
+            nativeReadSamples = @($uniqueNativeReads | Select-Object -First 100)
+            apiCallSamples = @($apiCalls | Select-Object -First 100)
+            moduleCounts = $moduleCounts
+            csv = 'all-pending-ttd-analysis\descriptor-accesses.csv'
+            apiCallsCsv = 'all-pending-ttd-analysis\api-calls.csv'
+          }
+          $summaryPath = Join-Path $evidence 'all-pending-attribution-summary.json'
+          $summary | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $summaryPath -Encoding UTF8
+          Write-Host "ALL_PENDING_ATTRIBUTION=$($summary.outcome) READS=$($nativeReads.Count) UNIQUE=$($uniqueNativeReads.Count) OUTSIDE_API=$($readsOutsideAllApiCalls.Count) OTHER_CALL=$($readsInsideDifferentSequenceApiCall.Count) API_PAIRS=$apiCallPairs/$($apiCalls.Count) PRE_RECORDING_UNPAIRED=$($preRecordingUnpairedCalls.Count) IN_TRACE_UNPAIRED=$($unpairedInTraceCalls.Count) PENDING=$($pendingOperations.Count)"
+          Get-Content -Raw $summaryPath
+
+          $pbufferCsv = Join-Path $analysis 'pbuffer-accesses.csv'
+          if (-not (Test-Path -LiteralPath $pbufferCsv)) { throw 'TTD analyzer did not emit pbuffer-accesses.csv.' }
+          $pbufferRows = @(Import-Csv -LiteralPath $pbufferCsv)
+          $nativePattern = '(?i)(aspnetcorev2_inprocess|aspnetcorev2|iiscore|w3core|httpapi|webengine|webengine4)\.dll'
+          $postReleaseNativeReads = @($pbufferRows | Where-Object {
+            $_.access -eq 'READ' -and $_.module -match $nativePattern -and
+            $_.phase -in @('AFTER_RELEASE_BEFORE_GC_COMPLETE','AFTER_GC_BEFORE_COMPLETION_EXIT','AFTER_COMPLETION_EXIT')
+          })
+          $postGcNativeReads = @($pbufferRows | Where-Object {
+            $_.access -eq 'READ' -and $_.module -match $nativePattern -and
+            $_.phase -in @('AFTER_GC_BEFORE_COMPLETION_EXIT','AFTER_COMPLETION_EXIT')
+          })
+          $pbufferText = Get-Content -Raw (Join-Path $analysis 'ttd-replay-stdout.txt')
+          $pbufferSummary = [regex]::Match($pbufferText, 'TTD_PBUFFER_COMPLETE[^\r\n]+')
+          if (-not $pbufferSummary.Success) { throw 'TTD analyzer did not emit TTD_PBUFFER_COMPLETE.' }
+          Write-Host "PBUFFER_ATTRIBUTION=COMPLETE TARGET_SEQUENCE=$targetSequence RANGES=$($pBufferRecords.Count) ACCESS_ROWS=$($pbufferRows.Count) NATIVE_READS_AFTER_RELEASE=$($postReleaseNativeReads.Count) NATIVE_READS_AFTER_GC=$($postGcNativeReads.Count)"
+          Write-Host $pbufferSummary.Value
+          if ($postReleaseNativeReads.Count -gt 0) {
+            Write-Warning 'NATIVE_PBUFFER_READ_AFTER_RELEASE_CANDIDATE: inspect pbuffer-accesses.csv, PC/registers and old/new relocation evidence.'
+          }
+          $moveLogs = @($captured | ForEach-Object { Get-Content -LiteralPath $_.FullName } | Where-Object { $_ -match "IIS-PBUFFER-GC-RELOCATION sequence=$targetSequence " })
+          Write-Host "PBUFFER_GC_RELOCATION_RECORDS=$($moveLogs.Count) MOVED=$(@($moveLogs | Where-Object { $_ -match 'moved=true' }).Count)"
+
+      - name: Upload concurrent GC-pressure attribution evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: iis-net11-heap-descriptor-forcegc-evidence
+          path: |
+            iis-async-chunk-lifetime/evidence/heap-descriptor-forcegc/**
+          if-no-files-found: warn
+          retention-days: 7
+          compression-level: 6

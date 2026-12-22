@@ -250,7 +250,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $lab = Join-Path $env:GITHUB_WORKSPACE 'iis-async-chunk-lifetime'
-          $evidence = Join-Path $lab 'evidence\concurrent-gcpressure'
+          $evidence = Join-Path $lab 'evidence\poolreturn'
           $trace = Join-Path $evidence 'iis-worker.ttd.run'
           if (-not (Test-Path -LiteralPath $trace)) { throw 'TTD trace is absent; the concurrent-condition run is inconclusive.' }
 

@@ -2111,11 +2111,11 @@ $dequeueAnchor = @'
 $dequeueAnchor = & $normalize $dequeueAnchor
 $dequeueReplacement = @'
             // block successfully taken from the stack - return it
-            using (var rentHandle = block.Memory.Pin())
+            using (var reusedBlockPin = block.Memory.Pin())
             {
                 Console.Error.WriteLine(
                     "IIS-PBUFFER-MEMORY-POOL-RENT address=0x" +
-                    unchecked((ulong)(nuint)rentHandle.Pointer).ToString("X", System.Globalization.CultureInfo.InvariantCulture) +
+                    unchecked((ulong)(nuint)reusedBlockPin.Pointer).ToString("X", System.Globalization.CultureInfo.InvariantCulture) +
                     " length=" + block.Memory.Length.ToString(System.Globalization.CultureInfo.InvariantCulture));
             }
             return block;
@@ -2127,11 +2127,11 @@ $pool = $pool.Replace($dequeueAnchor.TrimEnd(),$dequeueReplacement.TrimEnd())
 $allocateAnchor = '        return new MemoryPoolBlock(this, BlockSize);'
 $allocateReplacement = @'
         var allocatedBlock = new MemoryPoolBlock(this, BlockSize);
-        using (var rentHandle = allocatedBlock.Memory.Pin())
+        using (var newBlockPin = allocatedBlock.Memory.Pin())
         {
             Console.Error.WriteLine(
                 "IIS-PBUFFER-MEMORY-POOL-RENT address=0x" +
-                unchecked((ulong)(nuint)rentHandle.Pointer).ToString("X", System.Globalization.CultureInfo.InvariantCulture) +
+                unchecked((ulong)(nuint)newBlockPin.Pointer).ToString("X", System.Globalization.CultureInfo.InvariantCulture) +
                 " length=" + allocatedBlock.Memory.Length.ToString(System.Globalization.CultureInfo.InvariantCulture));
         }
         return allocatedBlock;

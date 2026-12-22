@@ -456,6 +456,11 @@ if ($FiberStaleDescriptorProbe) {
         }
         $integrityOutput = if (Test-Path $out) { Get-Content -Raw $out } else { '' }
         $integrityError = if (Test-Path $err) { Get-Content -Raw $err } else { '' }
+        foreach ($markerLine in @($integrityOutput -split '\r?\n' | Where-Object {
+            $_ -match '^(RESULT=|DESCRIPTOR_STRUCTURE_POISON_EFFECT=|DESCRIPTOR_POISON_EFFECT=|bytes=|receivedBytes=)'
+        })) {
+            Write-Host "RESPONSE_MARKER[$Name] $markerLine"
+        }
         "processExitCode=$($client.ExitCode); resultMarker=$([bool]($integrityOutput -match '(?m)^RESULT=PASS\b'))" |
             Set-Content (Join-Path $evidenceRoot "$Name-integrity-exit.txt")
         if ($integrityOutput -notmatch '(?m)^RESULT=PASS\b' -or $integrityOutput -match '(?m)^RESULT=FAIL') {
@@ -655,7 +660,7 @@ if ($FiberStaleDescriptorProbe) {
         # Establish a clean response baseline against the stock ANCM before poisoning.
         $stage = 'run-stack-baseline'
         Say "STAGE=$stage"
-        Run-IntegrityCase 'ttd-stack-baseline-112-chunks' '/stream-segments?segments=19&segmentSize=458752' 'segments' 1 65536 128 19 458752
+        Run-IntegrityCase 'ttd-stack-baseline-batched-112-chunks' '/stream-segments?segments=21&segmentSize=458752&batchSegments=7' 'segments' 1 65536 128 21 458752
         # Clear only expired stack descriptor bytes after InvokeOperation has returned.
         $postReturnStackPoisonMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors'
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $postReturnStackPoisonMarkerPath) | Out-Null
@@ -666,7 +671,7 @@ if ($FiberStaleDescriptorProbe) {
         try {
             $stage = 'run-post-return-stack-poison-112-chunks'
             Say "STAGE=$stage"
-            Run-IntegrityCase 'ttd-stack-post-return-descriptor-poison-112-chunks' '/stream-segments?segments=19&segmentSize=458752' 'structure-poison-segments' 1 65536 128 19 458752
+            Run-IntegrityCase 'ttd-stack-post-return-descriptor-poison-batched-112-chunks' '/stream-segments?segments=21&segmentSize=458752&batchSegments=7' 'structure-poison-segments' 1 65536 128 21 458752
         } finally {
             Remove-Item $postReturnStackPoisonMarkerPath -Force -ErrorAction SilentlyContinue
         }

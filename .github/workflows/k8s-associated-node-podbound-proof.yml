@@ -41,7 +41,8 @@ jobs:
           mkdir -p evidence
           git -C kubernetes rev-parse HEAD | tee evidence/kube-apiserver-build-revision.txt
           grep -qx f0de8c7d4fd3828b6e23c24355b063f863eb4c52 evidence/kube-apiserver-build-revision.txt
-          test -x evidence/kube-apiserver
+          test -f evidence/kube-apiserver
+          chmod +x evidence/kube-apiserver
 
       - name: Install kind and kubectl
         shell: bash

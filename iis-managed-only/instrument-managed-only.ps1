@@ -2087,7 +2087,7 @@ $disposeReplacement = @'
         Pool.Return(this);
         Console.Error.WriteLine(
             "IIS-PBUFFER-MEMORY-POOL-RETURN address=0x" +
-            unchecked((ulong)address).ToString("X") +
+            unchecked((ulong)address).ToString("X", System.Globalization.CultureInfo.InvariantCulture) +
             " length=" + length.ToString(System.Globalization.CultureInfo.InvariantCulture));
     }
 '@

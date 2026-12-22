@@ -1,0 +1,356 @@
+name: Kubernetes associated-node Pod-bound TokenRequest proof
+
+on:
+  push:
+    branches:
+      - research/k8s-associated-node-podbound-proof-20261222
+
+permissions:
+  contents: read
+
+jobs:
+  reproduce:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout test harness
+        uses: actions/checkout@v4
+
+      - name: Checkout exact Kubernetes PR head
+        uses: actions/checkout@v4
+        with:
+          repository: kubernetes/kubernetes
+          ref: f0de8c7d4fd3828b6e23c24355b063f863eb4c52
+          path: kubernetes
+          fetch-depth: 1
+
+      - name: Set up Go from Kubernetes go.mod
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: kubernetes/go.mod
+          cache: false
+
+      - name: Record source revision and build kube-apiserver
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p evidence
+          git -C kubernetes rev-parse HEAD | tee evidence/kube-apiserver-build-revision.txt
+          go version | tee evidence/go-version.txt
+          cd kubernetes
+          make WHAT=cmd/kube-apiserver KUBE_BUILD_PLATFORMS=linux/amd64
+          test -x _output/local/bin/linux/amd64/kube-apiserver
+          cp _output/local/bin/linux/amd64/kube-apiserver ../evidence/kube-apiserver
+
+      - name: Install kind and kubectl
+        shell: bash
+        run: |
+          set -euxo pipefail
+          curl -fsSLo /usr/local/bin/kind https://kind.sigs.k8s.io/dl/v0.30.0/kind-linux-amd64
+          chmod +x /usr/local/bin/kind
+          curl -fsSLo /usr/local/bin/kubectl https://dl.k8s.io/release/v1.37.0/bin/linux/amd64/kubectl
+          chmod +x /usr/local/bin/kubectl
+          kind version
+          kubectl version --client -o yaml
+
+      - name: Build a kind node image with the PR-head API server
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cat > evidence/Dockerfile <<'DOCKER'
+          FROM kindest/node:v1.37.0
+          COPY kube-apiserver /usr/local/bin/kube-apiserver
+          DOCKER
+          docker build -t kindest/node:k8s-pr144936 -f evidence/Dockerfile evidence
+
+      - name: Create two-node cluster using the PR-head API server
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cat > evidence/kind.yaml <<'YAML'
+          kind: Cluster
+          apiVersion: kind.x-k8s.io/v1alpha4
+          nodes:
+          - role: control-plane
+          - role: worker
+          kubeadmConfigPatches:
+          - |
+            kind: ClusterConfiguration
+            apiServer:
+              extraArgs:
+                authorization-mode: Node,RBAC
+                feature-gates: ConstrainedImpersonation=true
+          YAML
+          kind create cluster --name assoc-node --image kindest/node:k8s-pr144936 --config evidence/kind.yaml --wait 5m
+          kubectl taint nodes --all node-role.kubernetes.io/control-plane-
+          kind get kubeconfig --name assoc-node > evidence/admin.kubeconfig
+          kubectl --kubeconfig evidence/admin.kubeconfig version -o yaml | tee evidence/kubectl-version.yaml
+          kubectl --kubeconfig evidence/admin.kubeconfig get nodes -o wide | tee evidence/nodes.txt
+          docker exec assoc-node-control-plane /usr/local/bin/kube-apiserver --version | tee evidence/kube-apiserver-version.txt
+          docker cp assoc-node-control-plane:/etc/kubernetes/pki/ca.crt evidence/cluster-ca.crt
+          docker cp assoc-node-control-plane:/etc/kubernetes/pki/ca.key evidence/cluster-ca.key
+
+      - name: Create an ordinary authenticated user with no Pod or Secret read RBAC
+        shell: bash
+        run: |
+          set -euxo pipefail
+          openssl genrsa -out evidence/attacker.key 2048
+          openssl req -new -key evidence/attacker.key -subj "/CN=test-attacker" -out evidence/attacker.csr
+          openssl x509 -req -in evidence/attacker.csr -CA evidence/cluster-ca.crt -CAkey evidence/cluster-ca.key -CAcreateserial -out evidence/attacker.crt -days 1 -sha256
+          chmod 600 evidence/attacker.key evidence/cluster-ca.key
+          echo "ATTACKER_USERNAME=test-attacker" >> "$GITHUB_ENV"
+
+      - name: Run positive and negative authorization tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence/results
+          SERVER="$(kubectl --kubeconfig evidence/admin.kubeconfig config view --minify -o jsonpath='{.clusters[0].cluster.server}')"
+          CA="evidence/cluster-ca.crt"
+          ATTACKER_CERT="evidence/attacker.crt"
+          ATTACKER_KEY="evidence/attacker.key"
+          NS=assoc-node-poc
+          NODE_A=assoc-node-control-plane
+          NODE_B=assoc-node-worker
+          API="$SERVER/api/v1/namespaces/$NS"
+          admin() { kubectl --kubeconfig evidence/admin.kubeconfig "$@"; }
+          caller() { curl --silent --show-error --cacert "$CA" --cert "$ATTACKER_CERT" --key "$ATTACKER_KEY" "$@"; }
+          check_code() {
+            local expected="$1" actual="$2" label="$3" file="$4"
+            echo "$label HTTP $actual" | tee -a evidence/results/summary.txt
+            if [[ "$actual" != "$expected" ]]; then
+              echo "Expected HTTP $expected for $label; response follows:" >&2
+              cat "$file" >&2
+              exit 1
+            fi
+          }
+          admin apply -f - <<YAML
+          apiVersion: v1
+          kind: Namespace
+          metadata:
+            name: $NS
+          ---
+          apiVersion: v1
+          kind: ServiceAccount
+          metadata:
+            name: node-agent
+            namespace: $NS
+          ---
+          apiVersion: v1
+          kind: ServiceAccount
+          metadata:
+            name: other-agent
+            namespace: $NS
+          ---
+          apiVersion: v1
+          kind: Secret
+          metadata:
+            name: node-a-secret
+            namespace: $NS
+          type: Opaque
+          stringData:
+            proof: node-a-secret-only
+          ---
+          apiVersion: v1
+          kind: Secret
+          metadata:
+            name: node-b-secret
+            namespace: $NS
+          type: Opaque
+          stringData:
+            proof: node-b-secret-only
+          ---
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: agent-on-a
+            namespace: $NS
+          spec:
+            nodeName: $NODE_A
+            serviceAccountName: node-agent
+            restartPolicy: Never
+            containers:
+            - name: pause
+              image: registry.k8s.io/pause:3.10
+              volumeMounts:
+              - name: proof-secret
+                mountPath: /proof
+                readOnly: true
+            volumes:
+            - name: proof-secret
+              secret:
+                secretName: node-a-secret
+          ---
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: agent-on-b
+            namespace: $NS
+          spec:
+            nodeName: $NODE_B
+            serviceAccountName: node-agent
+            restartPolicy: Never
+            containers:
+            - name: pause
+              image: registry.k8s.io/pause:3.10
+              volumeMounts:
+              - name: proof-secret
+                mountPath: /proof
+                readOnly: true
+            volumes:
+            - name: proof-secret
+              secret:
+                secretName: node-b-secret
+          ---
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: other-sa-on-b
+            namespace: $NS
+          spec:
+            nodeName: $NODE_B
+            serviceAccountName: other-agent
+            restartPolicy: Never
+            containers:
+            - name: pause
+              image: registry.k8s.io/pause:3.10
+          ---
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: Role
+          metadata:
+            name: attacker-token-only
+            namespace: $NS
+          rules:
+          - apiGroups: [""]
+            resources: ["serviceaccounts/token"]
+            resourceNames: ["node-agent"]
+            verbs: ["create"]
+          ---
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: RoleBinding
+          metadata:
+            name: attacker-token-only
+            namespace: $NS
+          subjects:
+          - kind: User
+            name: test-attacker
+            apiGroup: rbac.authorization.k8s.io
+          roleRef:
+            apiGroup: rbac.authorization.k8s.io
+            kind: Role
+            name: attacker-token-only
+          ---
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: ClusterRole
+          metadata:
+            name: assoc-node-poc-identity
+          rules:
+          - apiGroups: ["authentication.k8s.io"]
+            resources: ["nodes"]
+            verbs: ["impersonate:associated-node"]
+          ---
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: ClusterRoleBinding
+          metadata:
+            name: assoc-node-poc-identity
+          subjects:
+          - kind: ServiceAccount
+            name: node-agent
+            namespace: $NS
+          roleRef:
+            apiGroup: rbac.authorization.k8s.io
+            kind: ClusterRole
+            name: assoc-node-poc-identity
+          ---
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: ClusterRole
+          metadata:
+            name: assoc-node-poc-secret-read
+          rules:
+          - apiGroups: [""]
+            resources: ["secrets"]
+            verbs: ["impersonate-on:associated-node:get"]
+          ---
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: ClusterRoleBinding
+          metadata:
+            name: assoc-node-poc-secret-read
+          subjects:
+          - kind: ServiceAccount
+            name: node-agent
+            namespace: $NS
+          roleRef:
+            apiGroup: rbac.authorization.k8s.io
+            kind: ClusterRole
+            name: assoc-node-poc-secret-read
+          YAML
+          admin wait --for=condition=Ready pod/agent-on-a pod/agent-on-b pod/other-sa-on-b -n "$NS" --timeout=180s
+          sleep 10
+          STATUS="$(caller -X GET -o evidence/results/direct-pod-get.json -w '%{http_code}' "$API/pods/agent-on-b")"
+          check_code 403 "$STATUS" direct-pod-get evidence/results/direct-pod-get.json
+          STATUS="$(caller -X GET -o evidence/results/direct-secret-get.json -w '%{http_code}' "$API/secrets/node-b-secret")"
+          check_code 403 "$STATUS" direct-secret-get evidence/results/direct-secret-get.json
+
+          token_request() {
+            local kind="$1" name="$2" file="$3"
+            cat > "evidence/results/request-$file.json" <<JSON
+          {"apiVersion":"authentication.k8s.io/v1","kind":"TokenRequest","spec":{"expirationSeconds":600,"boundObjectRef":{"apiVersion":"v1","kind":"$kind","name":"$name"}}}
+          JSON
+            local code
+            code="$(caller -X POST -H 'Content-Type: application/json' --data-binary "@evidence/results/request-$file.json" -o "evidence/results/token-$file.json" -w '%{http_code}' "$API/serviceaccounts/node-agent/token")"
+            check_code 201 "$code" "TokenRequest-$file" "evidence/results/token-$file.json"
+            jq -er '.status.token' "evidence/results/token-$file.json"
+          }
+          node_get() {
+            local token="$1" node="$2" secret="$3" out="$4"
+            curl --silent --show-error --cacert "$CA" -H "Authorization: Bearer $token" -H "Impersonate-User: system:node:$node" -o "$out" -w '%{http_code}' "$API/secrets/$secret"
+          }
+
+          TOKEN_B="$(token_request Pod agent-on-b pod-b)"
+          STATUS="$(node_get "$TOKEN_B" "$NODE_B" node-b-secret evidence/results/step4-secret-response.json)"
+          check_code 200 "$STATUS" "STEP4-Pod-B-token-as-Node-B-GET-secret" evidence/results/step4-secret-response.json
+          VALUE="$(jq -er '.data.proof | @base64d' evidence/results/step4-secret-response.json)"
+          echo "STEP4_SECRET_VALUE=$VALUE" | tee -a evidence/results/summary.txt
+          test "$VALUE" = "node-b-secret-only"
+
+          TOKEN_A="$(token_request Pod agent-on-a pod-a)"
+          STATUS="$(node_get "$TOKEN_A" "$NODE_B" node-b-secret evidence/results/pod-a-as-node-b.json)"
+          check_code 403 "$STATUS" "Pod-A-token-as-Node-B" evidence/results/pod-a-as-node-b.json
+
+          TOKEN_NODE="$(token_request Node "$NODE_B" node-b)"
+          STATUS="$(node_get "$TOKEN_NODE" "$NODE_B" node-b-secret evidence/results/direct-node-as-node-b.json)"
+          check_code 403 "$STATUS" "Direct-Node-bound-token-as-Node-B" evidence/results/direct-node-as-node-b.json
+
+          cat > evidence/results/request-wrong-sa.json <<JSON
+          {"apiVersion":"authentication.k8s.io/v1","kind":"TokenRequest","spec":{"expirationSeconds":600,"boundObjectRef":{"apiVersion":"v1","kind":"Pod","name":"other-sa-on-b"}}}
+          JSON
+          STATUS="$(caller -X POST -H 'Content-Type: application/json' --data-binary @evidence/results/request-wrong-sa.json -o evidence/results/wrong-sa-response.json -w '%{http_code}' "$API/serviceaccounts/node-agent/token")"
+          check_code 400 "$STATUS" "wrong-ServiceAccount-Pod-binding" evidence/results/wrong-sa-response.json
+          echo ALL_POC_CHECKS_PASSED | tee -a evidence/results/summary.txt
+
+      - name: Collect exact environment and revision evidence
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p evidence
+          if [[ -f evidence/admin.kubeconfig ]]; then
+            kubectl --kubeconfig evidence/admin.kubeconfig version -o yaml > evidence/kubectl-version-final.yaml 2>&1 || true
+            kubectl --kubeconfig evidence/admin.kubeconfig get nodes -o wide > evidence/nodes-final.txt 2>&1 || true
+          fi
+          git -C kubernetes rev-parse HEAD > evidence/api-server-source-revision.txt 2>&1 || true
+          if docker ps -a --format '{{.Names}}' | grep -q '^assoc-node-control-plane$'; then
+            docker exec assoc-node-control-plane /usr/local/bin/kube-apiserver --version > evidence/api-server-binary-version.txt 2>&1 || true
+          fi
+
+      - name: Upload runtime evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: k8s-associated-node-podbound-runtime-evidence
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Cleanup kind cluster
+        if: always()
+        run: kind delete cluster --name assoc-node || true

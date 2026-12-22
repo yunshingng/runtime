@@ -688,7 +688,7 @@ int main(int argc, char** argv)
                 // Capture the full managed-return-to-callback-exit interval. The
                 // post-GC sub-phase is counted separately because reads there are
                 // the strongest evidence of a reclaimed descriptor being consumed.
-                if (event.position <= op.returnPosition || event.position >= op.payloadPoolReturnPosition) continue;
+                if (event.position <= op.returnPosition) continue;
                 if (!InRange(event.address, event.size, op.descriptors, op.descriptors + op.descriptorBytes)) continue;
                 if (event.access != DataAccessType::Read && !IsWriteAccess(event.access)) continue;
 
@@ -890,10 +890,12 @@ int main(int argc, char** argv)
         pbufferOutput << "owner_sequence,buffer_index,buffer_base,buffer_length,access_sequence,access_step,address,size,access,phase,pc,instruction_bytes,module,thread_id,active_api_call_count,active_api_call_sequences,rax,rbx,rcx,rdx,rsi,rdi,rbp,rsp,r8,r9,r10,r11,r12,r13,r14,r15,stack_snapshot_128\n";
 
         size_t pbufferAccesses = 0, pbufferReads = 0, pbufferWrites = 0;
-        size_t nativeReadsAfterReleaseRows = 0, nativeReadsAfterGcRows = 0, payloadOperationsPaired = 0;
+        size_t nativeReadsAfterReleaseRows = 0, nativeReadsAfterGcRows = 0, nativeReadsAfterPoolReturnRows = 0, payloadOperationsPaired = 0;
         std::set<std::tuple<uint64_t,uint64_t,uint64_t,uint64_t,uint64_t>> uniqueNativeReadsAfterRelease;
         std::set<std::tuple<uint64_t,uint64_t,uint64_t,uint64_t,uint64_t>> uniqueNativeReadsAfterGc;
+        std::set<std::tuple<uint64_t,uint64_t,uint64_t,uint64_t,uint64_t>> uniqueNativeReadsAfterPoolReturn;
         std::set<std::tuple<uint64_t,uint64_t,uint64_t,uint64_t,uint64_t>> uniqueUnmappedReadsAfterRelease;
+        std::set<std::tuple<uint64_t,uint64_t,uint64_t,uint64_t,uint64_t>> uniqueUnmappedReadsAfterPoolReturn;
         using PayloadEventKey = std::tuple<uint64_t,uint64_t,uint64_t,uint64_t,int,uint32_t,uint64_t>;
         std::map<PayloadEventKey, PayloadEventAttribution> eventAttributions;
 
@@ -1130,6 +1132,24 @@ int main(int argc, char** argv)
                                     event.address, event.size, event.threadId);
                             }
                         }
+                        if (afterPoolReturn)
+                        {
+                            if (nativeModule)
+                            {
+                                ++nativeReadsAfterPoolReturnRows;
+                                uniqueNativeReadsAfterPoolReturn.emplace(
+                                    static_cast<uint64_t>(event.position.Sequence),
+                                    static_cast<uint64_t>(event.position.Steps),
+                                    event.address, event.size, event.threadId);
+                            }
+                            if (narrowModule == "<unmapped>")
+                            {
+                                uniqueUnmappedReadsAfterPoolReturn.emplace(
+                                    static_cast<uint64_t>(event.position.Sequence),
+                                    static_cast<uint64_t>(event.position.Steps),
+                                    event.address, event.size, event.threadId);
+                            }
+                        }
                         if (afterGc)
                         {
                             attribution.ownersAfterGc.insert(payload.sequence);
@@ -1165,6 +1185,7 @@ int main(int argc, char** argv)
         size_t crossOperationReuseReads = 0;
         size_t uniquePhysicalReads = 0;
         size_t uniquePhysicalReadsAfterRelease = 0;
+        size_t uniquePhysicalReadsAfterPoolReturn = 0;
         for (auto const& [key, attribution] : eventAttributions)
         {
             const auto [accessSequence, accessStep, address, size, accessKind, threadId, pc] = key;
@@ -1173,6 +1194,7 @@ int main(int argc, char** argv)
                 !attribution.ownersBeforeRelease.empty();
             if (isRead) ++uniquePhysicalReads;
             if (isRead && !attribution.ownersAfterRelease.empty()) ++uniquePhysicalReadsAfterRelease;
+            if (isRead && !attribution.ownersAfterPoolReturn.empty()) ++uniquePhysicalReadsAfterPoolReturn;
             if (isRead && crossReuse) ++crossOperationReuseReads;
 
             auto JoinOwners = [](std::set<LONG> const& owners)
@@ -1249,7 +1271,11 @@ int main(int argc, char** argv)
                   << " nativeReadsAfterReleaseUnique=" << uniqueNativeReadsAfterRelease.size()
                   << " nativeReadsAfterGcRows=" << nativeReadsAfterGcRows
                   << " nativeReadsAfterGcUnique=" << uniqueNativeReadsAfterGc.size()
+                  << " nativeReadsAfterPoolReturnRows=" << nativeReadsAfterPoolReturnRows
+                  << " nativeReadsAfterPoolReturnUnique=" << uniqueNativeReadsAfterPoolReturn.size()
                   << " unmappedReadsAfterReleaseUnique=" << uniqueUnmappedReadsAfterRelease.size()
+                  << " unmappedReadsAfterPoolReturnUnique=" << uniqueUnmappedReadsAfterPoolReturn.size()
+                  << " uniquePhysicalReadsAfterPoolReturn=" << uniquePhysicalReadsAfterPoolReturn
                   << " crossOperationReuseReads=" << crossOperationReuseReads
                   << " uniquePhysicalReads=" << uniquePhysicalReads
                   << " uniquePhysicalReadsAfterRelease=" << uniquePhysicalReadsAfterRelease

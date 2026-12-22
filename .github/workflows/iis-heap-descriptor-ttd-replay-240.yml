@@ -135,7 +135,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: iis-net11-heap-descriptor-only-ttd
-          path: ${{ runner.temp }}/iis-heap-descriptor-ttd-analysis/**
+          path: ${{ runner.temp }}/iis-heap-descriptor-only-analysis/**
           if-no-files-found: warn
           retention-days: 7
           compression-level: 6

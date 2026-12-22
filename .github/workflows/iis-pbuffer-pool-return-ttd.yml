@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - research/iis-pbuffer-pool-return-20261223
+      - research/iis-pbuffer-pool-return-fast-20261223
   workflow_dispatch:
 
 permissions:

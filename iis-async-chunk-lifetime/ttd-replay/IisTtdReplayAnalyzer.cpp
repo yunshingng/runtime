@@ -210,6 +210,17 @@ static std::vector<PayloadRange> LoadPayloadRanges(std::string const& path)
     return ranges;
 }
 
+struct PayloadEventAttribution
+{
+    std::string module;
+    std::string instructionBytes;
+    std::string activeApiSequences;
+    std::set<LONG> ownersBeforeManagedReturn;
+    std::set<LONG> ownersAfterRelease;
+    std::set<LONG> ownersAfterGc;
+    std::set<LONG> ownersAfterCompletionExit;
+};
+
 static bool __fastcall MemoryWatchpointCallback(
     uintptr_t contextValue,
     ICursorView::MemoryWatchpointResult const& result,
@@ -837,38 +848,47 @@ int main(int argc, char** argv)
         const auto pbufferOutputPath = std::filesystem::path(outputPath).parent_path() / "pbuffer-accesses.csv";
         std::ofstream pbufferOutput(pbufferOutputPath, std::ios::out | std::ios::trunc);
         if (!pbufferOutput) throw std::runtime_error("Cannot create pBuffer output CSV: " + pbufferOutputPath.string());
-        pbufferOutput << "sequence,buffer_index,buffer_base,buffer_length,access_sequence,access_step,address,size,access,phase,pc,module,thread_id,rsi,rdi,rdx,rsp\n";
+        pbufferOutput << "owner_sequence,buffer_index,buffer_base,buffer_length,access_sequence,access_step,address,size,access,phase,pc,instruction_bytes,module,thread_id,active_api_call_count,active_api_call_sequences,rax,rbx,rcx,rdx,rsi,rdi,rbp,rsp,r8,r9,r10,r11,r12,r13,r14,r15\n";
 
         size_t pbufferAccesses = 0, pbufferReads = 0, pbufferWrites = 0;
-        size_t nativeReadsAfterRelease = 0, nativeReadsAfterGc = 0, payloadOperationsPaired = 0;
+        size_t nativeReadsAfterReleaseRows = 0, nativeReadsAfterGcRows = 0, payloadOperationsPaired = 0;
+        std::set<std::tuple<uint64_t,uint64_t,uint64_t,uint64_t,uint64_t>> uniqueNativeReadsAfterRelease;
+        std::set<std::tuple<uint64_t,uint64_t,uint64_t,uint64_t,uint64_t>> uniqueNativeReadsAfterGc;
+        std::set<std::tuple<uint64_t,uint64_t,uint64_t,uint64_t,uint64_t>> uniqueUnmappedReadsAfterRelease;
+        using PayloadEventKey = std::tuple<uint64_t,uint64_t,uint64_t,uint64_t,int,uint32_t,uint64_t>;
+        std::map<PayloadEventKey, PayloadEventAttribution> eventAttributions;
 
+        auto FormatInstructionBytes = [](uint8_t const* data, size_t count)
+        {
+            std::ostringstream stream;
+            stream << std::hex << std::setfill('0');
+            for (size_t i = 0; i < count; ++i)
+            {
+                if (i != 0) stream << " ";
+                stream << std::setw(2) << static_cast<unsigned>(data[i]);
+            }
+            return stream.str();
+        };
+
+        // Several writes reuse the same pinned-pool blocks. Group identical
+        // address/length ranges so TTD events are replayed once per unique range,
+        // then attach each event to every operation that owned that range.
+        std::map<std::pair<uint64_t,uint64_t>, std::vector<PayloadRange>> payloadOwnersByRange;
         for (auto const& payload : payloadRanges)
         {
-            auto op = std::find_if(operations.begin(), operations.end(), [&](PendingOperation const& candidate)
-            {
-                return candidate.sequence == payload.sequence;
-            });
-            if (op == operations.end() || !op->hasCompleteInterval) continue;
+            payloadOwnersByRange[{payload.address, payload.length}].push_back(payload);
+        }
 
-            const uint64_t payloadEnd = payload.address + payload.length;
+        for (auto const& rangeEntry : payloadOwnersByRange)
+        {
+            const uint64_t payloadBase = rangeEntry.first.first;
+            const uint64_t payloadLength = rangeEntry.first.second;
+            const uint64_t payloadEnd = payloadBase + payloadLength;
+
             for (auto const& event : context.events)
             {
-                if (!InRange(event.address, event.size, payload.address, payloadEnd)) continue;
+                if (!InRange(event.address, event.size, payloadBase, payloadEnd)) continue;
                 if (event.access != DataAccessType::Read && !IsWriteAccess(event.access)) continue;
-
-                const char* phase = event.position < op->returnPosition
-                    ? "BEFORE_MANAGED_RETURN"
-                    : (event.position < op->postGcPosition
-                        ? "AFTER_RETURN_BEFORE_POST_GC"
-                        : (event.position < op->completionEntryPosition
-                            ? "AFTER_POST_GC_BEFORE_COMPLETION"
-                            : (event.position < op->payloadReleasePosition
-                                ? "IN_COMPLETION_BEFORE_RESOURCE_RELEASE"
-                                : (event.position < op->payloadGcCompletePosition
-                                    ? "AFTER_RELEASE_BEFORE_GC_COMPLETE"
-                                    : (event.position < op->completionExitPosition
-                                        ? "AFTER_GC_BEFORE_COMPLETION_EXIT"
-                                        : "AFTER_COMPLETION_EXIT")))));
 
                 pcCursor->SetPosition(event.position);
                 const uint64_t pc = static_cast<uint64_t>(pcCursor->GetProgramCounter());
@@ -880,48 +900,203 @@ int main(int argc, char** argv)
                 std::transform(narrowModule.begin(), narrowModule.end(), narrowModule.begin(),
                     [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
 
+                std::string instructionBytes;
+                const auto instructionRange = pcCursor->QueryMemoryRange(
+                    GuestAddress{pc}, QueryMemoryPolicy::GloballyAggressive);
+                if (instructionRange.Memory.Size > 0 && instructionRange.Memory.BaseAddress != nullptr)
+                {
+                    const size_t count = static_cast<size_t>(std::min<uint64_t>(
+                        16, static_cast<uint64_t>(instructionRange.Memory.Size)));
+                    instructionBytes = FormatInstructionBytes(
+                        static_cast<uint8_t const*>(instructionRange.Memory.BaseAddress), count);
+                }
+
                 RegisterContext const registerContext = pcCursor->GetCrossPlatformContext();
                 auto const* x64Context = reinterpret_cast<AMD64_CONTEXT const*>(&registerContext);
 
-                pbufferOutput << payload.sequence << "," << payload.index << ","
-                    << "0x" << std::hex << payload.address << std::dec << "," << payload.length << ","
-                    << static_cast<uint64_t>(event.position.Sequence) << ","
-                    << static_cast<uint64_t>(event.position.Steps) << ","
-                    << "0x" << std::hex << event.address << std::dec << "," << event.size << ","
-                    << AccessName(event.access) << "," << phase << ","
-                    << "0x" << std::hex << pc << std::dec << "," << narrowModule << ","
-                    << event.threadId << ","
-                    << "0x" << std::hex << static_cast<uint64_t>(x64Context->Rsi) << ","
-                    << "0x" << static_cast<uint64_t>(x64Context->Rdi) << ","
-                    << "0x" << static_cast<uint64_t>(x64Context->Rdx) << ","
-                    << "0x" << static_cast<uint64_t>(x64Context->Rsp) << "\n";
-
-                ++pbufferAccesses;
-                if (event.access == DataAccessType::Read)
+                std::vector<LONG> activeApiSequences;
+                for (auto const& call : apiCalls)
                 {
-                    ++pbufferReads;
-                    const bool nativeModule =
-                        narrowModule.find("iiscore.dll") != std::string::npos ||
-                        narrowModule.find("aspnetcorev2.dll") != std::string::npos ||
-                        narrowModule.find("aspnetcorev2_inprocess.dll") != std::string::npos ||
-                        narrowModule.find("w3core.dll") != std::string::npos ||
-                        narrowModule.find("httpapi.dll") != std::string::npos ||
-                        narrowModule.find("webengine.dll") != std::string::npos ||
-                        narrowModule.find("webengine4.dll") != std::string::npos;
-                    const std::string phaseName(phase);
-                    if (nativeModule &&
-                        (phaseName == "AFTER_RELEASE_BEFORE_GC_COMPLETE" ||
-                         phaseName == "AFTER_GC_BEFORE_COMPLETION_EXIT" ||
-                         phaseName == "AFTER_COMPLETION_EXIT")) ++nativeReadsAfterRelease;
-                    if (nativeModule &&
-                        (phaseName == "AFTER_GC_BEFORE_COMPLETION_EXIT" ||
-                         phaseName == "AFTER_COMPLETION_EXIT")) ++nativeReadsAfterGc;
+                    if (!call.hasInterval) continue;
+                    if (event.position >= call.entryPosition && event.position < call.exitPosition)
+                        activeApiSequences.push_back(call.sequence);
                 }
-                if (IsWriteAccess(event.access)) ++pbufferWrites;
+                std::ostringstream activeApiList;
+                for (size_t i = 0; i < activeApiSequences.size(); ++i)
+                {
+                    if (i != 0) activeApiList << ";";
+                    activeApiList << activeApiSequences[i];
+                }
+
+                const PayloadEventKey eventKey{
+                    static_cast<uint64_t>(event.position.Sequence),
+                    static_cast<uint64_t>(event.position.Steps),
+                    event.address,
+                    event.size,
+                    static_cast<int>(event.access),
+                    event.threadId,
+                    pc
+                };
+                auto& attribution = eventAttributions[eventKey];
+                attribution.module = narrowModule;
+                attribution.instructionBytes = instructionBytes;
+                attribution.activeApiSequences = activeApiList.str();
+
+                const bool nativeModule =
+                    narrowModule.find("iiscore.dll") != std::string::npos ||
+                    narrowModule.find("aspnetcorev2.dll") != std::string::npos ||
+                    narrowModule.find("aspnetcorev2_inprocess.dll") != std::string::npos ||
+                    narrowModule.find("w3core.dll") != std::string::npos ||
+                    narrowModule.find("httpapi.dll") != std::string::npos ||
+                    narrowModule.find("webengine.dll") != std::string::npos ||
+                    narrowModule.find("webengine4.dll") != std::string::npos;
+
+                for (auto const& payload : rangeEntry.second)
+                {
+                    auto op = std::find_if(operations.begin(), operations.end(), [&](PendingOperation const& candidate)
+                    {
+                        return candidate.sequence == payload.sequence;
+                    });
+                    if (op == operations.end() || !op->hasCompleteInterval) continue;
+
+                    const char* phase = event.position < op->returnPosition
+                        ? "BEFORE_MANAGED_RETURN"
+                        : (event.position < op->postGcPosition
+                            ? "AFTER_RETURN_BEFORE_POST_GC"
+                            : (event.position < op->completionEntryPosition
+                                ? "AFTER_POST_GC_BEFORE_COMPLETION"
+                                : (event.position < op->payloadReleasePosition
+                                    ? "IN_COMPLETION_BEFORE_RESOURCE_RELEASE"
+                                    : (event.position < op->payloadGcCompletePosition
+                                        ? "AFTER_RELEASE_BEFORE_GC_COMPLETE"
+                                        : (event.position < op->completionExitPosition
+                                            ? "AFTER_GC_BEFORE_COMPLETION_EXIT"
+                                            : "AFTER_COMPLETION_EXIT")))));
+
+                    const std::string phaseName(phase);
+                    const bool afterRelease = phaseName == "AFTER_RELEASE_BEFORE_GC_COMPLETE" ||
+                        phaseName == "AFTER_GC_BEFORE_COMPLETION_EXIT" ||
+                        phaseName == "AFTER_COMPLETION_EXIT";
+                    const bool afterGc = phaseName == "AFTER_GC_BEFORE_COMPLETION_EXIT" ||
+                        phaseName == "AFTER_COMPLETION_EXIT";
+
+                    pbufferOutput << std::dec << payload.sequence << "," << payload.index << ","
+                        << "0x" << std::hex << payload.address << std::dec << "," << payload.length << ","
+                        << static_cast<uint64_t>(event.position.Sequence) << ","
+                        << static_cast<uint64_t>(event.position.Steps) << ","
+                        << "0x" << std::hex << event.address << std::dec << "," << event.size << ","
+                        << AccessName(event.access) << "," << phaseName << ","
+                        << "0x" << std::hex << pc << std::dec << ","
+                        << "\"" << instructionBytes << "\","
+                        << narrowModule << "," << event.threadId << ","
+                        << activeApiSequences.size() << ",\"" << activeApiList.str() << "\","
+                        << "0x" << std::hex << static_cast<uint64_t>(x64Context->Rax) << ","
+                        << "0x" << static_cast<uint64_t>(x64Context->Rbx) << ","
+                        << "0x" << static_cast<uint64_t>(x64Context->Rcx) << ","
+                        << "0x" << static_cast<uint64_t>(x64Context->Rdx) << ","
+                        << "0x" << static_cast<uint64_t>(x64Context->Rsi) << ","
+                        << "0x" << static_cast<uint64_t>(x64Context->Rdi) << ","
+                        << "0x" << static_cast<uint64_t>(x64Context->Rbp) << ","
+                        << "0x" << static_cast<uint64_t>(x64Context->Rsp) << ","
+                        << "0x" << static_cast<uint64_t>(x64Context->R8) << ","
+                        << "0x" << static_cast<uint64_t>(x64Context->R9) << ","
+                        << "0x" << static_cast<uint64_t>(x64Context->R10) << ","
+                        << "0x" << static_cast<uint64_t>(x64Context->R11) << ","
+                        << "0x" << static_cast<uint64_t>(x64Context->R12) << ","
+                        << "0x" << static_cast<uint64_t>(x64Context->R13) << ","
+                        << "0x" << static_cast<uint64_t>(x64Context->R14) << ","
+                        << "0x" << static_cast<uint64_t>(x64Context->R15) << "\n";
+
+                    ++pbufferAccesses;
+                    if (event.access == DataAccessType::Read)
+                    {
+                        ++pbufferReads;
+                        if (afterRelease)
+                        {
+                            attribution.ownersAfterRelease.insert(payload.sequence);
+                            if (nativeModule)
+                            {
+                                ++nativeReadsAfterReleaseRows;
+                                uniqueNativeReadsAfterRelease.emplace(
+                                    static_cast<uint64_t>(event.position.Sequence),
+                                    static_cast<uint64_t>(event.position.Steps),
+                                    event.address, event.size, event.threadId);
+                            }
+                            if (narrowModule == "<unmapped>")
+                            {
+                                uniqueUnmappedReadsAfterRelease.emplace(
+                                    static_cast<uint64_t>(event.position.Sequence),
+                                    static_cast<uint64_t>(event.position.Steps),
+                                    event.address, event.size, event.threadId);
+                            }
+                        }
+                        if (afterGc)
+                        {
+                            attribution.ownersAfterGc.insert(payload.sequence);
+                            if (nativeModule)
+                            {
+                                ++nativeReadsAfterGcRows;
+                                uniqueNativeReadsAfterGc.emplace(
+                                    static_cast<uint64_t>(event.position.Sequence),
+                                    static_cast<uint64_t>(event.position.Steps),
+                                    event.address, event.size, event.threadId);
+                            }
+                        }
+                        if (phaseName == "BEFORE_MANAGED_RETURN")
+                            attribution.ownersBeforeManagedReturn.insert(payload.sequence);
+                        if (phaseName == "AFTER_COMPLETION_EXIT")
+                            attribution.ownersAfterCompletionExit.insert(payload.sequence);
+                    }
+                    if (IsWriteAccess(event.access)) ++pbufferWrites;
+                }
             }
         }
         for (auto const& op : operations) if (op.hasCompleteInterval) ++payloadOperationsPaired;
         pbufferOutput.close();
+
+        const auto eventAttributionPath = std::filesystem::path(outputPath).parent_path() / "pbuffer-event-attribution.csv";
+        std::ofstream eventAttributionOutput(eventAttributionPath, std::ios::out | std::ios::trunc);
+        if (!eventAttributionOutput) throw std::runtime_error("Cannot create pBuffer event attribution CSV.");
+        eventAttributionOutput << "access_sequence,access_step,address,size,access,pc,module,instruction_bytes,thread_id,active_api_call_sequences,owners_before_managed_return,owners_after_release,owners_after_gc,owners_after_completion_exit,cross_operation_reuse\n";
+        size_t crossOperationReuseReads = 0;
+        size_t uniquePhysicalReads = 0;
+        size_t uniquePhysicalReadsAfterRelease = 0;
+        for (auto const& [key, attribution] : eventAttributions)
+        {
+            const auto [accessSequence, accessStep, address, size, accessKind, threadId, pc] = key;
+            const bool isRead = accessKind == static_cast<int>(DataAccessType::Read);
+            const bool crossReuse = !attribution.ownersAfterRelease.empty() &&
+                !attribution.ownersBeforeManagedReturn.empty();
+            if (isRead) ++uniquePhysicalReads;
+            if (isRead && !attribution.ownersAfterRelease.empty()) ++uniquePhysicalReadsAfterRelease;
+            if (isRead && crossReuse) ++crossOperationReuseReads;
+
+            auto JoinOwners = [](std::set<LONG> const& owners)
+            {
+                std::ostringstream stream;
+                for (auto it = owners.begin(); it != owners.end(); ++it)
+                {
+                    if (it != owners.begin()) stream << ";";
+                    stream << *it;
+                }
+                return stream.str();
+            };
+
+            eventAttributionOutput << accessSequence << "," << accessStep << ","
+                << "0x" << std::hex << address << std::dec << "," << size << ","
+                << AccessName(static_cast<DataAccessType>(accessKind)) << ","
+                << "0x" << std::hex << pc << std::dec << ","
+                << attribution.module << ","
+                << "\"" << attribution.instructionBytes << "\","
+                << threadId << ","
+                << "\"" << attribution.activeApiSequences << "\","
+                << "\"" << JoinOwners(attribution.ownersBeforeManagedReturn) << "\","
+                << "\"" << JoinOwners(attribution.ownersAfterRelease) << "\","
+                << "\"" << JoinOwners(attribution.ownersAfterGc) << "\","
+                << "\"" << JoinOwners(attribution.ownersAfterCompletionExit) << "\","
+                << (crossReuse ? "true" : "false") << "\n";
+        }
+        eventAttributionOutput.close();
 
         std::cout << "TTD_PBUFFER_COMPLETE"
                   << " ranges=" << payloadRanges.size()
@@ -929,9 +1104,16 @@ int main(int argc, char** argv)
                   << " accesses=" << pbufferAccesses
                   << " reads=" << pbufferReads
                   << " writes=" << pbufferWrites
-                  << " nativeReadsAfterRelease=" << nativeReadsAfterRelease
-                  << " nativeReadsAfterGc=" << nativeReadsAfterGc
-                  << " output=" << pbufferOutputPath.string() << "\n";
+                  << " nativeReadsAfterReleaseRows=" << nativeReadsAfterReleaseRows
+                  << " nativeReadsAfterReleaseUnique=" << uniqueNativeReadsAfterRelease.size()
+                  << " nativeReadsAfterGcRows=" << nativeReadsAfterGcRows
+                  << " nativeReadsAfterGcUnique=" << uniqueNativeReadsAfterGc.size()
+                  << " unmappedReadsAfterReleaseUnique=" << uniqueUnmappedReadsAfterRelease.size()
+                  << " crossOperationReuseReads=" << crossOperationReuseReads
+                  << " uniquePhysicalReads=" << uniquePhysicalReads
+                  << " uniquePhysicalReadsAfterRelease=" << uniquePhysicalReadsAfterRelease
+                  << " output=" << pbufferOutputPath.string()
+                  << " eventAttribution=" << eventAttributionPath.string() << "\n";
 
         std::cout << "TTD_REPLAY_COMPLETE"
                   << " markerPairs=" << completePairs

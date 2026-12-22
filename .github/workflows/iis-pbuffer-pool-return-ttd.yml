@@ -245,7 +245,7 @@ jobs:
           compression-level: 0
 
       - name: Replay production pBuffer ranges through pool return and compacting GC
-        if: always()
+        if: success()
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -397,12 +397,27 @@ jobs:
           })
           $postGcNativeReads = @($pbufferRows | Where-Object {
             $_.access -eq 'READ' -and $_.module -match $nativePattern -and
-            $_.phase -in @('AFTER_GC_BEFORE_COMPLETION_EXIT','AFTER_COMPLETION_EXIT')
+            $_.phase -in @('AFTER_COMPLETION_EXIT_BEFORE_POOL_RETURN','AFTER_POOL_RETURN')
           })
+          $postPoolReturnNativeReads = @($pbufferRows | Where-Object {
+            $_.access -eq 'READ' -and $_.module -match $nativePattern -and
+            $_.phase -eq 'AFTER_POOL_RETURN'
+          })
+          $poolReturnMarkers = @($captured | ForEach-Object { Get-Content -LiteralPath $_.FullName } | Where-Object {
+            $_ -match "IIS-PBUFFER-POOL-RETURN sequence=$targetSequence(?:\\s|$)"
+          })
+          $poolBlockReturnRecords = @($captured | ForEach-Object { Get-Content -LiteralPath $_.FullName } | Where-Object {
+            $_ -match 'IIS-PBUFFER-MEMORY-POOL-RETURN address=0x'
+          })
+          $poolBlockRentRecords = @($captured | ForEach-Object { Get-Content -LiteralPath $_.FullName } | Where-Object {
+            $_ -match 'IIS-PBUFFER-MEMORY-POOL-RENT address=0x'
+          })
+          if ($poolReturnMarkers.Count -eq 0) { throw "No PipeReader pool-return marker was captured for target sequence $targetSequence." }
+          if ($poolBlockReturnRecords.Count -eq 0) { throw 'No physical PinnedBlockMemoryPool return records were captured.' }
           $pbufferText = Get-Content -Raw (Join-Path $analysis 'ttd-replay-stdout.txt')
           $pbufferSummary = [regex]::Match($pbufferText, 'TTD_PBUFFER_COMPLETE[^\r\n]+')
           if (-not $pbufferSummary.Success) { throw 'TTD analyzer did not emit TTD_PBUFFER_COMPLETE.' }
-          Write-Host "PBUFFER_ATTRIBUTION=COMPLETE TARGET_SEQUENCE=$targetSequence RANGES=$($pBufferRecords.Count) ACCESS_ROWS=$($pbufferRows.Count) NATIVE_READS_AFTER_RELEASE=$($postReleaseNativeReads.Count) NATIVE_READS_AFTER_GC=$($postGcNativeReads.Count)"
+          Write-Host "PBUFFER_ATTRIBUTION=COMPLETE TARGET_SEQUENCE=$targetSequence RANGES=$($pBufferRecords.Count) ACCESS_ROWS=$($pbufferRows.Count) NATIVE_READS_AFTER_RELEASE=$($postReleaseNativeReads.Count) NATIVE_READS_AFTER_POOL_RETURN=$($postPoolReturnNativeReads.Count) POOL_RETURN_MARKERS=$($poolReturnMarkers.Count) BLOCK_RETURNS=$($poolBlockReturnRecords.Count) BLOCK_RENTS=$($poolBlockRentRecords.Count)"
           Write-Host $pbufferSummary.Value
           if ($postReleaseNativeReads.Count -gt 0) {
             Write-Warning 'NATIVE_PBUFFER_READ_AFTER_RELEASE_CANDIDATE: inspect pbuffer-accesses.csv, PC/registers and old/new relocation evidence.'

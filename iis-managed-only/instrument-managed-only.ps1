@@ -2058,8 +2058,8 @@ internal static class IisManagedTtdMarkers
 # Persist every marker in the app-pool-writable logs directory as well as console.
 # Keep diagnostic records on stderr; IIS stdout logging captures them under the app-pool-writable logs directory.
 
-// Mark the exact PipeReader.AdvanceTo boundary: after the read buffer has been
-// consumed and its MemoryPoolBlock owners have been returned to the IIS pool.
+# Mark the exact PipeReader.AdvanceTo boundary: after the read buffer has been
+# consumed and its MemoryPoolBlock owners have been returned to the IIS pool.
 $io = [IO.File]::ReadAllText($ioPath).Replace($crlf,$lf)
 $advanceAnchor = '                    _bodyOutput.Reader.AdvanceTo(buffer.End);'
 if (([regex]::Matches($io,[regex]::Escape($advanceAnchor))).Count -ne 1) { throw 'Expected one output reader AdvanceTo boundary.' }
@@ -2067,8 +2067,8 @@ $io = $io.Replace($advanceAnchor,$advanceAnchor + $lf +
 '                    IisManagedTtdMarkers.MarkPayloadPoolReturnForLastPending();')
 [IO.File]::WriteAllText($ioPath,$io,[Text.UTF8Encoding]::new($false))
 
-// Log actual 4KB block leases returned by IIS PinnedBlockMemoryPool, including
-// the pinned memory base address used by the pBuffer descriptors.
+# Log actual 4KB block leases returned by IIS PinnedBlockMemoryPool, including
+# the pinned memory base address used by the pBuffer descriptors.
 $poolBlock = [IO.File]::ReadAllText($memoryPoolBlockPath).Replace($crlf,$lf)
 $disposeAnchor = @'
     public void Dispose()

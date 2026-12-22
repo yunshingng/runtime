@@ -60,6 +60,7 @@ $forceGcMarkerPath = Join-Path $nativeTraceDirectory 'enable-force-descriptor-gc
 $workerPid = $null
 $ttdProcess = $null
 $caseFailures = [System.Collections.Generic.List[string]]::new()
+$directStackPoisonAppliedCount = 0
 $stage = 'initialization'
 $poisonCaseResults = [System.Collections.Generic.List[string]]::new()
 

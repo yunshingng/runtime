@@ -17,7 +17,7 @@ concurrency:
 jobs:
   native-api-call-window:
     name: Concurrent GC-pressure run with native API-call-window markers
-    runs-on: windows-2025
+    runs-on: windows-2022
     timeout-minutes: 120
     env:
       RUNTIME_VERSION: '11.0.1'

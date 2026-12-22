@@ -63,13 +63,27 @@ jobs:
           kubectl apply -f tools/k8s-cel-getquery-live/namespaces.yaml
           kubectl apply -f tools/k8s-cel-getquery-live/policies.yaml
           kubectl apply -f tools/k8s-cel-getquery-live/bindings.yaml
+          wait_for_typecheck() {
+            local name="$1" generation observed attempt
+            for attempt in $(seq 1 90); do
+              generation="$(kubectl get validatingadmissionpolicy "$name" -o jsonpath='{.metadata.generation}')"
+              observed="$(kubectl get validatingadmissionpolicy "$name" -o jsonpath='{.status.observedGeneration}')"
+              if [[ -n "$observed" && "$observed" == "$generation" ]]; then
+                echo "VAP_TYPECHECK_COMPLETE name=$name generation=$generation observedGeneration=$observed"
+                return 0
+              fi
+              sleep 1
+            done
+            echo "VAP_TYPECHECK_TIMEOUT name=$name generation=$generation observedGeneration=$observed"
+            return 1
+          }
           wait_failed=0
-          kubectl wait --for=condition=Accepted validatingadmissionpolicy/cel-query-scaled --timeout=90s || wait_failed=1
-          kubectl wait --for=condition=Accepted validatingadmissionpolicy/cel-query-baseline --timeout=90s || wait_failed=1
+          wait_for_typecheck cel-query-scaled || wait_failed=1
+          wait_for_typecheck cel-query-baseline || wait_failed=1
           kubectl get validatingadmissionpolicy cel-query-scaled cel-query-baseline -o yaml
           kubectl get validatingadmissionpolicybinding -o yaml
           if [[ "$wait_failed" -ne 0 ]]; then
-            echo "VAP acceptance did not become True within 90 seconds; see status.conditions above."
+            echo "VAP type-check reconciliation did not complete; see status.typeChecking and status.observedGeneration above."
             exit 1
           fi
 

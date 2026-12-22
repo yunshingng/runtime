@@ -340,7 +340,7 @@ if ($FiberStaleDescriptorProbe) {
         if (Test-Path $TtdTracePath) { Remove-Item $TtdTracePath -Force }
         $ttdStdout = Join-Path $evidenceRoot 'ttd-recorder.out.txt'
         $ttdStderr = Join-Path $evidenceRoot 'ttd-recorder.err.txt'
-        $ttdArgs = @('-noUI','-accepteula','-ring','-maxFile','2048','-attach',"$workerPid",'-out',$TtdTracePath)
+        $ttdArgs = @('-noUI','-accepteula','-ring','-maxFile','512','-attach',"$workerPid",'-out',$TtdTracePath)
         $ttdProcess = Start-Process -FilePath $TtdExecutablePath -ArgumentList $ttdArgs -PassThru -WindowStyle Hidden -RedirectStandardOutput $ttdStdout -RedirectStandardError $ttdStderr
         Start-Sleep -Seconds 5
         if ($ttdProcess.HasExited) { throw "TTD recorder exited during attach: $($ttdProcess.ExitCode); $(Get-Content $ttdStderr -Raw -ErrorAction SilentlyContinue)" }
@@ -608,7 +608,7 @@ if ($FiberStaleDescriptorProbe) {
         $heapLogText = ($heapLogFiles | ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw -ErrorAction SilentlyContinue }) -join "`n"
         $directHeapPoisonAppliedCount = [regex]::Matches($heapLogText,'IIS-POST-RETURN-HEAP-DESCRIPTOR-REPLACED').Count
         $directHeapPoisonSkippedCount = [regex]::Matches($heapLogText,'IIS-POST-RETURN-HEAP-DESCRIPTOR-REPLACE-SKIPPED').Count
-        $targetHeapLines = @([regex]::Matches($heapLogText,'(?m)^.*branch=heap chunks=240.*') | ForEach-Object { $_.Value })
+        $targetHeapLines = @([regex]::Matches($heapLogText,'(?m)^.*branch=heap chunks=225.*') | ForEach-Object { $_.Value })
         $forcedHeapGcLines = @($targetHeapLines | Where-Object { $_ -match 'forcedGcExecuted=true' })
         $invalidatedHeapLines = @($forcedHeapGcLines | Where-Object { $_ -match 'weakAliveAfterGC=false' -or $_ -match 'descriptorMovedAfterGC=true' })
         Say "DIRECT_PRODUCTION_HEAP_POISON_APPLIED=$directHeapPoisonAppliedCount SKIPPED=$directHeapPoisonSkippedCount TARGETS=$($targetHeapLines.Count) FORCED_GC=$($forcedHeapGcLines.Count) INVALIDATED=$($invalidatedHeapLines.Count)"

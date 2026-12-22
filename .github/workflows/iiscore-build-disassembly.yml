@@ -1,0 +1,83 @@
+name: IISCORE build and instruction recovery
+
+on:
+  push:
+    branches:
+      - research/iis-native-api-call-window-net11-20261222
+    paths:
+      - .github/workflows/iiscore-build-disassembly.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: iiscore-build-disassembly-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: windows-2022
+    steps:
+      - name: Fingerprint and collect IIS native engine
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dll = Join-Path $env:WINDIR 'System32\inetsrv\iiscore.dll'
+          if (-not (Test-Path -LiteralPath $dll)) { throw "Missing $dll" }
+          $info = Get-Item -LiteralPath $dll
+          $hash = (Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash
+          $out = Join-Path $env:RUNNER_TEMP 'iiscore-analysis'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          Copy-Item -LiteralPath $dll -Destination (Join-Path $out 'iiscore.dll') -Force
+          $os = Get-CimInstance Win32_OperatingSystem
+          [ordered]@{
+            path = $dll
+            fileVersion = $info.VersionInfo.FileVersion
+            productVersion = $info.VersionInfo.ProductVersion
+            length = $info.Length
+            sha256 = $hash
+            osCaption = $os.Caption
+            osVersion = $os.Version
+            osBuild = $os.BuildNumber
+          } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $out 'iiscore-build.json') -Encoding UTF8
+          Write-Host "IISCORE_BUILD=$($info.VersionInfo.FileVersion) SHA256=$hash OS=$($os.Caption) BUILD=$($os.BuildNumber)"
+
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          if (-not (Test-Path -LiteralPath $vswhere)) { throw 'vswhere.exe not found.' }
+          $vs = & $vswhere -latest -products '*' -property installationPath
+          $dumpbin = Get-ChildItem -LiteralPath (Join-Path $vs 'VC\Tools\MSVC') -Filter 'dumpbin.exe' -File -Recurse |
+            Where-Object { $_.FullName -match '\\Hostx64\\x64\\dumpbin\.exe$' } |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $dumpbin) { throw 'x64 dumpbin.exe not found.' }
+          & $dumpbin /headers $dll 2>&1 | Set-Content -LiteralPath (Join-Path $out 'iiscore-headers.txt')
+          if ($LASTEXITCODE -ne 0) { throw 'dumpbin /headers failed.' }
+          & $dumpbin /disasm $dll 2>&1 | Set-Content -LiteralPath (Join-Path $out 'iiscore-disassembly.txt')
+          if ($LASTEXITCODE -ne 0) { throw 'dumpbin /disasm failed.' }
+
+          $llvm = @(
+            (Join-Path $vs 'VC\Tools\Llvm\bin\llvm-objdump.exe'),
+            (Join-Path $vs 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\llvm-objdump.exe')
+          ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if ($llvm) {
+            & $llvm -d --no-show-raw-insn $dll 2>&1 | Set-Content -LiteralPath (Join-Path $out 'iiscore-llvm-disassembly.txt')
+            if ($LASTEXITCODE -ne 0) { throw 'llvm-objdump failed.' }
+            Write-Host "LLVM_OBJDUMP=$llvm"
+          } else {
+            Write-Host 'LLVM_OBJDUMP_NOT_FOUND; dumpbin disassembly was captured.'
+          }
+
+          $headersText = Get-Content -LiteralPath (Join-Path $out 'iiscore-headers.txt') -Raw
+          $headersText | Select-String -Pattern 'RSDS|\.pdb|Debug Directories|Format:' -AllMatches |
+            ForEach-Object { $_.Line } |
+            Set-Content -LiteralPath (Join-Path $out 'iiscore-pdb-identity.txt')
+          Write-Host "IISCORE_ANALYSIS_DIR=$out"
+
+      - name: Upload IISCORE binary and disassembly
+        uses: actions/upload-artifact@v4
+        with:
+          name: iiscore-server2022-build-disassembly
+          path: ${{ runner.temp }}/iiscore-analysis/**
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 6

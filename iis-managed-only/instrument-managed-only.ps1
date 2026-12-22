@@ -645,6 +645,66 @@ $write += $probeClass
 
 $engine = [IO.File]::ReadAllText($enginePath).Replace($crlf,$lf)
 if ($engine.Contains('IIS-MANAGED-ONLY-TTD')) { throw 'AsyncIOEngine already instrumented.' }
+$runPendingAnchor = @'
+                var completed = ioOperation.Invoke() != null;
+
+                // operation went async
+                if (!completed)
+                {
+                    _runningOperation = ioOperation;
+                }
+'@
+$runPendingReplacement = @'
+                var completed = ioOperation.Invoke() != null;
+
+                // Mark the exact return boundary after the operation has gone pending.
+                if (!completed)
+                {
+                    if (ioOperation is AsyncWriteOperationBase writeOperation)
+                    {
+                        IisManagedTtdMarkers.MarkPendingReturn(writeOperation);
+                    }
+
+                    _runningOperation = ioOperation;
+                }
+'@
+$runPendingAnchor = & $normalize $runPendingAnchor
+$runPendingReplacement = & $normalize $runPendingReplacement
+if (([regex]::Matches($engine,[regex]::Escape($runPendingAnchor.TrimEnd()))).Count -ne 1) {
+    throw 'Expected one AsyncIOEngine.Run initial invocation branch.'
+}
+$engine = $engine.Replace($runPendingAnchor.TrimEnd(),$runPendingReplacement.TrimEnd())
+
+$nextPendingAnchor = @'
+                    nextContinuation = next.Invoke();
+
+                    // operation went async
+                    if (nextContinuation == null)
+                    {
+                        _runningOperation = next;
+                    }
+'@
+$nextPendingReplacement = @'
+                    nextContinuation = next.Invoke();
+
+                    // Mark queued writes whose native call also returns pending.
+                    if (nextContinuation == null)
+                    {
+                        if (next is AsyncWriteOperationBase writeOperation)
+                        {
+                            IisManagedTtdMarkers.MarkPendingReturn(writeOperation);
+                        }
+
+                        _runningOperation = next;
+                    }
+'@
+$nextPendingAnchor = & $normalize $nextPendingAnchor
+$nextPendingReplacement = & $normalize $nextPendingReplacement
+if (([regex]::Matches($engine,[regex]::Escape($nextPendingAnchor.TrimEnd()))).Count -ne 1) {
+    throw 'Expected one AsyncIOEngine.Run queued invocation branch.'
+}
+$engine = $engine.Replace($nextPendingAnchor.TrimEnd(),$nextPendingReplacement.TrimEnd())
+
 $notifyAnchor = '    public void NotifyCompletion(int hr, int bytes)' + $lf + '    {'
 if (([regex]::Matches($engine,[regex]::Escape($notifyAnchor))).Count -ne 1) { throw 'Expected one NotifyCompletion declaration.' }
 $engine = $engine.Replace($notifyAnchor,$notifyAnchor + $lf +

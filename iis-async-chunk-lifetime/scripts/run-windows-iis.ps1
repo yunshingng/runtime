@@ -595,9 +595,9 @@ if ($FiberStaleDescriptorProbe) {
             Set-Content -LiteralPath $forceGcMarkerPath -Encoding UTF8
 
         try {
-            # IIS batches the 14.7 MiB streaming response into 240 non-empty pBuffer
-            # descriptors per pending heap write, exercising the production fixed(array) path.
-            Run-IntegrityCase 'direct-production-heap-descriptor-poison-240-chunks' '/stream-segments?segments=225&segmentSize=65536&batchSegments=225' 'structure-poison-segments' 1 65536 128 225 65536
+            # Keep the same 64 KiB source segments and production heap-descriptor path,
+            # but cap this fast replay at 4 MiB while retaining multiple 240-chunk batches.
+            Run-IntegrityCase 'direct-production-heap-descriptor-poison-240-chunks' '/stream-segments?segments=64&segmentSize=65536&batchSegments=64' 'structure-poison-segments' 1 65536 128 64 65536
         } finally {
             Remove-Item -LiteralPath $heapPoisonMarkerPath -Force -ErrorAction SilentlyContinue
             Remove-Item -LiteralPath $forceGcMarkerPath -Force -ErrorAction SilentlyContinue

@@ -274,25 +274,28 @@ jobs:
           if ($pendingOperations.Count -eq 0) { throw 'No pending operation records were found across the captured IIS requests.' }
           if ($apiCallRecords.Count -eq 0) { throw 'No native API-call records were found; cannot disambiguate stack reuse.' }
 
-          # The direct production probe intentionally produces one 240-entry heap-array
-          # descriptor array. Replay only that target range, while retaining every API-call
-          # marker from the same focused run so overlapping WriteEntityChunks calls remain
-          # visible and can be correlated with native reads.
+          # Select the 225-entry heap-array operation as the target for the
+          # Return/GC boundary checks, but feed *all* operations and pBuffer ranges
+          # to the TTD analyzer. Without later owners, reads after this target's
+          # pool return cannot be distinguished from legitimate next-lease access.
           $targetPending = @($pendingOperations | Where-Object {
             $_ -match 'chunks=225(?:\s|$)'
           } | Select-Object -First 1)
           if ($targetPending.Count -ne 1) {
-            throw "Expected one 240-descriptor heap target; found $($targetPending.Count)."
+            throw "Expected one 225-descriptor heap target; found $($targetPending.Count)."
           }
-          $pendingOperations = $targetPending
-          $targetSequence = [int]([regex]::Match($pendingOperations[0], 'sequence=(\d+)').Groups[1].Value)
-          $targetChunks = [int]([regex]::Match($pendingOperations[0], 'chunks=(\d+)').Groups[1].Value)
+          $targetSequence = [int]([regex]::Match($targetPending[0], 'sequence=(\d+)').Groups[1].Value)
+          $targetChunks = [int]([regex]::Match($targetPending[0], 'chunks=(\d+)').Groups[1].Value)
           $pBufferRecords = @($pending | Where-Object { $_ -match "IIS-NATIVE-PBUFFER-RANGE sequence=$targetSequence(?:\s|$)" })
           if ($pBufferRecords.Count -ne $targetChunks) {
-            throw "Expected $targetChunks pBuffer ranges for sequence $targetSequence; found $($pBufferRecords.Count)."
+            throw "Expected $targetChunks pBuffer ranges for target sequence $targetSequence; found $($pBufferRecords.Count)."
           }
-          $pending = @($pendingOperations + $apiCallRecords + $pBufferRecords) | Sort-Object -Unique
-          Write-Host "TARGETED_TTD_PENDING=$($pendingOperations[0]) API_CALL_RECORDS=$($apiCallRecords.Count)"
+          $allPBufferRecords = @($pending | Where-Object { $_ -match 'IIS-NATIVE-PBUFFER-RANGE ' })
+          if ($allPBufferRecords.Count -lt $pBufferRecords.Count) {
+            throw 'The full pBuffer owner set is smaller than the selected target set.'
+          }
+          $pending = @($pendingOperations + $apiCallRecords + $allPBufferRecords) | Sort-Object -Unique
+          Write-Host "TARGET_TTD_PENDING=$($targetPending[0]) ALL_PENDING=$($pendingOperations.Count) ALL_PBUFFER_RANGES=$($allPBufferRecords.Count) API_CALL_RECORDS=$($apiCallRecords.Count)"
 
           $pendingPath = Join-Path $evidence 'all-pending-operations.log'
           Set-Content -LiteralPath $pendingPath -Value $pending -Encoding UTF8

@@ -1,0 +1,39 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: cel-query-scaled
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["example.com"]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["celqueries"]
+  variables:
+    - name: parsedURL
+      expression: "url(object.spec.targetURL)"
+  validations:
+    - expression: "!object.spec.requiredQueryKeys.all(k, k in variables.parsedURL.getQuery())"
+      message: "PoC: all requiredQueryKeys were present; admission denied after the comprehension completed."
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: cel-query-baseline
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["example.com"]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["celqueries"]
+  variables:
+    - name: parsedURL
+      expression: "url(object.spec.targetURL)"
+    - name: parsedQuery
+      expression: "variables.parsedURL.getQuery()"
+  validations:
+    - expression: "!object.spec.requiredQueryKeys.all(k, k in variables.parsedQuery)"
+      message: "PoC: all requiredQueryKeys were present; admission denied after the comprehension completed."

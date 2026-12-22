@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cel-query-scaled
+  labels:
+    cel-query-test: scaled
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cel-query-baseline
+  labels:
+    cel-query-test: baseline

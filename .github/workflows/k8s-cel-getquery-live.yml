@@ -1,0 +1,99 @@
+name: Kubernetes CEL getQuery live admission proof
+
+on:
+  push:
+    branches:
+      - research/k8s-vap-getquery-live-20261222
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: k8s-cel-getquery-live-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  live-kind:
+    name: Isolated kube-apiserver 1.37.0 live measurement
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout test branch
+        uses: actions/checkout@v4
+
+      - name: Install pinned kubectl and kind
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSLo kubectl https://dl.k8s.io/release/v1.37.0/bin/linux/amd64/kubectl
+          curl -fsSLo kubectl.sha256 https://dl.k8s.io/release/v1.37.0/bin/linux/amd64/kubectl.sha256
+          echo "$(cat kubectl.sha256)  kubectl" | sha256sum --check
+          chmod +x kubectl
+          sudo install -m 0755 kubectl /usr/local/bin/kubectl
+          curl -fsSLo kind https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
+          chmod +x kind
+          sudo install -m 0755 kind /usr/local/bin/kind
+          kubectl version --client -o yaml
+          kind version
+          docker info
+          nproc
+          free -h
+
+      - name: Create isolated Kubernetes 1.37.0 cluster
+        shell: bash
+        run: |
+          set -euo pipefail
+          kind create cluster --name celgetquery --image kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5 --wait 5m
+          kubectl wait --for=condition=Ready node --all --timeout=180s
+          kubectl get nodes -o wide
+          kubectl get --raw /readyz
+
+      - name: Install CRD, policies, namespaces, and bindings
+        shell: bash
+        run: |
+          set -euo pipefail
+          kubectl apply -f tools/k8s-cel-getquery-live/crd.yaml
+          kubectl wait --for=condition=Established crd/celqueries.example.com --timeout=90s
+          kubectl apply -f tools/k8s-cel-getquery-live/namespaces.yaml
+          kubectl apply -f tools/k8s-cel-getquery-live/policies.yaml
+          kubectl apply -f tools/k8s-cel-getquery-live/bindings.yaml
+          kubectl wait --for=condition=Accepted validatingadmissionpolicy/cel-query-scaled --timeout=90s
+          kubectl wait --for=condition=Accepted validatingadmissionpolicy/cel-query-baseline --timeout=90s
+          kubectl get validatingadmissionpolicy cel-query-scaled cel-query-baseline -o yaml
+          kubectl get validatingadmissionpolicybinding -o yaml
+
+      - name: Run paired baseline and scaled live admission tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          python3 tools/k8s-cel-getquery-live/live_probe.py --workdir artifacts --concurrency 4 | tee artifacts/live-probe-console.txt
+
+      - name: Capture cluster diagnostics
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p artifacts
+          kubectl get nodes -o wide > artifacts/nodes.txt 2>&1 || true
+          kubectl get pods -A -o wide > artifacts/pods.txt 2>&1 || true
+          kubectl get events -A --sort-by=.lastTimestamp > artifacts/events.txt 2>&1 || true
+          kubectl get validatingadmissionpolicy,validatingadmissionpolicybinding -o yaml > artifacts/policies-final.yaml 2>&1 || true
+          kubectl get --raw /metrics > artifacts/metrics-final.prom 2> artifacts/metrics-final.err || true
+          docker stats --no-stream > artifacts/docker-stats-final.txt 2>&1 || true
+          docker logs celgetquery-control-plane > artifacts/control-plane.log 2>&1 || true
+          kind export logs artifacts/kind-logs --name celgetquery > artifacts/kind-export.txt 2>&1 || true
+
+      - name: Upload live kube-apiserver evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: k8s-cel-getquery-live-evidence
+          path: artifacts/**
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Delete isolated test cluster
+        if: always()
+        shell: bash
+        run: kind delete cluster --name celgetquery || true

@@ -1,0 +1,23 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: cel-query-scaled
+spec:
+  policyName: cel-query-scaled
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        cel-query-test: scaled
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: cel-query-baseline
+spec:
+  policyName: cel-query-baseline
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        cel-query-test: baseline

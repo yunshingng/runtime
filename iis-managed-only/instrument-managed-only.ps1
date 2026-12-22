@@ -228,12 +228,35 @@ $base = $base.Replace($heapAnchor.TrimEnd(),$heapReplacement.TrimEnd())
 $writeChunksAnchor = '        return WriteChunks(requestHandler, nChunks, pDataChunks, out fCompletionExpected);'
 if (([regex]::Matches($base,[regex]::Escape($writeChunksAnchor))).Count -ne 1) { throw 'Expected one WriteChunks return in WriteSequence.' }
 $writeChunksReplacement = @'
+        // Record every native write call, including calls that complete synchronously.
+        // This lets TTD distinguish a deferred read of an expired stack range from a
+        // later request legally reusing the same stack address inside its own API call.
+        var callSequence = DiagnosticSequence;
+        if (callSequence > 0)
+        {
+            IisManagedTtdMarkers.MarkNativeCallEntry(callSequence);
+        }
+
         var hr = WriteChunks(requestHandler, nChunks, pDataChunks, out fCompletionExpected);
-        if (fCompletionExpected && DiagnosticSequence > 0)
+
+        if (callSequence > 0)
+        {
+            IisManagedTtdMarkers.MarkNativeCallExit(callSequence);
+            Console.Error.WriteLine(
+                "IIS-NATIVE-API-CALL event=CALL sequence=" + callSequence +
+                " descriptors=" + IisManagedTtdMarkers.Hex((nint)pDataChunks) +
+                " chunks=" + nChunks +
+                " descriptorSize=" + sizeof(HTTP_DATA_CHUNK) +
+                " entryMarker=" + IisManagedTtdMarkers.Hex(IisManagedTtdMarkers.NativeCallEntryMarkerAddress(callSequence)) +
+                " exitMarker=" + IisManagedTtdMarkers.Hex(IisManagedTtdMarkers.NativeCallExitMarkerAddress(callSequence)) +
+                " threadId=" + Environment.CurrentManagedThreadId);
+        }
+
+        if (fCompletionExpected && callSequence > 0)
         {
             // Arm both stack and heap guard backing immediately after the native API
             // returns; managed-return markers separately classify this pre-return window.
-            IisManagedTtdMarkers.ArmGuardPageAfterNativeReturn(DiagnosticSequence);
+            IisManagedTtdMarkers.ArmGuardPageAfterNativeReturn(callSequence);
         }
         return hr;
 '@
@@ -1058,11 +1081,15 @@ internal static class IisManagedTtdMarkers
     private static readonly int[] PostGcMarkers = new int[MaxOperations + 1];
     internal static readonly int[] CompletionEntryMarkers = new int[MaxOperations + 1];
     private static readonly int[] CompletionExitMarkers = new int[MaxOperations + 1];
+    private static readonly int[] NativeCallEntryMarkers = new int[MaxOperations + 1];
+    private static readonly int[] NativeCallExitMarkers = new int[MaxOperations + 1];
 
     private static readonly GCHandle ReturnPin = GCHandle.Alloc(ReturnMarkers, GCHandleType.Pinned);
     private static readonly GCHandle PostGcPin = GCHandle.Alloc(PostGcMarkers, GCHandleType.Pinned);
     private static readonly GCHandle CompletionEntryPin = GCHandle.Alloc(CompletionEntryMarkers, GCHandleType.Pinned);
     private static readonly GCHandle CompletionExitPin = GCHandle.Alloc(CompletionExitMarkers, GCHandleType.Pinned);
+    private static readonly GCHandle NativeCallEntryPin = GCHandle.Alloc(NativeCallEntryMarkers, GCHandleType.Pinned);
+    private static readonly GCHandle NativeCallExitPin = GCHandle.Alloc(NativeCallExitMarkers, GCHandleType.Pinned);
 
     private static int _sequence;
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<int, StackPoisonRequest> PendingPoisonRequests = new();
@@ -1650,13 +1677,35 @@ internal static class IisManagedTtdMarkers
     private static nint SlotAddress(GCHandle pin, int sequence)
         => (nint)(pin.AddrOfPinnedObject().ToInt64() + (long)sequence * sizeof(int));
 
+    internal static nint NativeCallEntryMarkerAddress(int sequence)
+        => SlotAddress(NativeCallEntryPin, sequence);
+
+    internal static nint NativeCallExitMarkerAddress(int sequence)
+        => SlotAddress(NativeCallExitPin, sequence);
+
+    internal static void MarkNativeCallEntry(int sequence)
+    {
+        if (sequence > 0 && sequence <= MaxOperations)
+        {
+            Store(NativeCallEntryPin, sequence);
+        }
+    }
+
+    internal static void MarkNativeCallExit(int sequence)
+    {
+        if (sequence > 0 && sequence <= MaxOperations)
+        {
+            Store(NativeCallExitPin, sequence);
+        }
+    }
+
     private static unsafe void Store(GCHandle pin, int sequence)
     {
         var slots = (int*)pin.AddrOfPinnedObject().ToPointer();
         Volatile.Write(ref slots[sequence], sequence);
     }
 
-    private static string Hex(nint value) => $"0x{unchecked((ulong)value):X}";
+    internal static string Hex(nint value) => $"0x{unchecked((ulong)value):X}";
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void PublishReturnBoundary(int sequence)

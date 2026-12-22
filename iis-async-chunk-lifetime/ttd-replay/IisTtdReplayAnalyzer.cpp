@@ -646,7 +646,9 @@ int main(int argc, char** argv)
                 for (auto const& call : apiCalls)
                 {
                     if (!call.hasInterval) continue;
-                    if (event.threadId != call.entryThreadId || event.threadId != call.exitThreadId) continue;
+                    // IIS may consume the descriptors on a worker thread while the
+                    // originating WriteChunks call is still in progress. Correlate by
+                    // global TTD time and exact descriptor address range, not by TID.
                     if (event.position < call.entryPosition || !(event.position < call.exitPosition)) continue;
                     if (!InRange(event.address, event.size, call.descriptors, call.descriptors + call.descriptorBytes)) continue;
                     activeApiCallSequences.push_back(call.sequence);

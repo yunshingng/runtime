@@ -16,6 +16,7 @@ $writePath = Join-Path $AspNetCoreRoot 'src\Servers\IIS\IIS\src\Core\IO\AsyncIOE
 $markerPath = Join-Path $AspNetCoreRoot 'src\Servers\IIS\IIS\src\Core\IO\IisManagedTtdMarkers.cs'
 $ioPath = Join-Path $AspNetCoreRoot 'src\Servers\IIS\IIS\src\Core\IISHttpContext.IO.cs'
 $memoryPoolBlockPath = Join-Path $AspNetCoreRoot 'src\Shared\Buffers.MemoryPool\MemoryPoolBlock.cs'
+$memoryPoolPath = Join-Path $AspNetCoreRoot 'src\Shared\Buffers.MemoryPool\PinnedBlockMemoryPool.cs'
 
 $base = [IO.File]::ReadAllText($basePath).Replace($crlf,$lf)
 if (([regex]::Matches($base,[regex]::Escape('using System.Diagnostics;'))).Count -ne 1) { throw 'Expected one AsyncWriteOperationBase diagnostics using.' }
@@ -2095,6 +2096,47 @@ $disposeReplacement = & $normalize $disposeReplacement
 if (([regex]::Matches($poolBlock,[regex]::Escape($disposeAnchor.TrimEnd()))).Count -ne 1) { throw 'Expected one PinnedBlockMemoryPool owner Dispose method.' }
 $poolBlock = $poolBlock.Replace($disposeAnchor.TrimEnd(),$disposeReplacement.TrimEnd())
 [IO.File]::WriteAllText($memoryPoolBlockPath,$poolBlock,[Text.UTF8Encoding]::new($false))
+
+# Record the exact next owner taking each returned 4KB block. Together with
+# the Dispose log this distinguishes stale reads before reuse from legitimate
+# accesses made after a later operation re-rents the same physical address.
+$pool = [IO.File]::ReadAllText($memoryPoolPath).Replace($crlf,$lf)
+$dequeueAnchor = @'
+            // block successfully taken from the stack - return it
+            return block;
+'@
+$dequeueAnchor = & $normalize $dequeueAnchor
+$dequeueReplacement = @'
+            // block successfully taken from the stack - return it
+            using (var rentHandle = block.Memory.Pin())
+            {
+                Console.Error.WriteLine(
+                    "IIS-PBUFFER-MEMORY-POOL-RENT address=0x" +
+                    unchecked((ulong)(nuint)rentHandle.Pointer).ToString("X", System.Globalization.CultureInfo.InvariantCulture) +
+                    " length=" + block.Memory.Length.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            }
+            return block;
+'@
+$dequeueReplacement = & $normalize $dequeueReplacement
+if (([regex]::Matches($pool,[regex]::Escape($dequeueAnchor.TrimEnd()))).Count -ne 1) { throw 'Expected one pinned-pool dequeue return.' }
+$pool = $pool.Replace($dequeueAnchor.TrimEnd(),$dequeueReplacement.TrimEnd())
+
+$allocateAnchor = '        return new MemoryPoolBlock(this, BlockSize);'
+$allocateReplacement = @'
+        var allocatedBlock = new MemoryPoolBlock(this, BlockSize);
+        using (var rentHandle = allocatedBlock.Memory.Pin())
+        {
+            Console.Error.WriteLine(
+                "IIS-PBUFFER-MEMORY-POOL-RENT address=0x" +
+                unchecked((ulong)(nuint)rentHandle.Pointer).ToString("X", System.Globalization.CultureInfo.InvariantCulture) +
+                " length=" + allocatedBlock.Memory.Length.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        }
+        return allocatedBlock;
+'@
+$allocateReplacement = & $normalize $allocateReplacement
+if (([regex]::Matches($pool,[regex]::Escape($allocateAnchor))).Count -ne 1) { throw 'Expected one pinned-pool new block allocation.' }
+$pool = $pool.Replace($allocateAnchor,$allocateReplacement.TrimEnd())
+[IO.File]::WriteAllText($memoryPoolPath,$pool,[Text.UTF8Encoding]::new($false))
 
 if (Test-Path $markerPath) { throw "Refusing to overwrite existing managed marker source: $markerPath" }
 [IO.File]::WriteAllText($markerPath,$markerSource,[Text.UTF8Encoding]::new($false))

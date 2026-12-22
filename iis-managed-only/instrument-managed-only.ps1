@@ -2065,7 +2065,7 @@ $io = [IO.File]::ReadAllText($ioPath).Replace($crlf,$lf)
 $advanceAnchor = '                    _bodyOutput.Reader.AdvanceTo(buffer.End);'
 if (([regex]::Matches($io,[regex]::Escape($advanceAnchor))).Count -ne 1) { throw 'Expected one output reader AdvanceTo boundary.' }
 $io = $io.Replace($advanceAnchor,$advanceAnchor + $lf +
-'                    IisManagedTtdMarkers.MarkPayloadPoolReturnForLastPending();')
+'                    Microsoft.AspNetCore.Server.IIS.Core.IO.IisManagedTtdMarkers.MarkPayloadPoolReturnForLastPending();')
 [IO.File]::WriteAllText($ioPath,$io,[Text.UTF8Encoding]::new($false))
 
 # Log actual 4KB block leases returned by IIS PinnedBlockMemoryPool, including

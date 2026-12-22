@@ -11,7 +11,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: iis-native-api-call-window-${{ github.ref }}
+  group: iis-native-api-call-window-targeted-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -225,6 +225,7 @@ jobs:
             '-TargetFramework',$env:TARGET_FRAMEWORK,
             '-Port','8087',
             '-ClientSeconds','20',
+            '-DirectStackTtdProbe',
             '-EvidenceName','concurrent-gcpressure'
           )
           $trace = Join-Path $env:RUNNER_TEMP 'iis-fiber-native-descriptor.run'
@@ -232,7 +233,18 @@ jobs:
           & $windowsPowerShell @arguments
           if ($LASTEXITCODE -ne 0) { throw "Fiber stale-descriptor validation failed with exit code $LASTEXITCODE." }
 
-      - name: Replay all pending descriptor ranges and detect attribution ambiguity
+      - name: Upload raw trace and probe evidence before replay
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: iis-net11-server2022-direct-stack-raw-evidence
+          path: |
+            iis-async-chunk-lifetime/evidence/concurrent-gcpressure/**
+          if-no-files-found: warn
+          retention-days: 7
+          compression-level: 0
+
+      - name: Replay one production 112-descriptor range and detect attribution ambiguity
         if: always()
         shell: pwsh
         run: |
@@ -259,6 +271,20 @@ jobs:
           $apiCallRecords = @($pending | Where-Object { $_ -match 'IIS-NATIVE-API-CALL event=CALL ' })
           if ($pendingOperations.Count -eq 0) { throw 'No pending operation records were found across the captured IIS requests.' }
           if ($apiCallRecords.Count -eq 0) { throw 'No native API-call records were found; cannot disambiguate stack reuse.' }
+
+          # The direct production probe intentionally produces one 112-entry stackalloc
+          # descriptor array. Replay only that target range, while retaining every API-call
+          # marker from the same focused run so overlapping WriteEntityChunks calls remain
+          # visible and can be correlated with native reads.
+          $targetPending = @($pendingOperations | Where-Object {
+            $_ -match 'chunks=112(?:\s|$)'
+          } | Select-Object -First 1)
+          if ($targetPending.Count -ne 1) {
+            throw "Expected one 112-descriptor stack target; found $($targetPending.Count)."
+          }
+          $pendingOperations = $targetPending
+          $pending = @($pendingOperations + $apiCallRecords) | Sort-Object -Unique
+          Write-Host "TARGETED_TTD_PENDING=$($pendingOperations[0]) API_CALL_RECORDS=$($apiCallRecords.Count)"
 
           $pendingPath = Join-Path $evidence 'all-pending-operations.log'
           Set-Content -LiteralPath $pendingPath -Value $pending -Encoding UTF8

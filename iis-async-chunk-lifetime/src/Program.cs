@@ -93,14 +93,21 @@ app.MapGet("/stream-segments", async (HttpContext context) =>
     // StreamPipeWriter/OutputProducer contributes one fewer non-empty sequence segment than this logical count; the Windows observer asserts the actual descriptor count.
     var segmentSize = ParseBounded(context.Request.Query["segmentSize"].ToString(), 65536, 4096, 1048576);
     var segments = ParseBounded(context.Request.Query["segments"].ToString(), 256, 17, 512);
+    var batchSegments = ParseBounded(context.Request.Query["batchSegments"].ToString(), segments, 1, segments);
     var writer = context.Response.BodyWriter;
     for (var i = 0; i < segments && !context.RequestAborted.IsCancellationRequested; i++)
     {
         var memory = writer.GetMemory(segmentSize);
         memory.Span[..segmentSize].Fill((byte)'S');
         writer.Advance(segmentSize);
+
+        // Recreate the original batched FlushAsync schedule: the old sequence-21
+        // trace issued one async native response write per seven logical segments.
+        if ((i + 1) % batchSegments == 0 || i + 1 == segments)
+        {
+            await writer.FlushAsync(context.RequestAborted);
+        }
     }
-    await writer.FlushAsync(context.RequestAborted);
 });
 
 

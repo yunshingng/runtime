@@ -115,7 +115,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $raw = Join-Path $env:RUNNER_TEMP 'iis-pbuffer-raw'
           $trace = Join-Path $raw 'iis-worker.ttd.run'
-          $nativeLog = Join-Path $raw 'shared-target-ranges-native-log.txt'
+          $nativeLog = Join-Path $raw 'postrelease-stack-native-log.txt'
           $lab = Join-Path $env:GITHUB_WORKSPACE 'iis-async-chunk-lifetime'
           $analysis = Join-Path $env:RUNNER_TEMP 'iis-pbuffer-postrelease-stack-analysis'
 

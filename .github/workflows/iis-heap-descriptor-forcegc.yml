@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   heap-descriptor-postfixed-forcegc:
-    name: 224-chunk production heap descriptor post-fixed probe
+    name: 240-chunk production heap descriptor post-fixed probe
     runs-on: windows-2022
     timeout-minutes: 120
     env:
@@ -273,15 +273,15 @@ jobs:
           if ($pendingOperations.Count -eq 0) { throw 'No pending operation records were found across the captured IIS requests.' }
           if ($apiCallRecords.Count -eq 0) { throw 'No native API-call records were found; cannot disambiguate stack reuse.' }
 
-          # The direct production probe intentionally produces one 224-entry heap descriptor
-          # array using the production fixed(array) branch. Replay only that target range, while retaining every API-call
+          # The direct production probe emits 240-entry heap descriptor batches using
+          # the production fixed(array) branch on the observed IIS/.NET 11 runtime. Replay only that target range, while retaining every API-call
           # marker from the same focused run so overlapping WriteEntityChunks calls remain
           # visible and can be correlated with native reads.
           $targetPending = @($pendingOperations | Where-Object {
-            $_ -match 'chunks=224(?:\s|$)'
+            $_ -match 'chunks=240(?:\s|$)'
           } | Select-Object -First 1)
           if ($targetPending.Count -ne 1) {
-            throw "Expected one 224-descriptor production heap target; found $($targetPending.Count)."
+            throw "Expected one 240-descriptor production heap target; found $($targetPending.Count)."
           }
           $pendingOperations = $targetPending
           $targetSequence = [int]([regex]::Match($pendingOperations[0], 'sequence=(\d+)').Groups[1].Value)

@@ -273,7 +273,7 @@ jobs:
           $pairedApiCalls = @($apiCalls | Where-Object { $_.has_interval -eq 'true' })
           $apiCallPairs = $pairedApiCalls.Count
           $firstPairedSequence = if ($apiCallPairs -gt 0) {
-            [int](($pairedApiCalls | Measure-Object -Property sequence -Minimum).Minimum)
+            [int](($pairedApiCalls | ForEach-Object { [int]$_.sequence } | Measure-Object -Minimum).Minimum)
           } else { [int]::MaxValue }
           # The IIS health endpoint executes before TTD attaches. Its entry/exit
           # marker writes therefore cannot be present in the trace. Accept only a

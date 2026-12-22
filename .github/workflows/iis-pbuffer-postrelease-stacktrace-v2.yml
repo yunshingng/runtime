@@ -134,6 +134,23 @@ jobs:
           if (-not (Test-Path -LiteralPath $eventsCsv)) { throw 'pbuffer-event-attribution.csv missing.' }
 
           $events = @(Import-Csv -LiteralPath $eventsCsv)
+          $pbufferRows = @(Import-Csv -LiteralPath $pbufferCsv)
+          $allOwnerReleaseReads = @($events | Where-Object {
+            $_.access -eq 'READ' -and $_.owners_after_release -ne '' -and $_.owners_before_release -eq ''
+          })
+          $criticalKeys = @{}
+          foreach ($event in $allOwnerReleaseReads) {
+            $criticalKeys["$($event.access_sequence)/$($event.access_step)/$($event.address)/$($event.size)/$($event.access)/$($event.thread_id)/$($event.pc)"] = $true
+          }
+          $criticalStackRows = @($pbufferRows | Where-Object {
+            $key = "$($_.access_sequence)/$($_.access_step)/$($_.address)/$($_.size)/$($_.access)/$($_.thread_id)/$($_.pc)"
+            $criticalKeys.ContainsKey($key)
+          } | Group-Object {
+            "$($_.access_sequence)/$($_.access_step)/$($_.address)/$($_.size)/$($_.access)/$($_.thread_id)/$($_.pc)"
+          } | ForEach-Object { $_.Group | Select-Object -First 1 })
+          if ($criticalStackRows.Count -gt 0) {
+            $criticalStackRows | Export-Csv -NoTypeInformation -Encoding UTF8 (Join-Path $analysis 'all-owner-release-read-stack-samples.csv')
+          }
           $records = @(Get-Content -LiteralPath $nativeLog)
           $pending = @($records | Where-Object { $_ -match 'IIS-NATIVE-PENDING-TRACE event=PENDING ' })
           $apiCalls = @($records | Where-Object { $_ -match 'IIS-NATIVE-API-CALL event=CALL ' })
@@ -169,6 +186,8 @@ jobs:
             unmappedReadsAfterRelease = $unmappedAfterRelease.Count
             crossOperationReuseReads = $crossReuse.Count
             readsInsideAnyNativeApiCallAfterRelease = $activeApiAfterRelease.Count
+            readsAfterAllRecordedOwnersReleased = $allOwnerReleaseReads.Count
+            stackSampleRows = $criticalStackRows.Count
             nativeReadAfterReleaseSamples = @($nativeAfterRelease | Select-Object -First 100)
             unmappedAfterReleaseSamples = @($unmappedAfterRelease | Select-Object -First 100)
             crossOperationReuseSamples = @($crossReuse | Select-Object -First 100)
@@ -187,7 +206,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: iis-net11-pbuffer-postrelease-stack-analysis
-          path: ${{ runner.temp }}/iis-pbuffer-crossop-analysis/**
+          path: ${{ runner.temp }}/iis-pbuffer-postrelease-stack-analysis/**
           if-no-files-found: warn
           retention-days: 7
           compression-level: 6

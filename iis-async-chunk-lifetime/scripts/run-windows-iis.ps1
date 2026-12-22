@@ -504,9 +504,12 @@ if ($FiberStaleDescriptorProbe) {
     }
 
     if ($DirectStackTtdProbe) {
-        $stage = 'direct-production-stackalloc-single-write-ttd-probe'
+        $stage = 'direct-production-stackalloc-pending-112-chunk-ttd-probe'
         Say "STAGE=$stage"
-        Run-IntegrityCase 'direct-production-stackalloc-single-write' '/direct-write?size=278528' 'segments' 1 65536 128 17 16384
+        # Use the same known-pending 112-descriptor workload as the Fiber probe,
+        # but do NOT enable the Fiber substitution. This exercises the real managed
+        # stackalloc pointer passed by NativeMethods into ANCM.
+        Run-IntegrityCase 'direct-production-stackalloc-pending-112-chunks' '/stream-segments?segments=19&segmentSize=458752' 'segments' 1 65536 128 19 458752
     } elseif ($FiberStaleDescriptorProbe) {
         $stage = 'fiber-stack-reclaim-descriptor-probe'
         Say "STAGE=$stage"

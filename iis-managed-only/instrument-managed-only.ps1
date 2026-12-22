@@ -318,6 +318,12 @@ $invokeAnchor = & $normalize $invokeAnchor
 if (([regex]::Matches($operation,[regex]::Escape($invokeAnchor.TrimEnd()))).Count -ne 1) { throw 'Expected one AsyncIOOperation.Invoke body.' }
 $invokeReplacement = @'
         var completed = InvokeOperation(out var hr, out var bytes);
+        if (!completed && this is AsyncWriteOperationBase writeOperation)
+        {
+            // First diagnostic operation after the stackalloc-owning method returns.
+            // TTD uses this as the exact start of the post-return observation window.
+            IisManagedTtdMarkers.MarkInvokeOperationReturn(writeOperation);
+        }
         if (completed)
         {
             return Complete(hr, bytes);
@@ -1667,6 +1673,16 @@ internal static class IisManagedTtdMarkers
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static int AllocateSequence() => Interlocked.Increment(ref _sequence);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void MarkInvokeOperationReturn(AsyncWriteOperationBase operation)
+    {
+        var sequence = operation.DiagnosticSequence;
+        if (sequence > 0 && sequence <= MaxOperations)
+        {
+            Store(ReturnPin, sequence);
+        }
+    }
 
     internal static void MarkPendingReturn(AsyncWriteOperationBase operation)
     {

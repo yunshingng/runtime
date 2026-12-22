@@ -13,7 +13,7 @@ permissions:
 
 concurrency:
   group: iis-pbuffer-pool-return-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   native-api-call-window:

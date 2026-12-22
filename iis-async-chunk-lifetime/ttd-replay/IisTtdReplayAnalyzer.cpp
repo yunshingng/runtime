@@ -216,6 +216,7 @@ struct PayloadEventAttribution
     std::string instructionBytes;
     std::string activeApiSequences;
     std::set<LONG> ownersBeforeManagedReturn;
+    std::set<LONG> ownersBeforeRelease;
     std::set<LONG> ownersAfterRelease;
     std::set<LONG> ownersAfterGc;
     std::set<LONG> ownersAfterCompletionExit;
@@ -979,6 +980,8 @@ int main(int argc, char** argv)
                         phaseName == "AFTER_COMPLETION_EXIT";
                     const bool afterGc = phaseName == "AFTER_GC_BEFORE_COMPLETION_EXIT" ||
                         phaseName == "AFTER_COMPLETION_EXIT";
+                    if (!afterRelease)
+                        attribution.ownersBeforeRelease.insert(payload.sequence);
 
                     pbufferOutput << std::dec << payload.sequence << "," << payload.index << ","
                         << "0x" << std::hex << payload.address << std::dec << "," << payload.length << ","
@@ -1057,7 +1060,7 @@ int main(int argc, char** argv)
         const auto eventAttributionPath = std::filesystem::path(outputPath).parent_path() / "pbuffer-event-attribution.csv";
         std::ofstream eventAttributionOutput(eventAttributionPath, std::ios::out | std::ios::trunc);
         if (!eventAttributionOutput) throw std::runtime_error("Cannot create pBuffer event attribution CSV.");
-        eventAttributionOutput << "access_sequence,access_step,address,size,access,pc,module,instruction_bytes,thread_id,active_api_call_sequences,owners_before_managed_return,owners_after_release,owners_after_gc,owners_after_completion_exit,cross_operation_reuse\n";
+        eventAttributionOutput << "access_sequence,access_step,address,size,access,pc,module,instruction_bytes,thread_id,active_api_call_sequences,owners_before_managed_return,owners_before_release,owners_after_release,owners_after_gc,owners_after_completion_exit,cross_operation_reuse\n";
         size_t crossOperationReuseReads = 0;
         size_t uniquePhysicalReads = 0;
         size_t uniquePhysicalReadsAfterRelease = 0;
@@ -1066,7 +1069,7 @@ int main(int argc, char** argv)
             const auto [accessSequence, accessStep, address, size, accessKind, threadId, pc] = key;
             const bool isRead = accessKind == static_cast<int>(DataAccessType::Read);
             const bool crossReuse = !attribution.ownersAfterRelease.empty() &&
-                !attribution.ownersBeforeManagedReturn.empty();
+                !attribution.ownersBeforeRelease.empty();
             if (isRead) ++uniquePhysicalReads;
             if (isRead && !attribution.ownersAfterRelease.empty()) ++uniquePhysicalReadsAfterRelease;
             if (isRead && crossReuse) ++crossOperationReuseReads;
@@ -1091,6 +1094,7 @@ int main(int argc, char** argv)
                 << threadId << ","
                 << "\"" << attribution.activeApiSequences << "\","
                 << "\"" << JoinOwners(attribution.ownersBeforeManagedReturn) << "\","
+                << "\"" << JoinOwners(attribution.ownersBeforeRelease) << "\","
                 << "\"" << JoinOwners(attribution.ownersAfterRelease) << "\","
                 << "\"" << JoinOwners(attribution.ownersAfterGc) << "\","
                 << "\"" << JoinOwners(attribution.ownersAfterCompletionExit) << "\","

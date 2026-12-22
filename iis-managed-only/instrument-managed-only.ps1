@@ -15,6 +15,7 @@ $webSocketWritePath = Join-Path $AspNetCoreRoot 'src\Servers\IIS\IIS\src\Core\IO
 $writePath = Join-Path $AspNetCoreRoot 'src\Servers\IIS\IIS\src\Core\IO\AsyncIOEngine.Write.cs'
 $markerPath = Join-Path $AspNetCoreRoot 'src\Servers\IIS\IIS\src\Core\IO\IisManagedTtdMarkers.cs'
 $ioPath = Join-Path $AspNetCoreRoot 'src\Servers\IIS\IIS\src\Core\IISHttpContext.IO.cs'
+$serverPath = Join-Path $AspNetCoreRoot 'src\Servers\IIS\IIS\src\Core\IISHttpServer.cs'
 $memoryPoolBlockPath = Join-Path $AspNetCoreRoot 'src\Shared\Buffers.MemoryPool\MemoryPoolBlock.cs'
 $memoryPoolPath = Join-Path $AspNetCoreRoot 'src\Shared\Buffers.MemoryPool\PinnedBlockMemoryPool.cs'
 
@@ -2067,6 +2068,18 @@ if (([regex]::Matches($io,[regex]::Escape($advanceAnchor))).Count -ne 1) { throw
 $io = $io.Replace($advanceAnchor,$advanceAnchor + $lf +
 '                    Microsoft.AspNetCore.Server.IIS.Core.IO.IisManagedTtdMarkers.MarkPayloadPoolReturnForLastPending();')
 [IO.File]::WriteAllText($ioPath,$io,[Text.UTF8Encoding]::new($false))
+
+[IO.File]::WriteAllText($ioPath,$io,[Text.UTF8Encoding]::new($false))
+
+# Record the exact pool selected by IIS DI. This determines whether the Pipe
+# backing memory uses PinnedBlockMemoryPool or the shared ArrayPool path.
+$server = [IO.File]::ReadAllText($serverPath).Replace($crlf,$lf)
+$poolFactoryAnchor = '        _memoryPool = memoryPoolFactory.Create(new MemoryPoolOptions { Owner = "iis" });'
+if (([regex]::Matches($server,[regex]::Escape($poolFactoryAnchor))).Count -ne 1) { throw 'Expected one IIS memory-pool factory creation.' }
+$poolFactoryReplacement = $poolFactoryAnchor + $lf +
+'        System.Console.Error.WriteLine("IIS-MEMORY-POOL-FACTORY factory=" + memoryPoolFactory.GetType().AssemblyQualifiedName + " pool=" + _memoryPool.GetType().AssemblyQualifiedName + " maxBufferSize=" + _memoryPool.MaxBufferSize.ToString(System.Globalization.CultureInfo.InvariantCulture));'
+$server = $server.Replace($poolFactoryAnchor,$poolFactoryReplacement)
+[IO.File]::WriteAllText($serverPath,$server,[Text.UTF8Encoding]::new($false))
 
 # Log actual 4KB block leases returned by IIS PinnedBlockMemoryPool, including
 # the pinned memory base address used by the pBuffer descriptors.

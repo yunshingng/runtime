@@ -59,16 +59,16 @@ jobs:
           $pBuffers = @($records | Where-Object { $_ -match 'IIS-NATIVE-PBUFFER-RANGE ' })
 
           $targetLine = @($pending | Where-Object {
-            $_ -match 'sequence=7(?:\\s|$)' -and $_ -match 'chunks=240(?:\\s|$)'
+            $_ -match 'sequence=7(?:\s|$)' -and $_ -match 'chunks=240(?:\s|$)'
           })
           if ($targetLine.Count -ne 1) {
-            $candidates = @($pending | Where-Object { $_ -match 'chunks=240(?:\\s|$)' })
+            $candidates = @($pending | Where-Object { $_ -match 'chunks=240(?:\s|$)' })
             throw "Expected original sequence 7 with 240 heap chunks; exact=$($targetLine.Count), other240=$($candidates.Count)."
           }
           $targetSequence = 7
-          $targetRanges = @($pBuffers | Where-Object { $_ -match 'IIS-NATIVE-PBUFFER-RANGE sequence=7(?:\\s|$)' })
+          $targetRanges = @($pBuffers | Where-Object { $_ -match 'IIS-NATIVE-PBUFFER-RANGE sequence=7(?:\s|$)' })
           if ($targetRanges.Count -ne 240) { throw "Expected 240 pBuffer ranges for sequence 7; found $($targetRanges.Count)." }
-          $targetCall = @($apiCalls | Where-Object { $_ -match 'sequence=7(?:\\s|$)' })
+          $targetCall = @($apiCalls | Where-Object { $_ -match 'sequence=7(?:\s|$)' })
           if ($targetCall.Count -ne 1) { throw "Expected one API call record for sequence 7; found $($targetCall.Count)." }
 
           $nativeLog = Join-Path $raw 'heap-sequence-7-native-log.txt'
@@ -86,7 +86,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $lab = Join-Path $env:GITHUB_WORKSPACE 'iis-async-chunk-lifetime'
           $analysis = Join-Path $env:RUNNER_TEMP 'heap-sequence-7-ttd-analysis'
-          & (Join-Path $lab 'scripts\\run-ttd-replay-analysis.ps1') -LabRoot $lab -TracePath $env:HEAP_TRACE -NativeLogPath $env:HEAP_NATIVE_LOG -OutputDirectory $analysis
+          & (Join-Path $lab 'scripts\run-ttd-replay-analysis.ps1') -LabRoot $lab -TracePath $env:HEAP_TRACE -NativeLogPath $env:HEAP_NATIVE_LOG -OutputDirectory $analysis
           if ($LASTEXITCODE -ne 0) { throw "TTD replay analysis failed: $LASTEXITCODE" }
 
           $descriptorCsv = Join-Path $analysis 'descriptor-accesses.csv'
@@ -94,7 +94,7 @@ jobs:
           $rows = @(Import-Csv -LiteralPath $descriptorCsv)
           $apiRows = @(Import-Csv -LiteralPath $apiCsv)
           $targetRows = @($rows | Where-Object { [int]$_.sequence -eq 7 })
-          $nativePattern = '(?i)(aspnetcorev2_inprocess|aspnetcorev2|iiscore|w3core|httpapi|webengine|webengine4)\\.dll'
+          $nativePattern = '(?i)(aspnetcorev2_inprocess|aspnetcorev2|iiscore|w3core|httpapi|webengine|webengine4)\.dll'
           $afterGc = @($targetRows | Where-Object { $_.phase -eq 'AFTER_POST_GC_BEFORE_CALLBACK' })
           $afterGcReads = @($afterGc | Where-Object { $_.access -eq 'READ' })
           $nativeAfterGcReads = @($afterGcReads | Where-Object { $_.module -match $nativePattern })

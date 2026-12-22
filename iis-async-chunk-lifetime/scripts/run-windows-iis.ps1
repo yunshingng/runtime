@@ -926,6 +926,7 @@ if ($FiberStaleDescriptorProbe) {
     $stack = @($pending | Where-Object { $_ -match 'branch=stack' })
     $heap = @($pending | Where-Object { $_ -match 'branch=heap' })
     $heapCollected = @($heap | Where-Object { $_ -match 'weakAliveAfterGC=False' })
+    $heapInvalidated = @($heap | Where-Object { $_ -match 'weakAliveAfterGC=False|descriptorMovedAfterGC=True' })
     $stackReturned = @($stack | Where-Object { $_ -match 'methodReturned=True|bytesChangedAfterReturn=True' })
     $stackSmall = @($stack | Where-Object { if ($_ -match 'chunks=(\d+)') { $chunkCount = [int]$Matches[1]; $chunkCount -ge 8 -and $chunkCount -lt 128 } })
     $heapLarge = @($heap | Where-Object { $_ -match 'chunks=(\d+)' -and [int]$Matches[1] -ge 128 })
@@ -944,6 +945,17 @@ if ($FiberStaleDescriptorProbe) {
         }
         if (@($stack | Where-Object { $_ -notmatch 'chunks=(\d+)' -or [int]$Matches[1] -ge 128 }).Count -gt 0) {
             [void]$caseFailures.Add('A direct production stack sample did not stay below the 128-descriptor stackalloc threshold.')
+        }
+    } elseif ($DirectHeapTtdProbe) {
+        $directHeapTarget = @($heap | Where-Object {
+            $_ -match 'chunks=(\d+)' -and [int]$Matches[1] -eq 224
+        })
+        if ($directHeapTarget.Count -eq 0) {
+            [void]$caseFailures.Add('No pending 224-descriptor production heap-array sample was observed.')
+        }
+        $forcedGcTarget = @($directHeapTarget | Where-Object { $_ -match 'forcedGcExecuted=true' })
+        if ($forcedGcTarget.Count -eq 0) {
+            [void]$caseFailures.Add('The production heap descriptor array was not observed through the forced-GC pending window.')
         }
     } elseif ($FiberStaleDescriptorProbe) {
         if ($stack.Count -eq 0) { [void]$caseFailures.Add('No pending stack-descriptor samples were observed by the Fiber probe workload.') }
@@ -1010,6 +1022,7 @@ if ($FiberStaleDescriptorProbe) {
         pointerReadAfterReturn = $false
         heapPending = $heap.Count
         heapArrayCollectedWhilePending = $heapCollected.Count
+        heapArrayInvalidatedWhilePending = $heapInvalidated.Count
         w3wpCrashDumps = $dmp.Count
         w3wpApplicationEvents = @($events).Count
         testCaseFailures = $caseFailures.Count

@@ -1199,6 +1199,7 @@ int main(int argc, char** argv)
                 << "\"" << JoinOwners(attribution.ownersAfterRelease) << "\","
                 << "\"" << JoinOwners(attribution.ownersAfterGc) << "\","
                 << "\"" << JoinOwners(attribution.ownersAfterCompletionExit) << "\","
+                << "\"" << JoinOwners(attribution.ownersAfterPoolReturn) << "\","
                 << (crossReuse ? "true" : "false") << "\n";
         }
         eventAttributionOutput.close();
@@ -1206,7 +1207,7 @@ int main(int argc, char** argv)
         const auto callerOutputPath = std::filesystem::path(outputPath).parent_path() / "pbuffer-callers.csv";
         std::ofstream callerOutput(callerOutputPath, std::ios::out | std::ios::trunc);
         if (!callerOutput) throw std::runtime_error("Cannot create pBuffer caller output CSV.");
-        callerOutput << "access_sequence,access_step,address,size,pc,module,instruction_bytes,thread_id,first_return_address,first_return_module,rbp_frame_chain,owners_after_release,owners_after_gc,owners_after_completion_exit\n";
+        callerOutput << "access_sequence,access_step,address,size,pc,module,instruction_bytes,thread_id,first_return_address,first_return_module,rbp_frame_chain,owners_after_release,owners_after_gc,owners_after_completion_exit,owners_after_pool_return\n";
         for (auto const& [key, attribution] : eventAttributions)
         {
             const auto [accessSequence, accessStep, address, size, accessKind, threadId, pc] = key;
@@ -1232,7 +1233,8 @@ int main(int argc, char** argv)
                 << "\"" << attribution.frameChain << "\","
                 << "\"" << JoinOwners(attribution.ownersAfterRelease) << "\","
                 << "\"" << JoinOwners(attribution.ownersAfterGc) << "\","
-                << "\"" << JoinOwners(attribution.ownersAfterCompletionExit) << "\"\n";
+                << "\"" << JoinOwners(attribution.ownersAfterCompletionExit) << "\","
+                << "\"" << JoinOwners(attribution.ownersAfterPoolReturn) << "\"\n";
         }
         callerOutput.close();
 

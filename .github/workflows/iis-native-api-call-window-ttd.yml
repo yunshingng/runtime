@@ -115,6 +115,26 @@ jobs:
           "STOCK_ANCM_SHA256=$nativeHash" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Write-Host "STOCK_ANCM=$modulePath SHA256=$nativeHash"
 
+          # Fingerprint the actual IIS native engine on this OS image. The original
+          # positive sequence-21 trace came from Server 2022, so the replay must
+          # preserve the same iiscore build rather than silently compare 2025 binaries.
+          $iisCorePath = Join-Path $env:WINDIR 'System32\inetsrv\iiscore.dll'
+          if (-not (Test-Path -LiteralPath $iisCorePath)) { throw "iiscore.dll not found: $iisCorePath" }
+          $iisCoreFile = Get-Item -LiteralPath $iisCorePath
+          $iisCoreHash = (Get-FileHash -LiteralPath $iisCorePath -Algorithm SHA256).Hash
+          $iisCoreInfo = [ordered]@{
+            path = $iisCorePath
+            fileVersion = $iisCoreFile.VersionInfo.FileVersion
+            productVersion = $iisCoreFile.VersionInfo.ProductVersion
+            length = $iisCoreFile.Length
+            sha256 = $iisCoreHash
+            osCaption = (Get-CimInstance Win32_OperatingSystem).Caption
+            osBuild = (Get-CimInstance Win32_OperatingSystem).BuildNumber
+          }
+          $iisCoreInfo | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'iiscore-build.json') -Encoding UTF8
+          "IISCORE_SHA256=$iisCoreHash" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "IISCORE_BUILD=$($iisCoreInfo | ConvertTo-Json -Compress)"
+
       - name: Build managed diagnostic IIS assembly
         shell: pwsh
         run: |

@@ -318,11 +318,11 @@ $invokeAnchor = & $normalize $invokeAnchor
 if (([regex]::Matches($operation,[regex]::Escape($invokeAnchor.TrimEnd()))).Count -ne 1) { throw 'Expected one AsyncIOOperation.Invoke body.' }
 $invokeReplacement = @'
         var completed = InvokeOperation(out var hr, out var bytes);
-        if (!completed && this is AsyncWriteOperationBase writeOperation)
+        if (!completed && this is AsyncWriteOperationBase returnedWriteOperation)
         {
             // First diagnostic operation after the stackalloc-owning method returns.
             // TTD uses this as the exact start of the post-return observation window.
-            IisManagedTtdMarkers.MarkInvokeOperationReturn(writeOperation);
+            IisManagedTtdMarkers.MarkInvokeOperationReturn(returnedWriteOperation);
         }
         if (completed)
         {
@@ -696,9 +696,9 @@ $nextPendingReplacement = @'
                     // Mark queued writes whose native call also returns pending.
                     if (nextContinuation == null)
                     {
-                        if (next is AsyncWriteOperationBase writeOperation)
+                        if (next is AsyncWriteOperationBase queuedWriteOperation)
                         {
-                            IisManagedTtdMarkers.MarkPendingReturn(writeOperation);
+                            IisManagedTtdMarkers.MarkPendingReturn(queuedWriteOperation);
                         }
 
                         _runningOperation = next;

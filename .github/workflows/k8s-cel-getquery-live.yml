@@ -63,10 +63,15 @@ jobs:
           kubectl apply -f tools/k8s-cel-getquery-live/namespaces.yaml
           kubectl apply -f tools/k8s-cel-getquery-live/policies.yaml
           kubectl apply -f tools/k8s-cel-getquery-live/bindings.yaml
-          kubectl wait --for=condition=Accepted validatingadmissionpolicy/cel-query-scaled --timeout=90s
-          kubectl wait --for=condition=Accepted validatingadmissionpolicy/cel-query-baseline --timeout=90s
+          wait_failed=0
+          kubectl wait --for=condition=Accepted validatingadmissionpolicy/cel-query-scaled --timeout=90s || wait_failed=1
+          kubectl wait --for=condition=Accepted validatingadmissionpolicy/cel-query-baseline --timeout=90s || wait_failed=1
           kubectl get validatingadmissionpolicy cel-query-scaled cel-query-baseline -o yaml
           kubectl get validatingadmissionpolicybinding -o yaml
+          if [[ "$wait_failed" -ne 0 ]]; then
+            echo "VAP acceptance did not become True within 90 seconds; see status.conditions above."
+            exit 1
+          fi
 
       - name: Run paired baseline and scaled live admission tests
         shell: bash

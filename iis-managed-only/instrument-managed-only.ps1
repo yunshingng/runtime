@@ -14,6 +14,8 @@ $enginePath = Join-Path $AspNetCoreRoot 'src\Servers\IIS\IIS\src\Core\IO\AsyncIO
 $webSocketWritePath = Join-Path $AspNetCoreRoot 'src\Servers\IIS\IIS\src\Core\IO\WebSocketsAsyncIOEngine.Write.cs'
 $writePath = Join-Path $AspNetCoreRoot 'src\Servers\IIS\IIS\src\Core\IO\AsyncIOEngine.Write.cs'
 $markerPath = Join-Path $AspNetCoreRoot 'src\Servers\IIS\IIS\src\Core\IO\IisManagedTtdMarkers.cs'
+$ioPath = Join-Path $AspNetCoreRoot 'src\Servers\IIS\IIS\src\Core\IISHttpContext.IO.cs'
+$memoryPoolBlockPath = Join-Path $AspNetCoreRoot 'src\Shared\Buffers.MemoryPool\MemoryPoolBlock.cs'
 
 $base = [IO.File]::ReadAllText($basePath).Replace($crlf,$lf)
 if (([regex]::Matches($base,[regex]::Escape('using System.Diagnostics;'))).Count -ne 1) { throw 'Expected one AsyncWriteOperationBase diagnostics using.' }
@@ -1230,6 +1232,8 @@ internal static class IisManagedTtdMarkers
     private static readonly int[] CompletionExitMarkers = new int[MaxOperations + 1];
     private static readonly int[] PayloadReleaseMarkers = new int[MaxOperations + 1];
     private static readonly int[] PayloadGcCompleteMarkers = new int[MaxOperations + 1];
+    private static readonly int[] PayloadPoolReturnMarkers = new int[MaxOperations + 1];
+    private static int _lastPendingSequence;
     private static readonly int[] NativeCallEntryMarkers = new int[MaxOperations + 1];
     private static readonly int[] NativeCallExitMarkers = new int[MaxOperations + 1];
 
@@ -1239,6 +1243,7 @@ internal static class IisManagedTtdMarkers
     private static readonly GCHandle CompletionExitPin = GCHandle.Alloc(CompletionExitMarkers, GCHandleType.Pinned);
     private static readonly GCHandle PayloadReleasePin = GCHandle.Alloc(PayloadReleaseMarkers, GCHandleType.Pinned);
     private static readonly GCHandle PayloadGcCompletePin = GCHandle.Alloc(PayloadGcCompleteMarkers, GCHandleType.Pinned);
+    private static readonly GCHandle PayloadPoolReturnPin = GCHandle.Alloc(PayloadPoolReturnMarkers, GCHandleType.Pinned);
     private static readonly GCHandle NativeCallEntryPin = GCHandle.Alloc(NativeCallEntryMarkers, GCHandleType.Pinned);
     private static readonly GCHandle NativeCallExitPin = GCHandle.Alloc(NativeCallExitMarkers, GCHandleType.Pinned);
 
@@ -1251,7 +1256,7 @@ internal static class IisManagedTtdMarkers
     {
         // Pin marker storage before the first request so static initialization
         // cannot delay the post-InvokeOperation return marker.
-        Console.Error.WriteLine($"IIS-MANAGED-TTD markerArrays return=0x{unchecked((ulong)ReturnPin.AddrOfPinnedObject().ToInt64()):X} postGc=0x{unchecked((ulong)PostGcPin.AddrOfPinnedObject().ToInt64()):X} completionEntry=0x{unchecked((ulong)CompletionEntryPin.AddrOfPinnedObject().ToInt64()):X} completionExit=0x{unchecked((ulong)CompletionExitPin.AddrOfPinnedObject().ToInt64()):X} payloadRelease=0x{unchecked((ulong)PayloadReleasePin.AddrOfPinnedObject().ToInt64()):X} payloadGcComplete=0x{unchecked((ulong)PayloadGcCompletePin.AddrOfPinnedObject().ToInt64()):X}");
+        Console.Error.WriteLine($"IIS-MANAGED-TTD markerArrays return=0x{unchecked((ulong)ReturnPin.AddrOfPinnedObject().ToInt64()):X} postGc=0x{unchecked((ulong)PostGcPin.AddrOfPinnedObject().ToInt64()):X} completionEntry=0x{unchecked((ulong)CompletionEntryPin.AddrOfPinnedObject().ToInt64()):X} completionExit=0x{unchecked((ulong)CompletionExitPin.AddrOfPinnedObject().ToInt64()):X} payloadRelease=0x{unchecked((ulong)PayloadReleasePin.AddrOfPinnedObject().ToInt64()):X} payloadGcComplete=0x{unchecked((ulong)PayloadGcCompletePin.AddrOfPinnedObject().ToInt64()):X} payloadPoolReturn=0x{unchecked((ulong)PayloadPoolReturnPin.AddrOfPinnedObject().ToInt64()):X}");
     }
 #pragma warning restore CA2255
 
@@ -1901,6 +1906,7 @@ internal static class IisManagedTtdMarkers
         // Protect independent descriptor pages and, when explicitly requested,
         // schedule a one-shot overwrite of the original expired stack descriptors.
         operation.DiagnosticPending = true;
+        Volatile.Write(ref _lastPendingSequence, sequence);
         ProtectGuardPageAfterReturn(sequence);
         PoisonGuardPageDescriptors(sequence, operation);
         PublishReturnBoundary(sequence);
@@ -1924,6 +1930,7 @@ internal static class IisManagedTtdMarkers
         var completionExitMarker = SlotAddress(CompletionExitPin, sequence);
         var payloadReleaseMarker = SlotAddress(PayloadReleasePin, sequence);
         var payloadGcCompleteMarker = SlotAddress(PayloadGcCompletePin, sequence);
+        var payloadPoolReturnMarker = SlotAddress(PayloadPoolReturnPin, sequence);
 
         if (!operation.DiagnosticHeapArray)
         {
@@ -1931,7 +1938,7 @@ internal static class IisManagedTtdMarkers
                 $"IIS-PENDING-STACK-PROBE sequence={sequence} chunks={chunks} bufferBytes={operation.DiagnosticBufferLength} markerExists={operation.DiagnosticPoisonMarkerExists.ToString().ToLowerInvariant()} poisonApplied={operation.DiagnosticPoisonApplied.ToString().ToLowerInvariant()} descriptors={Hex(address)}");
         }
         Console.Error.WriteLine(
-            $"IIS-NATIVE-PENDING-TRACE event=PENDING sequence={sequence} operationType={operation.GetType().FullName} handler=0x0 descriptors={Hex(address)} chunks={chunks} descriptorSize={elementSize} returnMarker={Hex(returnMarker)} postGcMarker={Hex(postGcMarker)} completionEntryMarker={Hex(completionEntryMarker)} completionExitMarker={Hex(completionExitMarker)} payloadReleaseMarker={Hex(payloadReleaseMarker)} payloadGcCompleteMarker={Hex(payloadGcCompleteMarker)} tick={Environment.TickCount64} hr=0x00000000");
+            $"IIS-NATIVE-PENDING-TRACE event=PENDING sequence={sequence} operationType={operation.GetType().FullName} handler=0x0 descriptors={Hex(address)} chunks={chunks} descriptorSize={elementSize} returnMarker={Hex(returnMarker)} postGcMarker={Hex(postGcMarker)} completionEntryMarker={Hex(completionEntryMarker)} completionExitMarker={Hex(completionExitMarker)} payloadReleaseMarker={Hex(payloadReleaseMarker)} payloadGcCompleteMarker={Hex(payloadGcCompleteMarker)} payloadPoolReturnMarker={Hex(payloadPoolReturnMarker)} tick={Environment.TickCount64} hr=0x00000000");
 
         var forceGcRequested = File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-force-descriptor-gc");
         var forcedGcExecuted = false;
@@ -2002,6 +2009,17 @@ internal static class IisManagedTtdMarkers
         if (sequence > 0 && sequence <= MaxOperations) Store(PayloadReleasePin, sequence);
     }
 
+    internal static void MarkPayloadPoolReturnForLastPending()
+    {
+        var sequence = Volatile.Read(ref _lastPendingSequence);
+        if (sequence > 0 && sequence <= MaxOperations)
+        {
+            Store(PayloadPoolReturnPin, sequence);
+            Console.Error.WriteLine("IIS-PBUFFER-POOL-RETURN sequence=" +
+                sequence.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        }
+    }
+
     internal static void MarkPayloadGcComplete(int sequence, nint[]? addresses, WeakReference[]? owners)
     {
         if (sequence <= 0 || sequence > MaxOperations) return;
@@ -2039,6 +2057,44 @@ internal static class IisManagedTtdMarkers
 
 # Persist every marker in the app-pool-writable logs directory as well as console.
 # Keep diagnostic records on stderr; IIS stdout logging captures them under the app-pool-writable logs directory.
+
+// Mark the exact PipeReader.AdvanceTo boundary: after the read buffer has been
+// consumed and its MemoryPoolBlock owners have been returned to the IIS pool.
+$io = [IO.File]::ReadAllText($ioPath).Replace($crlf,$lf)
+$advanceAnchor = '                    _bodyOutput.Reader.AdvanceTo(buffer.End);'
+if (([regex]::Matches($io,[regex]::Escape($advanceAnchor))).Count -ne 1) { throw 'Expected one output reader AdvanceTo boundary.' }
+$io = $io.Replace($advanceAnchor,$advanceAnchor + $lf +
+'                    IisManagedTtdMarkers.MarkPayloadPoolReturnForLastPending();')
+[IO.File]::WriteAllText($ioPath,$io,[Text.UTF8Encoding]::new($false))
+
+// Log actual 4KB block leases returned by IIS PinnedBlockMemoryPool, including
+// the pinned memory base address used by the pBuffer descriptors.
+$poolBlock = [IO.File]::ReadAllText($memoryPoolBlockPath).Replace($crlf,$lf)
+$disposeAnchor = @'
+    public void Dispose()
+    {
+        Pool.Return(this);
+    }
+'@
+$disposeAnchor = & $normalize $disposeAnchor
+$disposeReplacement = @'
+    public void Dispose()
+    {
+        var memory = Memory;
+        using var handle = memory.Pin();
+        var address = (nint)handle.Pointer;
+        var length = memory.Length;
+        Pool.Return(this);
+        Console.Error.WriteLine(
+            "IIS-PBUFFER-MEMORY-POOL-RETURN address=0x" +
+            unchecked((ulong)address).ToString("X") +
+            " length=" + length.ToString(System.Globalization.CultureInfo.InvariantCulture));
+    }
+'@
+$disposeReplacement = & $normalize $disposeReplacement
+if (([regex]::Matches($poolBlock,[regex]::Escape($disposeAnchor.TrimEnd()))).Count -ne 1) { throw 'Expected one PinnedBlockMemoryPool owner Dispose method.' }
+$poolBlock = $poolBlock.Replace($disposeAnchor.TrimEnd(),$disposeReplacement.TrimEnd())
+[IO.File]::WriteAllText($memoryPoolBlockPath,$poolBlock,[Text.UTF8Encoding]::new($false))
 
 if (Test-Path $markerPath) { throw "Refusing to overwrite existing managed marker source: $markerPath" }
 [IO.File]::WriteAllText($markerPath,$markerSource,[Text.UTF8Encoding]::new($false))

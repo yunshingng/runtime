@@ -9,7 +9,7 @@ The kind node image is Kubernetes v1.37.0. The URL getQuery implementation and f
 - Scaled policy: invokes variables.parsedURL.getQuery() inside the requiredQueryKeys.all() comprehension.
 - Baseline policy: evaluates getQuery() once into the parsedQuery composition variable and reuses it.
 - Smoke stage: 65,535-byte URL and 10 iterations.
-- Large stage: 2,499,999-byte URL, 2,499,977-byte RawQuery, 50,000 iterations, four concurrent requests per scenario.
+- Large completion stage: 2,499,999-byte URL, 2,499,977-byte RawQuery, 5,000 iterations, four concurrent requests per scenario. The earlier 50,000-iteration live run is separately archived; all four scaled requests hit the API request context timeout after approximately 34 seconds.
 - The generator checks request size against the 3 MiB cap.
 
 The script records API-server /metrics deltas for process CPU and Go allocations, samples /readyz and a normal namespace GET during each batch, and captures kind control-plane container CPU. The workflow uploads all measurements and cluster diagnostics as an Actions artifact.

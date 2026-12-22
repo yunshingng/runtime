@@ -1,0 +1,63 @@
+name: IIS heap evidence skim
+
+on:
+  push:
+    branches:
+      - research/iis-heap-evidence-skim-20261223
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  skim:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - name: Download original raw test evidence
+        uses: actions/download-artifact@v4
+        with:
+          name: iis-net11-server2022-heap-descriptor-forcegc-raw
+          path: ${{ runner.temp }}/heap-raw
+          run-id: 51143742171
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract small diagnostic files
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'heap-raw'
+          $out = Join-Path $env:RUNNER_TEMP 'heap-skim'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          $patterns = @(
+            'stdout*.log','failure-stdout*.log','*.err.txt','validation-summary.json',
+            'harness-exception-details.json','test-case-failures.txt',
+            'ttd-recorder-exit.txt','iiscore-build.json','native-bridge-install.json',
+            'direct-heap-poison-marker-acl.txt','dotnet-publish.log','iisreset*.txt'
+          )
+          $copied = 0
+          foreach ($pattern in $patterns) {
+            foreach ($file in Get-ChildItem -LiteralPath $root -Filter $pattern -File -Recurse -ErrorAction SilentlyContinue) {
+              if ($file.Length -gt 20MB) { continue }
+              $relative = $file.FullName.Substring($root.Length).TrimStart('\','/')
+              $dest = Join-Path $out $relative
+              New-Item -ItemType Directory -Force -Path (Split-Path $dest -Parent) | Out-Null
+              Copy-Item -LiteralPath $file.FullName -Destination $dest -Force
+              $copied++
+            }
+          }
+          $listing = Get-ChildItem -LiteralPath $root -Recurse -File |
+            Select-Object @{n='path';e={$_.FullName.Substring($root.Length).TrimStart('\','/')}},Length
+          $listing | Export-Csv -NoTypeInformation -Encoding UTF8 (Join-Path $out 'artifact-file-list.csv')
+          "DIAGNOSTIC_FILES_COPIED=$copied" | Set-Content (Join-Path $out 'skim-summary.txt')
+          Get-Content (Join-Path $out 'skim-summary.txt')
+          Get-Content (Join-Path $out 'artifact-file-list.csv') | Select-Object -First 100
+
+      - name: Upload small diagnostic package
+        uses: actions/upload-artifact@v4
+        with:
+          name: iis-heap-descriptor-diagnostic-skim
+          path: ${{ runner.temp }}/heap-skim/**
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 6

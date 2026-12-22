@@ -68,7 +68,7 @@ def payload(namespace, name, url_bytes, iterations, path):
 def submit(path, name):
     t = time.perf_counter()
     try:
-        p = cmd(["kubectl","create","-f",str(path),"--request-timeout=0"], 1800)
+        p = cmd(["kubectl","create","-f",str(path),"--request-timeout=120s"], 1800)
         text = (p.stdout+"\n"+p.stderr).strip()
         created = p.returncode == 0 and "created" in p.stdout.lower()
         if created:
@@ -115,8 +115,12 @@ def main():
     result={"server_version":json.loads(version.stdout).get("serverVersion",{}),"concurrency":a.concurrency}
     run_group("smoke-baseline","cel-query-baseline",1,65_535,10,a.workdir,result)
     run_group("smoke-scaled","cel-query-scaled",1,65_535,10,a.workdir,result)
-    run_group("large-baseline","cel-query-baseline",a.concurrency,2_499_999,50_000,a.workdir,result)
-    run_group("large-scaled","cel-query-scaled",a.concurrency,2_499_999,50_000,a.workdir,result)
+    # The 50k live run exceeded the kube-apiserver request context timeout after
+    # showing strong CPU/allocation amplification. Repeat at 5k to capture complete
+    # admission denial responses while retaining the same 2.5 MB request URL.
+    large_iterations = 5_000
+    run_group("large-baseline","cel-query-baseline",a.concurrency,2_499_999,large_iterations,a.workdir,result)
+    run_group("large-scaled","cel-query-scaled",a.concurrency,2_499_999,large_iterations,a.workdir,result)
     (a.workdir/"live-results.json").write_text(json.dumps(result,indent=2))
     with (a.workdir/"live-summary.csv").open("w",newline="") as f:
         w=csv.writer(f); w.writerow(["scenario","elapsed_seconds","process_cpu_delta_s","alloc_delta_bytes","heap_alloc_after_bytes","readyz_p95_ms","api_get_p95_ms","readyz_failures","api_get_failures","container_cpu_pct_max"])

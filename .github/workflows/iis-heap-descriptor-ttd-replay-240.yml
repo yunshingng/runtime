@@ -1,0 +1,162 @@
+name: IIS heap descriptor post-GC TTD reanalysis (240 chunks)
+
+on:
+  push:
+    branches:
+      - research/iis-heap-descriptor-ttd-replay-240-20261223
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: iis-heap-descriptor-ttd-replay-240-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  replay:
+    name: Replay captured IIS heap descriptor lifetime trace
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - name: Checkout TTD analyzer
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            iis-async-chunk-lifetime
+          sparse-checkout-cone-mode: true
+
+      - name: Download original raw TTD evidence
+        uses: actions/download-artifact@v4
+        with:
+          name: iis-net11-server2022-heap-descriptor-forcegc-raw
+          path: ${{ runner.temp }}/iis-heap-raw
+          repository: yunshingng/runtime
+          run-id: 51143742171
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Replay all 240-chunk heap descriptor owners
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $lab = Join-Path $env:GITHUB_WORKSPACE 'iis-async-chunk-lifetime'
+          $raw = Join-Path $env:RUNNER_TEMP 'iis-heap-raw'
+          $traceFile = Get-ChildItem -LiteralPath $raw -Filter 'iis-worker.ttd.run' -File -Recurse | Select-Object -First 1
+          if (-not $traceFile) { throw 'Raw IIS TTD trace was not downloaded.' }
+          $logFiles = @(Get-ChildItem -LiteralPath $raw -Filter '*stdout*.log' -File -Recurse)
+          if ($logFiles.Count -eq 0) { throw 'No captured IIS stdout log was downloaded.' }
+
+          $records = @()
+          foreach ($file in $logFiles) {
+            $records += @(Get-Content -LiteralPath $file.FullName | Where-Object {
+              $_ -match 'IIS-NATIVE-PENDING-TRACE event=PENDING ' -or
+              $_ -match 'IIS-NATIVE-API-CALL event=CALL ' -or
+              $_ -match 'IIS-NATIVE-PBUFFER-RANGE '
+            })
+          }
+          $records = @($records | Sort-Object -Unique)
+          $allPending = @($records | Where-Object { $_ -match 'IIS-NATIVE-PENDING-TRACE event=PENDING ' })
+          $allApiCalls = @($records | Where-Object { $_ -match 'IIS-NATIVE-API-CALL event=CALL ' })
+          $targetPending = @($allPending | Where-Object { $_ -match 'chunks=240(?:\s|$)' })
+          if ($targetPending.Count -lt 1) {
+            $counts = @($allPending | ForEach-Object {
+              [regex]::Match($_,'chunks=(\d+)').Groups[1].Value
+            } | Group-Object | ForEach-Object { "$($_.Name):$($_.Count)" })
+            throw "No 240-chunk heap operations found. Observed chunk counts: $($counts -join ',')"
+          }
+          if ($allApiCalls.Count -eq 0) { throw 'No native API-call marker records were captured.' }
+
+          $targetSequences = @{}
+          foreach ($line in $targetPending) {
+            $seq = [int]([regex]::Match($line,'sequence=(\d+)').Groups[1].Value)
+            $targetSequences[$seq] = $true
+          }
+          $targetPBuffers = @($records | Where-Object {
+            $_ -match 'IIS-NATIVE-PBUFFER-RANGE ' -and
+            $targetSequences.ContainsKey([int]([regex]::Match($_,'sequence=(\d+)').Groups[1].Value))
+          })
+          $expectedRanges = 0
+          foreach ($line in $targetPending) {
+            $seq = [int]([regex]::Match($line,'sequence=(\d+)').Groups[1].Value)
+            $count = [int]([regex]::Match($line,'chunks=(\d+)').Groups[1].Value)
+            $found = @($targetPBuffers | Where-Object {
+              [int]([regex]::Match($_,'sequence=(\d+)').Groups[1].Value) -eq $seq
+            }).Count
+            if ($found -ne $count) { throw "Sequence $seq expected $count pBuffer ranges, found $found." }
+            $expectedRanges += $count
+          }
+
+          $nativeLog = Join-Path $env:RUNNER_TEMP 'iis-heap-targeted-native-log.txt'
+          Set-Content -LiteralPath $nativeLog -Value @($targetPending + $allApiCalls + $targetPBuffers) -Encoding UTF8
+          Write-Host "TARGET_HEAP_OPERATIONS=$($targetPending.Count)"
+          Write-Host "TARGET_HEAP_SEQUENCES=$(($targetSequences.Keys | Sort-Object) -join ',')"
+          Write-Host "TARGET_PBUFFER_RANGES=$expectedRanges"
+          Write-Host "API_CALL_MARKERS=$($allApiCalls.Count)"
+          Write-Host "TRACE_BYTES=$($traceFile.Length)"
+          Write-Host "NATIVE_LOG=$nativeLog"
+
+          $analysis = Join-Path $env:RUNNER_TEMP 'iis-heap-descriptor-ttd-analysis'
+          & (Join-Path $lab 'scripts\run-ttd-replay-analysis.ps1') -LabRoot $lab -TracePath $traceFile.FullName -NativeLogPath $nativeLog -OutputDirectory $analysis
+          if ($LASTEXITCODE -ne 0) { throw "TTD replay analyzer failed with exit code $LASTEXITCODE." }
+
+          $descriptorCsv = Join-Path $analysis 'descriptor-accesses.csv'
+          $pbufferCsv = Join-Path $analysis 'pbuffer-accesses.csv'
+          $apiCsv = Join-Path $analysis 'api-calls.csv'
+          if (-not (Test-Path -LiteralPath $descriptorCsv)) { throw 'descriptor-accesses.csv missing.' }
+          if (-not (Test-Path -LiteralPath $apiCsv)) { throw 'api-calls.csv missing.' }
+
+          $descriptorRows = @(Import-Csv -LiteralPath $descriptorCsv)
+          $afterReturn = @($descriptorRows | Where-Object { $_.phase -ne 'BEFORE_MANAGED_RETURN' })
+          $nativePattern = '(?i)(aspnetcorev2_inprocess|aspnetcorev2|iiscore|w3core|httpapi|webengine|webengine4)\.dll'
+          $nativeReads = @($afterReturn | Where-Object { $_.access -eq 'READ' -and $_.module -match $nativePattern })
+          $nativeWrites = @($afterReturn | Where-Object { $_.access -in @('WRITE','OVERWRITE') -and $_.module -match $nativePattern })
+          $allPostReturnReads = @($afterReturn | Where-Object { $_.access -eq 'READ' })
+          $apiCalls = @(Import-Csv -LiteralPath $apiCsv)
+          $pairedApiCalls = @($apiCalls | Where-Object { $_.has_interval -eq 'true' })
+          $unpairedInTrace = @($apiCalls | Where-Object { $_.has_interval -ne 'true' })
+          $nativeEvents = @($nativeReads | Group-Object {
+            $_.access_sequence + ':' + $_.access_step + ':' + $_.address + ':' + $_.size + ':' + $_.access + ':' + $_.pc + ':' + $_.thread_id
+          } | ForEach-Object { $_.Group | Select-Object -First 1 })
+          $nativeAfterGc = @($nativeEvents | Where-Object { $_.phase -in @('AFTER_POST_GC_BEFORE_CALLBACK','IN_CALLBACK') })
+          $nativeInsideApi = @($nativeEvents | Where-Object { [int]$_.active_api_call_count -gt 0 })
+          $nativeOutsideApi = @($nativeEvents | Where-Object { [int]$_.active_api_call_count -eq 0 })
+          $moduleCounts = @($afterReturn | Group-Object module | Sort-Object Count -Descending | Select-Object -First 40 | ForEach-Object {
+            [ordered]@{ module=$_.Name; accesses=$_.Count }
+          })
+          $summary = [ordered]@{
+            targetHeapOperations = $targetPending.Count
+            targetHeapSequences = @($targetSequences.Keys | Sort-Object)
+            targetDescriptorCountPerOperation = 240
+            targetPBufferRangeRecords = $expectedRanges
+            apiCallRecords = $allApiCalls.Count
+            pairedApiCallIntervals = $pairedApiCalls.Count
+            unpairedApiCallRecords = $unpairedInTrace.Count
+            descriptorAccessRows = $descriptorRows.Count
+            descriptorAccessRowsAfterManagedReturn = $afterReturn.Count
+            descriptorReadsAfterManagedReturnAllModules = $allPostReturnReads.Count
+            nativeDescriptorReadRowsAfterManagedReturn = $nativeReads.Count
+            nativeDescriptorWriteRowsAfterManagedReturn = $nativeWrites.Count
+            nativeDescriptorUniqueReadsAfterManagedReturn = $nativeEvents.Count
+            nativeDescriptorReadsAfterGc = $nativeAfterGc.Count
+            nativeDescriptorReadsInsideApiCallWindows = $nativeInsideApi.Count
+            nativeDescriptorReadsOutsideApiCallWindows = $nativeOutsideApi.Count
+            topModulesAfterReturn = $moduleCounts
+            descriptorCsv = $descriptorCsv
+            pbufferCsv = if (Test-Path $pbufferCsv) { $pbufferCsv } else { $null }
+            apiCsv = $apiCsv
+            tracePath = $traceFile.FullName
+          }
+          $summaryPath = Join-Path $analysis 'heap-descriptor-ttd-summary.json'
+          $summary | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $summaryPath -Encoding UTF8
+          Write-Host "HEAP_DESCRIPTOR_TTD_SUMMARY=$summaryPath"
+          Get-Content -Raw $summaryPath
+
+      - name: Upload heap descriptor TTD reanalysis
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: iis-net11-heap-descriptor-ttd-replay-240
+          path: ${{ runner.temp }}/iis-heap-descriptor-ttd-analysis/**
+          if-no-files-found: warn
+          retention-days: 7
+          compression-level: 6

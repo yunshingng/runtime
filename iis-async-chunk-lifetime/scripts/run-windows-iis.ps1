@@ -504,12 +504,54 @@ if ($FiberStaleDescriptorProbe) {
     }
 
     if ($DirectStackTtdProbe) {
-        $stage = 'direct-production-stackalloc-pending-112-chunk-ttd-probe'
+        $stage = 'direct-production-stackalloc-post-return-poison-112-chunk-ttd-probe'
         Say "STAGE=$stage"
-        # Use the same known-pending 112-descriptor workload as the Fiber probe,
-        # but do NOT enable the Fiber substitution. This exercises the real managed
-        # stackalloc pointer passed by NativeMethods into ANCM.
-        Run-IntegrityCase 'direct-production-stackalloc-pending-112-chunks' '/stream-segments?segments=19&segmentSize=458752' 'segments' 1 65536 128 19 458752
+
+        # This is the exact production stackalloc pointer captured by the managed
+        # instrumenter. The marker activates a one-shot pBuffer rewrite in
+        # AsyncIOOperation.Invoke immediately after InvokeOperation returns pending.
+        # No Fiber copy or alternate native descriptor array is used.
+        New-Item -ItemType Directory -Force -Path $nativeTraceDirectory | Out-Null
+        $directStackPoisonMarkerPath = Join-Path $nativeTraceDirectory 'enable-poison-stack-descriptors'
+        $directStackPoisonGrant = 'IIS AppPool\\' + $poolName + ':(OI)(CI)RX'
+        & icacls.exe $nativeTraceDirectory /grant $directStackPoisonGrant |
+            Out-File (Join-Path $evidenceRoot 'direct-stack-poison-marker-acl.txt')
+        if ($LASTEXITCODE -ne 0) { throw 'Could not grant the app pool read access to the direct stack-poison marker.' }
+        if (Test-Path -LiteralPath $directStackPoisonMarkerPath) {
+            Remove-Item -LiteralPath $directStackPoisonMarkerPath -Force
+        }
+        'Rewrite the original production stackalloc HTTP_DATA_CHUNK pBuffer fields after InvokeOperation returns.' |
+            Set-Content -LiteralPath $directStackPoisonMarkerPath -Encoding UTF8
+        if (-not (Test-Path -LiteralPath $directStackPoisonMarkerPath)) {
+            throw 'Direct production stack-poison marker was not created.'
+        }
+
+        try {
+            Run-IntegrityCase 'direct-production-stackalloc-post-return-poison-112-chunks' '/stream-segments?segments=19&segmentSize=458752' 'structure-poison-segments' 1 65536 128 19 458752
+        } finally {
+            Remove-Item -LiteralPath $directStackPoisonMarkerPath -Force -ErrorAction SilentlyContinue
+        }
+
+        # A response consisting only of S is a meaningful negative only when the
+        # exact production descriptor rewrite was logged. Otherwise the test is
+        # inconclusive (e.g. the callback won the race or the marker was unreadable).
+        Start-Sleep -Seconds 2
+        $directStackLogFiles = @(Get-ChildItem -LiteralPath $logs -Filter 'stdout*.log' -File -ErrorAction SilentlyContinue)
+        $directStackLogText = ($directStackLogFiles | ForEach-Object {
+            Get-Content -LiteralPath $_.FullName -Raw -ErrorAction SilentlyContinue
+        }) -join "`n"
+        $directStackPoisonAppliedCount = [regex]::Matches(
+            $directStackLogText,
+            'IIS-POST-RETURN-STACK-DESCRIPTOR-REPLACED-INLINE'
+        ).Count
+        $directStackPoisonSkippedCount = [regex]::Matches(
+            $directStackLogText,
+            'IIS-POST-RETURN-STACK-DESCRIPTOR-REPLACE-SKIPPED-INLINE'
+        ).Count
+        Say "DIRECT_PRODUCTION_STACK_POISON_APPLIED=$directStackPoisonAppliedCount SKIPPED=$directStackPoisonSkippedCount"
+        if ($directStackPoisonAppliedCount -lt 1) {
+            throw 'No confirmed overwrite of the exact production stackalloc descriptor array occurred; stale-descriptor consumption result is inconclusive.'
+        }
     } elseif ($FiberStaleDescriptorProbe) {
         $stage = 'fiber-stack-reclaim-descriptor-probe'
         Say "STAGE=$stage"
@@ -889,6 +931,8 @@ if ($FiberStaleDescriptorProbe) {
         stackDescriptorsOutOfScopeWhilePending = $stackReturned.Count
         fiberStaleDescriptorProbeEnabled = [bool]$FiberStaleDescriptorProbe
         directStackTtdProbeEnabled = [bool]$DirectStackTtdProbe
+        directStackPostReturnPoisonApplied = $directStackPoisonAppliedCount
+        directStackPostReturnPoisonEnabled = [bool]$DirectStackTtdProbe
         fiberStaleDescriptorProbeResult = $(if ($poisonCaseResults.Count -gt 0 -and $poisonCaseResults[$poisonCaseResults.Count - 1] -match 'FULL_LENGTH_ALL_Z|TRUNCATED_ALL_Z|MIXED_OR_OTHER') { $poisonCaseResults[$poisonCaseResults.Count - 1] } elseif ($FiberStaleDescriptorProbe) { 'NO_STALE_DESCRIPTOR_EFFECT_OBSERVED' } else { 'NOT_RUN' })
         stackSamplesBelow128 = $stackSmall.Count
         heapSamplesAtLeast128 = $heapLarge.Count

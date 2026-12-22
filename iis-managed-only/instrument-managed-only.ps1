@@ -896,10 +896,10 @@ $engine = $engine.Replace($assertAnchor,$assertAnchor + $lf +
 '                diagnosticSequence = writeOperation.DiagnosticSequence;' + $lf +
 '                IisManagedTtdMarkers.MarkCompletionEntry(diagnosticSequence);' + $lf +
 '            }')
-$tailAnchor = '        continuation.Invoke();' + $lf + '        nextContinuation?.Invoke();'
-if (([regex]::Matches($engine,[regex]::Escape($tailAnchor))).Count -ne 1) { throw 'Expected one NotifyCompletion tail.' }
-$engine = $engine.Replace($tailAnchor,$tailAnchor + $lf +
-'        IisManagedTtdMarkers.MarkCompletionExit(diagnosticSequence);')
+$completeAnchor = '            continuation = _runningOperation.Complete(hr, bytes);'
+if (([regex]::Matches($engine,[regex]::Escape($completeAnchor))).Count -ne 1) { throw 'Expected one NotifyCompletion operation Complete call.' }
+$engine = $engine.Replace($completeAnchor,$completeAnchor + $lf +
+'            IisManagedTtdMarkers.MarkCompletionExit(diagnosticSequence);')
 [IO.File]::WriteAllText($enginePath,$engine,[Text.UTF8Encoding]::new($false))
 
 # WebSocket writes bypass AsyncIOEngine.NotifyCompletion and complete through the

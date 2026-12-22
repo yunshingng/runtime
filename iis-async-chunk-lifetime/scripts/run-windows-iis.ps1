@@ -597,7 +597,7 @@ if ($FiberStaleDescriptorProbe) {
         try {
             # Pipe emits 224 non-empty chunks from 225 logical segments; this selects
             # the >=128 heap descriptor path using one response write.
-            Run-IntegrityCase 'direct-production-heap-descriptor-poison-224-chunks' '/stream-segments?segments=225&segmentSize=4096&batchSegments=225' 'structure-poison-segments' 1 65536 128 225 4096
+            Run-IntegrityCase 'direct-production-heap-descriptor-poison-224-chunks' '/stream-segments?segments=225&segmentSize=65536&batchSegments=225' 'structure-poison-segments' 1 65536 128 225 65536
         } finally {
             Remove-Item -LiteralPath $heapPoisonMarkerPath -Force -ErrorAction SilentlyContinue
             Remove-Item -LiteralPath $forceGcMarkerPath -Force -ErrorAction SilentlyContinue

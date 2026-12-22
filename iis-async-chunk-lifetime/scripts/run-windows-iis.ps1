@@ -610,8 +610,1028 @@ if ($FiberStaleDescriptorProbe) {
         }) -join "`n"
         $directHeapPoisonAppliedCount = [regex]::Matches($heapLogText,'IIS-POST-RETURN-HEAP-DESCRIPTOR-REPLACED').Count
         $directHeapPoisonSkippedCount = [regex]::Matches($heapLogText,'IIS-POST-RETURN-HEAP-DESCRIPTOR-REPLACE-SKIPPED').Count
-        $heapObserverLines = @([regex]::Matches($heapLogText,'(?m)^\[IIS-CHUNK-LIFETIME-OBSERVER\].*
+                $heapObserverLines = @([regex]::Matches($heapLogText,'(?m)^\[IIS-CHUNK-LIFETIME-OBSERVER\].*
+        Say "STAGE=$stage"
+        Run-IntegrityCase 'fiber-stack-reclaim-descriptor-probe' '/stream-segments?segments=19&segmentSize=458752' 'structure-poison-segments' 1 65536 128 19 458752
+    } elseif ($UseStockAssembly) {
+        # The Pipe sequence exposes separate stack/heap descriptor counts; assert
+        # threshold classes rather than brittle exact counts.
+        if ($PoisonPendingDescriptors) {
+            Run-IntegrityCase 'structure-poison-stack-descriptor-control' '/stream-segments?segments=19&segmentSize=1048576' 'structure-poison-segments' 1 65536 128 19 1048576
+            Run-IntegrityCase 'structure-poison-heap-descriptor-control' '/stream-segments?segments=243&segmentSize=65536' 'structure-poison-segments' 1 65536 128 243 65536
+        } else {
+            Run-IntegrityCase 'stock-stack-integrity' '/stream-segments?segments=19&segmentSize=1048576' 'segments' 4 65536 128 19 1048576
+            Run-IntegrityCase 'stock-heap-integrity' '/stream-segments?segments=243&segmentSize=65536' 'segments' 4 65536 128 243 65536
+            if (-not $NativeBridgeDiagnosticPath) {
+                # Buffered controls belong only to the uninstrumented baseline. Including
+                # them in the native trace run could contaminate pending-write counts.
+                Run-IntegrityCase 'stock-buffered-stack-control' '/stream-segments?buffered=1&segments=19&segmentSize=1048576' 'segments' 4 65536 128 19 1048576
+                Run-IntegrityCase 'stock-buffered-heap-control' '/stream-segments?buffered=1&segments=243&segmentSize=65536' 'segments' 4 65536 128 243 65536
+            }
+        }
+    } elseif ($DelayedPoisonPendingDescriptors) {
+        # Instrumented managed observer supplies an exact InvokeOperation-return marker.
+        # The native worker mutates only if the post-return descriptor bytes still match
+        # the captured snapshot, avoiding writes into unrelated reused stack/heap objects.
+        Run-IntegrityCase 'delayed-structure-poison-stack-descriptor' '/stream-segments?segments=19&segmentSize=1048576' 'structure-poison-segments' 1 65536 128 19 1048576
+        Run-IntegrityCase 'delayed-structure-poison-heap-descriptor' '/stream-segments?segments=243&segmentSize=65536' 'structure-poison-segments' 1 65536 128 243 65536
+    } elseif ($PostReturnStackDescriptorPoison) {
+        # Runtime behavior proof independent of TTD: compare a clean response to one
+        # whose stack descriptors are cleared after InvokeOperation returns.
+        $stage = 'post-return-poison-baseline'
+        Say "STAGE=$stage"
+        Run-IntegrityCase 'post-return-stack-baseline' '/stream?size=65536&iterations=304' 'stream' 1 65536 304
+        # Use dedicated descriptor pages so the exact pointer passed to IIS remains mapped
+        # while PAGE_GUARD captures any native read after the managed InvokeOperation return.
+        $stackGuardMarkerPath = Join-Path $nativeTraceDirectory 'enable-guard-page-descriptors'
+        $heapGuardMarkerPath = Join-Path $nativeTraceDirectory 'enable-guard-page-heap-descriptors'
+        $guardPoisonMarkerPath = Join-Path $publish 'enable-guard-page-descriptor-poison'
+        New-Item -ItemType Directory -Force -Path $nativeTraceDirectory | Out-Null
+        $guardMarkerReadGrant = 'IIS AppPool\' + $poolName + ':(OI)(CI)RX'
+        & icacls.exe $nativeTraceDirectory /grant $guardMarkerReadGrant | Out-File (Join-Path $evidenceRoot 'guard-marker-acl.txt')
+        if ($LASTEXITCODE -ne 0) { throw 'Could not grant the IIS app pool read access to guard-page marker files.' }
+
+        try {
+            'Use a dedicated guarded descriptor backing for the stack branch.' | Set-Content -Encoding UTF8 $stackGuardMarkerPath
+            if (-not (Test-Path -LiteralPath $stackGuardMarkerPath)) { throw "Stack guard marker was not created: $stackGuardMarkerPath" }
+            $stage = 'post-return-stack-guard-control'
+            Say "STAGE=$stage"
+            Run-IntegrityCase 'post-return-stack-guard-control' '/stream?size=65536&iterations=304' 'stream' 1 65536 304
+
+            'Replace returned descriptors with safe Z-backed descriptors after managed return.' | Set-Content -Encoding UTF8 $guardPoisonMarkerPath
+            if (-not (Test-Path -LiteralPath $guardPoisonMarkerPath)) { throw "Descriptor poison marker was not created: $guardPoisonMarkerPath" }
+            $stage = 'post-return-stack-guard-poison'
+            Say "STAGE=$stage"
+            Run-IntegrityCase 'post-return-stack-guard-poison' '/stream?size=65536&iterations=304' 'structure-poison-stream' 1 65536 304
+        } finally {
+            Remove-Item $stackGuardMarkerPath,$guardPoisonMarkerPath -Force -ErrorAction SilentlyContinue
+        }
+
+        $stage = 'post-return-heap-natural-control'
+        Say "STAGE=$stage"
+        Run-IntegrityCase 'post-return-heap-natural-control' '/stream-segments?segments=243&segmentSize=65536' 'segments' 1 65536 128 243 65536
+
+        try {
+            'Use a dedicated guarded descriptor backing for the heap branch.' | Set-Content -Encoding UTF8 $heapGuardMarkerPath
+            if (-not (Test-Path -LiteralPath $heapGuardMarkerPath)) { throw "Heap guard marker was not created: $heapGuardMarkerPath" }
+            $stage = 'post-return-heap-guard-control'
+            Say "STAGE=$stage"
+            Run-IntegrityCase 'post-return-heap-guard-control' '/stream-segments?segments=243&segmentSize=65536' 'segments' 1 65536 128 243 65536
+
+            'Replace returned descriptors with safe Z-backed descriptors after managed return.' | Set-Content -Encoding UTF8 $guardPoisonMarkerPath
+            $stage = 'post-return-heap-guard-poison'
+            Say "STAGE=$stage"
+            Run-IntegrityCase 'post-return-heap-guard-poison' '/stream-segments?segments=243&segmentSize=65536' 'structure-poison-segments' 1 65536 128 243 65536
+        } finally {
+            Remove-Item $heapGuardMarkerPath,$guardPoisonMarkerPath -Force -ErrorAction SilentlyContinue
+        }
+
+        # Exercise the separate WebSocketWriteOperation -> HttpWebsocketsWriteBytes native path.
+        # It shares AsyncWriteOperationBase, so the same exact descriptor-page VEH guard applies.
+        $stage = 'post-return-websocket-native-guard'
+        Say "STAGE=$stage"
+        $wsClient = Join-Path $LabRoot 'scripts\websocket-slow-client.py'
+        $wsOut = Join-Path $evidenceRoot 'post-return-websocket-integrity.txt'
+        $wsErr = Join-Path $evidenceRoot 'post-return-websocket-integrity.err.txt'
+        $wsArgs = @()
+        if ($python.Name -eq 'py.exe') { $wsArgs += '-3' }
+        $wsArgs += @($wsClient,'--url',"$($baseUrl -replace '^http','ws')/websocket-stream?size=16777216&iterations=4",'--delay-ms','5','--receive-buffer','32768')
+        $wsProcess = Start-Process -FilePath $python.Source -ArgumentList $wsArgs -PassThru -NoNewWindow -RedirectStandardOutput $wsOut -RedirectStandardError $wsErr
+        if (-not $wsProcess.WaitForExit(240000)) {
+            Stop-Process -Id $wsProcess.Id -Force -ErrorAction SilentlyContinue
+            throw 'WebSocket slow-reader validation timed out.'
+        }
+        $wsOutput = if (Test-Path $wsOut) { Get-Content -Raw $wsOut } else { '' }
+        $wsError = if (Test-Path $wsErr) { Get-Content -Raw $wsErr } else { '' }
+        if ($wsProcess.ExitCode -ne 0 -or $wsOutput -notmatch '(?m)^WEBSOCKET_RESULT=PASS\b') {
+            throw "WebSocket native-path validation failed: $wsOutput $wsError"
+        }
+        Write-Host "WEBSOCKET_NATIVE_PATH=$wsOutput"
+    } elseif ($TtdTracePath) {
+        # Establish a clean response baseline against the stock ANCM before poisoning.
+        $stage = 'run-stack-baseline'
+        Say "STAGE=$stage"
+        Run-IntegrityCase 'ttd-stack-baseline-batched-112-chunks' '/stream-segments?segments=21&segmentSize=458752&batchSegments=7' 'segments' 1 65536 128 21 458752
+        # Clear only expired stack descriptor bytes after InvokeOperation has returned.
+        $postReturnStackPoisonMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors'
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $postReturnStackPoisonMarkerPath) | Out-Null
+    foreach ($guardMarker in @((Join-Path $nativeTraceDirectory 'enable-guard-page-descriptors'),(Join-Path $nativeTraceDirectory 'enable-guard-page-heap-descriptors'))) {
+        if (Test-Path $guardMarker) { Remove-Item $guardMarker -Force -ErrorAction SilentlyContinue }
+    }
+        'Replace expired stack descriptor pBuffer fields with the pinned Z payload after managed return.' | Set-Content -Encoding UTF8 $postReturnStackPoisonMarkerPath
+        try {
+            $stage = 'run-post-return-stack-poison-112-chunks'
+            Say "STAGE=$stage"
+            Run-IntegrityCase 'ttd-stack-post-return-descriptor-poison-batched-112-chunks' '/stream-segments?segments=21&segmentSize=458752&batchSegments=7' 'structure-poison-segments' 1 65536 128 21 458752
+        } finally {
+            Remove-Item $postReturnStackPoisonMarkerPath -Force -ErrorAction SilentlyContinue
+        }
+        # Compare the heap descriptor path without intentional mutation.
+        $stage = 'run-heap-natural-control'
+        Say "STAGE=$stage"
+        Run-IntegrityCase 'ttd-heap-natural-request' '/stream-segments?segments=243&segmentSize=65536' 'segments' 1 65536 128 243 65536
+
+        # Poison the ORIGINAL managed descriptor array immediately after fixed() exits.
+        $heapPoisonMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-poison-heap-descriptors'
+        'Overwrite original heap descriptors after fixed() scope exit.' | Set-Content -Encoding UTF8 $heapPoisonMarkerPath
+        try {
+            $stage = 'run-heap-post-fixed-poison'
+            Say "STAGE=$stage"
+            Run-IntegrityCase 'ttd-heap-post-fixed-poison' '/stream-segments?segments=243&segmentSize=65536' 'structure-poison-segments' 1 65536 128 243 65536
+        } finally {
+            Remove-Item $heapPoisonMarkerPath -Force -ErrorAction SilentlyContinue
+        }
+
+        # Exercise WebSocketWriteOperation -> HttpWebsocketsWriteBytes while TTD records
+        # the original stack/array descriptor addresses (no guard-page substitution).
+        $stage = 'ttd-websocket-native-write'
+        Say "STAGE=$stage"
+        $wsClient = Join-Path $LabRoot 'scripts\websocket-slow-client.py'
+        $wsOut = Join-Path $evidenceRoot 'ttd-websocket-integrity.txt'
+        $wsErr = Join-Path $evidenceRoot 'ttd-websocket-integrity.err.txt'
+        $wsArgs = @()
+        if ($python.Name -eq 'py.exe') { $wsArgs += '-3' }
+        $wsArgs += @($wsClient,'--url',"$($baseUrl -replace '^http','ws')/websocket-stream?size=16777216&iterations=4",'--delay-ms','5','--receive-buffer','32768')
+        $wsHeapPoisonMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-poison-heap-descriptors'
+        'Overwrite original WebSocket descriptor arrays after fixed() exits.' | Set-Content -Encoding UTF8 $wsHeapPoisonMarkerPath
+        try {
+            $wsProcess = Start-Process -FilePath $python.Source -ArgumentList $wsArgs -PassThru -NoNewWindow -RedirectStandardOutput $wsOut -RedirectStandardError $wsErr
+            if (-not $wsProcess.WaitForExit(240000)) {
+                Stop-Process -Id $wsProcess.Id -Force -ErrorAction SilentlyContinue
+                throw 'TTD WebSocket native-write validation timed out.'
+            }
+            $wsOutput = if (Test-Path $wsOut) { Get-Content -Raw $wsOut } else { '' }
+            $wsError = if (Test-Path $wsErr) { Get-Content -Raw $wsErr } else { '' }
+            if ($wsOutput -notmatch '(?m)^WEBSOCKET_RESULT=PASS\b') {
+                throw "TTD WebSocket native-write validation failed: exitCode=$($wsProcess.ExitCode) $wsOutput $wsError"
+            }
+            Write-Host "TTD_WEBSOCKET_NATIVE_PATH=$wsOutput exitCode=$($wsProcess.ExitCode)"
+        } finally {
+            Remove-Item $wsHeapPoisonMarkerPath -Force -ErrorAction SilentlyContinue
+        }    } else {
+        try { Run-PressureCase 'stackalloc' '/stream-segments?segments=19&segmentSize=1048576' 8 }
+        catch { [void]$caseFailures.Add("instrumented-stack-pressure: $($_.Exception.Message)"); Write-Warning $caseFailures[$caseFailures.Count - 1] }
+        try { Run-PressureCase 'heap-array' '/stream-segments?segments=243&segmentSize=65536' 2 }
+        catch { [void]$caseFailures.Add("instrumented-heap-pressure: $($_.Exception.Message)"); Write-Warning $caseFailures[$caseFailures.Count - 1] }
+        Run-IntegrityCase 'instrumented-stack-integrity' '/stream-segments?segments=19&segmentSize=1048576' 'segments' 4 65536 128 19 1048576
+        Run-IntegrityCase 'instrumented-heap-integrity' '/stream-segments?segments=243&segmentSize=65536' 'segments' 4 65536 128 243 65536
+    }
+    Say 'Buffered-control path is intentionally excluded from this diagnostic build to avoid perturbing a path outside the documented no-buffering lifetime contract.'
+    # The instrumented stale-pointer diagnostic is only applied to explicitly unbuffered paths.
+    # Run the buffered control separately with the unmodified IIS shared-framework assembly.
+
+    Start-Sleep -Seconds 4
+    Get-ChildItem $logs -Filter 'stdout*.log' -ErrorAction SilentlyContinue |
+        ForEach-Object { Copy-Item $_.FullName (Join-Path $evidenceRoot $_.Name) -Force }
+    $diagnosticLog = Join-Path $logs 'iis-lifetime-diagnostics.log'
+    if (Test-Path -LiteralPath $diagnosticLog) {
+        Copy-Item -LiteralPath $diagnosticLog -Destination (Join-Path $evidenceRoot 'iis-lifetime-diagnostics.log') -Force
+    }
+    Get-ChildItem $logs -Filter 'stdout*.log' -ErrorAction SilentlyContinue |
+        Select-String -Pattern 'IIS-CHUNK-LIFETIME' |
+        ForEach-Object { $_.Line } | Set-Content (Join-Path $evidenceRoot 'instrumentation-markers.txt')
+
+    $events = Get-WinEvent -FilterHashtable @{ LogName='Application'; StartTime=(Get-Date).AddMinutes(-30) } -ErrorAction SilentlyContinue |
+        Where-Object { $_.Id -in @(1000,1001) -and $_.Message -match 'w3wp' }
+    $events | Select-Object TimeCreated,Id,ProviderName,Message | Format-List |
+        Out-File (Join-Path $evidenceRoot 'w3wp-application-events.txt')
+    Get-ChildItem $dumps -Filter '*.dmp' -ErrorAction SilentlyContinue |
+        Select-Object Name,Length,LastWriteTime |
+        Export-Csv -NoTypeInformation (Join-Path $evidenceRoot 'dumps.csv')
+
+    $markerPath = Join-Path $evidenceRoot 'instrumentation-markers.txt'
+    [string[]]$markers = @()
+    if ($NativeBridgeDiagnosticPath -and (Test-Path $nativePendingLog)) {
+        Copy-Item $nativePendingLog (Join-Path $evidenceRoot 'native-pending.log') -Force
+    }
+    $nativeWriteResultLines = @()
+    $nativeSynchronousWriteLines = @()
+    $nativePendingLines = @()
+    $nativeCompletionLines = @()
+    $nativeStaleProbeLines = @()
+    $nativeStaleProbeChangedLines = @()
+    $nativeStaleProbeUnreadableLines = @()
+    $nativeStaleProbeStablePendingLines = @()
+    $nativeStaleProbeStablePendingChangedLines = @()
+    $nativePendingStackLines = @()
+    $nativePendingHeapLines = @()
+    $nativePoisonAfterReturnLines = @()
+    $nativePoisonImmediateLines = @()
+    $nativePoisonStablePendingLines = @()
+    $nativePoisonStackLines = @()
+    $nativePoisonHeapLines = @()
+    $nativeDelayedPoisonLines = @()
+    $nativeDelayedPoisonStableLines = @()
+    $nativeDelayedPoisonWriteLines = @()
+    $nativeCorrelatedCompletions = 0
+    $nativeUnmatchedCompletionCount = 0
+    $nativeTraceLines = @()
+    $nativeDescriptorPoisonedChunks = 0
+    $nativeEvidencePath = Join-Path $evidenceRoot 'native-pending.log'
+    if (Test-Path $nativeEvidencePath) {
+        $nativeTraceLines = @(Get-Content $nativeEvidencePath)
+        $nativeWriteResultLines = @($nativeTraceLines | Where-Object { $_ -match 'IIS-NATIVE-PENDING-TRACE event=WRITE_RESULT' })
+        $nativeSynchronousWriteLines = @($nativeWriteResultLines | Where-Object { $_ -match 'completionExpected=false' })
+        $nativePendingLines = @($nativeTraceLines | Where-Object { $_ -match 'IIS-NATIVE-PENDING-TRACE event=PENDING .*pending=true' })
+        $nativeCompletionLines = @($nativeTraceLines | Where-Object { $_ -match 'IIS-NATIVE-PENDING-TRACE event=COMPLETION' })
+        $nativeStaleProbeLines = @($nativeTraceLines | Where-Object { $_ -match 'IIS-NATIVE-PENDING-TRACE event=STALE_PROBE' })
+        $nativeStaleProbeChangedLines = @($nativeStaleProbeLines | Where-Object { $_ -match 'changed=true' })
+        $nativeStaleProbeUnreadableLines = @($nativeStaleProbeLines | Where-Object { $_ -match 'readable=false' })
+        $nativeStaleProbeStablePendingLines = @($nativeStaleProbeLines | Where-Object { $_ -match 'callbackNotEnteredBefore=true' -and $_ -match 'callbackNotEnteredAfter=true' })
+        $nativeStaleProbeStablePendingChangedLines = @($nativeStaleProbeStablePendingLines | Where-Object { $_ -match 'changed=true' })
+        $poisonChunkCounts = @($nativeTraceLines | ForEach-Object { if ($_ -match 'event=DESCRIPTOR_POISON_IMMEDIATE_AFTER_API_RETURN.*poisoned=(\d+)') { [int]$Matches[1] } })
+        if ($poisonChunkCounts.Count -gt 0) { $nativeDescriptorPoisonedChunks = ($poisonChunkCounts | Measure-Object -Sum).Sum }
+        $nativePoisonImmediateLines = @($nativeTraceLines | Where-Object { $_ -match 'event=DESCRIPTOR_POISON_IMMEDIATE_AFTER_API_RETURN' })
+        $nativePoisonAfterReturnLines = $nativePoisonImmediateLines
+        $nativePoisonStablePendingLines = @($nativePoisonImmediateLines | Where-Object { $_ -match 'callbackNotEnteredBefore=true' -and $_ -match 'callbackNotEnteredAfter=true' -and $_ -match 'poisoned=(\d+)' -and [int]$Matches[1] -gt 0 })
+        $nativePoisonStackLines = @($nativePoisonStablePendingLines | Where-Object { $_ -match 'chunks=(\d+)' -and [int]$Matches[1] -ge 8 -and [int]$Matches[1] -lt 128 })
+        $nativePoisonHeapLines = @($nativePoisonStablePendingLines | Where-Object { $_ -match 'chunks=(\d+)' -and [int]$Matches[1] -ge 128 })
+        $nativeDelayedPoisonLines = @($nativeTraceLines | Where-Object { $_ -match 'event=DESCRIPTOR_POISON_AFTER_RETURN' })
+        $nativeDelayedPoisonStableLines = @($nativeDelayedPoisonLines | Where-Object { $_ -match 'managedReturnObserved=true' -and $_ -match 'pending=true' -and $_ -match 'callbackNotEnteredBefore=true' -and $_ -match 'callbackNotEnteredAfter=true' })
+        $nativeDelayedPoisonWriteLines = @($nativeDelayedPoisonStableLines | Where-Object { $_ -match 'writeSucceeded=true' -and $_ -match 'snapshotMatches=true' })
+        $nativePendingStackLines = @($nativePendingLines | Where-Object { if ($_ -match 'chunks=(\d+)') { $chunkCount = [int]$Matches[1]; $chunkCount -ge 8 -and $chunkCount -lt 128 } })
+        $nativePendingHeapLines = @($nativePendingLines | Where-Object { $_ -match 'chunks=(\d+)' -and [int]$Matches[1] -ge 128 })
+        $pendingSequences = @($nativePendingLines | ForEach-Object { if ($_ -match 'sequence=(\d+)') { $Matches[1] } } | Sort-Object -Unique)
+        $completionSequences = @($nativeCompletionLines | ForEach-Object { if ($_ -match 'sequence=(\d+)') { $Matches[1] } } | Sort-Object -Unique)
+        $nativeCorrelatedCompletions = @($pendingSequences | Where-Object { $completionSequences -contains $_ }).Count
+    }
+    if ($NativeBridgeDiagnosticPath) {
+        if ($nativeWriteResultLines.Count -eq 0) {
+            [void]$caseFailures.Add('Native bridge emitted no WriteEntityChunks result records; patched ANCM load is unverified.')
+        } else {
+            if ($nativePendingLines.Count -eq 0) {
+                [void]$caseFailures.Add('No completionExpected=true WriteEntityChunks call was observed; this workload did not establish the pending lifetime condition.')
+            }
+            if ($nativePendingStackLines.Count -eq 0) {
+                [void]$caseFailures.Add('No native pending write with fewer than 128 descriptors was observed for the stackalloc branch.')
+            }
+            if ($nativePendingHeapLines.Count -eq 0) {
+                [void]$caseFailures.Add('No native pending write with at least 128 descriptors was observed for the heap-array branch.')
+            }
+            $nativeUnmatchedCompletionCount = [Math]::Max(0, $nativePendingLines.Count - $nativeCorrelatedCompletions)
+            if ($nativeCorrelatedCompletions -eq 0) {
+                [void]$caseFailures.Add('No pending WriteEntityChunks operation could be paired with an AsyncCompletion callback.')
+            }
+            elseif ($nativeUnmatchedCompletionCount -gt 1) {
+                [void]$caseFailures.Add("Only $nativeCorrelatedCompletions of $($nativePendingLines.Count) native pending writes had a matching AsyncCompletion callback; $nativeUnmatchedCompletionCount unmatched pending records exceeds the one-record diagnostic tolerance.")
+            }
+            elseif ($nativeUnmatchedCompletionCount -gt 0) {
+                Say "NATIVE_TRACE_NOTE=$nativeUnmatchedCompletionCount pending record lacked a native completion log; the TTD analyzer will exclude records without a complete native interval."
+            }
+            if ($DelayedPoisonPendingDescriptors) {
+                if ($nativeDelayedPoisonLines.Count -eq 0) {
+                    [void]$caseFailures.Add('No delayed descriptor probe was recorded after the managed InvokeOperation return marker.')
+                }
+                if ($nativeDelayedPoisonStableLines.Count -eq 0) {
+                    [void]$caseFailures.Add('No delayed descriptor probe remained pending before and after the probe; no post-return poison window was established.')
+                }
+                if ($nativeDelayedPoisonWriteLines.Count -eq 0) {
+                    Say 'DELAYED_DESCRIPTOR_POISON_NOTE=No snapshot-matching descriptor region was safely mutated after managed return; this is inconclusive for stale-pointer consumption.'
+                }
+                if (-not (@($poisonCaseResults | Where-Object { $_ -match '^delayed-poison-stack-descriptor=(ALL_Z|PARTIAL_Z|NONE_ORIGINAL_S|NO_POISON_EFFECT)' }).Count)) {
+                    [void]$caseFailures.Add('The delayed stack descriptor response had no interpretable result.')
+                }
+                if (-not (@($poisonCaseResults | Where-Object { $_ -match '^delayed-poison-heap-descriptor=(ALL_Z|PARTIAL_Z|NONE_ORIGINAL_S|NO_POISON_EFFECT)' }).Count)) {
+                    [void]$caseFailures.Add('The delayed heap descriptor response had no interpretable result.')
+                }
+            }
+            if ($PoisonPendingDescriptors) {
+                if ($nativePoisonStackLines.Count -eq 0) {
+                    [void]$caseFailures.Add('No immediate post-WriteEntityChunks descriptor mutation was observed while the stackalloc write remained pending.')
+                }
+                if ($nativePoisonHeapLines.Count -eq 0) {
+                    [void]$caseFailures.Add('No immediate post-WriteEntityChunks descriptor mutation was observed while the heap-array write remained pending.')
+                }
+                if (-not (@($poisonCaseResults | Where-Object { $_ -match '^poison-stack-descriptor-control=(ALL_Z|PARTIAL_Z|NONE_ORIGINAL_S|NO_POISON_EFFECT)' }).Count)) {
+                    [void]$caseFailures.Add('The stackalloc immediate-poison response produced no interpretable result.')
+                }
+                if (-not (@($poisonCaseResults | Where-Object { $_ -match '^poison-heap-descriptor-control=(ALL_Z|PARTIAL_Z|NONE_ORIGINAL_S|NO_POISON_EFFECT)' }).Count)) {
+                    [void]$caseFailures.Add('The heap-array immediate-poison response produced no interpretable result.')
+                }
+            }
+        }
+    }
+
+    if (Test-Path $markerPath) { $markers = [IO.File]::ReadAllLines($markerPath) }
+    $pending = @($markers | Where-Object { $_ -match 'pending=true' })
+    $stack = @($pending | Where-Object { $_ -match 'branch=stack' })
+    $heap = @($pending | Where-Object { $_ -match 'branch=heap' })
+    $heapCollected = @($heap | Where-Object { $_ -match 'weakAliveAfterGC=False' })
+    $stackReturned = @($stack | Where-Object { $_ -match 'methodReturned=True|bytesChangedAfterReturn=True' })
+    $stackSmall = @($stack | Where-Object { if ($_ -match 'chunks=(\d+)') { $chunkCount = [int]$Matches[1]; $chunkCount -ge 8 -and $chunkCount -lt 128 } })
+    $heapLarge = @($heap | Where-Object { $_ -match 'chunks=(\d+)' -and [int]$Matches[1] -ge 128 })
+    $descriptorSizes = @($markers | ForEach-Object { if ($_ -match 'descriptorSize=(\d+)') { [int]$Matches[1] } } | Sort-Object -Unique)
+    $dmp = @(Get-ChildItem $dumps -Filter '*.dmp' -ErrorAction SilentlyContinue)
+    if ($DirectStackTtdProbe) {
+        # One response may be split into multiple pending native writes; the GC
+        # pressure side-request is disabled for this exact TTD run. Select by the
+        # expected 112-descriptor production stackalloc shape, not a brittle global
+        # "one pending operation" count.
+        $directStackTarget = @($stack | Where-Object {
+            $_ -match 'chunks=(\d+)' -and [int]$Matches[1] -eq 112
+        })
+        if ($directStackTarget.Count -eq 0) {
+            [void]$caseFailures.Add("No pending production stackalloc write with the expected 112 descriptors was observed; stack=$($stack.Count), allPending=$($pending.Count).")
+        }
+        if (@($stack | Where-Object { $_ -notmatch 'chunks=(\d+)' -or [int]$Matches[1] -ge 128 }).Count -gt 0) {
+            [void]$caseFailures.Add('A direct production stack sample did not stay below the 128-descriptor stackalloc threshold.')
+        }
+    } elseif ($FiberStaleDescriptorProbe) {
+        if ($stack.Count -eq 0) { [void]$caseFailures.Add('No pending stack-descriptor samples were observed by the Fiber probe workload.') }
+        if ($stackSmall.Count -eq 0) { [void]$caseFailures.Add('No pending stack-branch sample below the 128-descriptor threshold was observed by the Fiber probe workload.') }
+    } elseif (-not $UseStockAssembly) {
+        if ($stack.Count -eq 0) { [void]$caseFailures.Add('No pending stack-descriptor samples were observed.') }
+        if ($heap.Count -eq 0) { [void]$caseFailures.Add('No pending heap-descriptor samples were observed.') }
+        if ($stackSmall.Count -eq 0) { [void]$caseFailures.Add('No pending stack-branch sample below the 128-descriptor threshold was observed.') }
+        if ($heapLarge.Count -eq 0) { [void]$caseFailures.Add('No pending heap-branch sample at or above the 128-descriptor threshold was observed.') }
+    }
+    if ($caseFailures.Count -gt 0) {
+        $caseFailures | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'test-case-failures.txt')
+    } else {
+        'NONE' | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'test-case-failures.txt')
+    }
+
+    [ordered]@{
+        timestamp = (Get-Date).ToString('o')
+        healthCheck = 'PASS'
+        hostingModel = 'InProcess'
+        runtime = $RuntimeVersion
+        assemblyMode = $(if ($UseStockAssembly) { 'stock-unmodified' } else { 'instrumented-diagnostic' })
+        loadedAssemblySha256 = $expectedLoadedHash
+        pendingWritesObserved = $pending.Count
+        nativeBridgeWriteEntityChunksCallsObserved = $nativeWriteResultLines.Count
+        nativeBridgeSynchronousWritesObserved = $nativeSynchronousWriteLines.Count
+        nativeBridgePendingWritesObserved = $nativePendingLines.Count
+        nativeDescriptorPoisonEvents = $nativeTraceLines | Where-Object { $_ -match 'event=DESCRIPTOR_POISON_AFTER_RETURN' } | Measure-Object | Select-Object -ExpandProperty Count
+        nativeDescriptorPoisonedChunks = $nativeDescriptorPoisonedChunks
+        nativeDescriptorPoisonMutationMode = 'immediate-after-WriteEntityChunks-return-before-managed-return'
+        nativeDescriptorPoisonImmediateEvents = $nativePoisonImmediateLines.Count
+        nativeDescriptorPoisonStablePending = $nativePoisonStablePendingLines.Count
+        nativeDescriptorPoisonStackWrites = $nativePoisonStackLines.Count
+        nativeDescriptorPoisonHeapWrites = $nativePoisonHeapLines.Count
+        nativeDelayedDescriptorPoisonEvents = $nativeDelayedPoisonLines.Count
+        nativeDelayedDescriptorPoisonStablePending = $nativeDelayedPoisonStableLines.Count
+        nativeDelayedDescriptorPoisonSuccessfulWrites = $nativeDelayedPoisonWriteLines.Count
+        nativePendingStackBranchWrites = $nativePendingStackLines.Count
+        nativePendingHeapBranchWrites = $nativePendingHeapLines.Count
+        nativeBridgeCompletionCallbacksObserved = $nativeCompletionLines.Count
+        nativePendingCompletionPairs = $nativeCorrelatedCompletions
+        nativePendingUnmatchedCompletionRecords = $nativeUnmatchedCompletionCount
+        nativeDescriptorStaleProbeSamples = $nativeStaleProbeLines.Count
+        nativeDescriptorChangedWhilePending = $nativeStaleProbeChangedLines.Count
+        nativeDescriptorUnreadableWhilePending = $nativeStaleProbeUnreadableLines.Count
+        nativeDescriptorSamplesBracketedByNoCompletion = $nativeStaleProbeStablePendingLines.Count
+        nativeDescriptorChangedWhileCompletionNotEntered = $nativeStaleProbeStablePendingChangedLines.Count
+        descriptorPoisonEnabled = [bool]$PoisonPendingDescriptors
+        delayedDescriptorPoisonEnabled = [bool]$DelayedPoisonPendingDescriptors
+        descriptorPoisonResults = @($poisonCaseResults)
+        stackPending = $stack.Count
+        stackDescriptorsOutOfScopeWhilePending = $stackReturned.Count
+        fiberStaleDescriptorProbeEnabled = [bool]$FiberStaleDescriptorProbe
+        directStackTtdProbeEnabled = [bool]$DirectStackTtdProbe
+        directHeapTtdProbeEnabled = [bool]$DirectHeapTtdProbe
+        directHeapPostFixedPoisonApplied = $directHeapPoisonAppliedCount
+        directHeapPostFixedPoisonSkipped = $directHeapPoisonSkippedCount
+        directStackPostReturnPoisonApplied = $directStackPoisonAppliedCount
+        directStackPostReturnPoisonEnabled = [bool]$DirectStackTtdProbe
+        fiberStaleDescriptorProbeResult = $(if ($poisonCaseResults.Count -gt 0 -and $poisonCaseResults[$poisonCaseResults.Count - 1] -match 'FULL_LENGTH_ALL_Z|TRUNCATED_ALL_Z|MIXED_OR_OTHER') { $poisonCaseResults[$poisonCaseResults.Count - 1] } elseif ($FiberStaleDescriptorProbe) { 'NO_STALE_DESCRIPTOR_EFFECT_OBSERVED' } else { 'NOT_RUN' })
+        stackSamplesBelow128 = $stackSmall.Count
+        heapSamplesAtLeast128 = $heapLarge.Count
+        descriptorElementSizes = $descriptorSizes
+        pointerReadAfterReturn = $false
+        heapPending = $heap.Count
+        heapArrayCollectedWhilePending = $heapCollected.Count
+        w3wpCrashDumps = $dmp.Count
+        w3wpApplicationEvents = @($events).Count
+        testCaseFailures = $caseFailures.Count
+        diagnosticMarkerFile = 'instrumentation-markers.txt'
+        diagnosticMarkerCount = $markers.Count
+    } | ConvertTo-Json -Depth 6 | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'validation-summary.json')
+
+    if ($caseFailures.Count -gt 0) {
+        $caseFailures | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'test-case-failures.txt')
+        throw "Validation completed with $($caseFailures.Count) test failure(s); see test-case-failures.txt and collected crash/event evidence."
+    }
+
+    if ($pending.Count -eq 0 -and -not $UseStockAssembly) { Say 'INCONCLUSIVE: no completionExpected=true writes were observed.' }
+    if ($heapCollected.Count -gt 0) { Say 'OBSERVED: heap descriptor array WeakReference was dead after forced GC in the pending diagnostic window.' }
+    if ($stackReturned.Count -gt 0) { Say 'OBSERVED: stack descriptor lifetime ended when InvokeOperation returned while completion was still pending; no stale pointer read was performed.' }
+}
+catch {
+    $caught = $_
+    $hresultUnsigned = ([long]$caught.Exception.HResult -band 4294967295)
+    [ordered]@{ stage=$stage; message=$caught.Exception.Message; exceptionType=$caught.Exception.GetType().FullName; hresult=('0x{0:X8}' -f $hresultUnsigned); scriptStackTrace=$caught.ScriptStackTrace; position=$caught.InvocationInfo.PositionMessage; exception=$caught.Exception.ToString() } | ConvertTo-Json -Depth 6 | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'harness-exception-details.json')
+    Say "FAIL_STAGE=$stage TYPE=$($caught.Exception.GetType().FullName) HRESULT=0x$('{0:X8}' -f $hresultUnsigned) MESSAGE=$($caught.Exception.Message)"
+    if (Test-Path -LiteralPath $logs) { Get-ChildItem -LiteralPath $logs -Filter 'stdout*.log' -File -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $evidenceRoot ('failure-' + $_.Name)) -Force } }
+    throw
+}
+finally {
+    if (Test-Path $fiberProbeMarkerPath) { Remove-Item $fiberProbeMarkerPath -Force -ErrorAction SilentlyContinue }
+    if (Test-Path $poisonMarkerPath) { Remove-Item $poisonMarkerPath -Force -ErrorAction SilentlyContinue }
+    if (Test-Path $delayedPoisonMarkerPath) { Remove-Item $delayedPoisonMarkerPath -Force -ErrorAction SilentlyContinue }
+    if (Test-Path $readProbeMarkerPath) { Remove-Item $readProbeMarkerPath -Force -ErrorAction SilentlyContinue }
+    if (Test-Path $forceGcMarkerPath) { Remove-Item $forceGcMarkerPath -Force -ErrorAction SilentlyContinue }
+    if (Test-Path $heapPoisonMarkerPath) { Remove-Item $heapPoisonMarkerPath -Force -ErrorAction SilentlyContinue }
+    $postReturnStackPoisonMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors'
+    if (Test-Path $postReturnStackPoisonMarkerPath) { Remove-Item $postReturnStackPoisonMarkerPath -Force -ErrorAction SilentlyContinue }
+    if ($siteCreated) { Stop-Website -Name $siteName -ErrorAction SilentlyContinue; Remove-Website -Name $siteName -ErrorAction SilentlyContinue }
+    if ($poolCreated) { Stop-WebAppPool -Name $poolName -ErrorAction SilentlyContinue }
+
+    # IIS can keep the managed assembly mapped after the site stops. Terminate only
+    # the worker PID returned by this private loopback test app, then wait for file unlock.
+    if ($workerPid) {
+        $worker = Get-Process -Id $workerPid -ErrorAction SilentlyContinue
+        if ($worker) {
+            Stop-Process -Id $workerPid -Force -ErrorAction SilentlyContinue
+            try { Wait-Process -Id $workerPid -Timeout 20 -ErrorAction SilentlyContinue } catch {}
+        }
+    }
+    if ($ttdProcess) {
+        if (-not $ttdProcess.WaitForExit(180000)) {
+            Stop-Process -Id $ttdProcess.Id -Force -ErrorAction SilentlyContinue
+            throw 'TTD recorder did not finalize after the IIS worker exited.'
+        }
+        "exitCode=$($ttdProcess.ExitCode)" | Set-Content (Join-Path $evidenceRoot 'ttd-recorder-exit.txt')
+        if ($TtdTracePath -and (Test-Path $TtdTracePath)) {
+            Copy-Item $TtdTracePath (Join-Path $evidenceRoot 'iis-worker.ttd.run') -Force
+            Say "TTD trace finalized; bytes=$((Get-Item $TtdTracePath).Length)"
+        } else {
+            throw 'TTD recorder exited without producing a trace file.'
+        }
+    }
+    if ($poolCreated) { Remove-WebAppPool -Name $poolName -ErrorAction SilentlyContinue }
+
+    if ($nativeBridgeReplaced -and (Test-Path $nativeBridgeBackup) -and $nativeBridgeDestination) {
+        & iisreset.exe /stop | Out-File (Join-Path $evidenceRoot 'iisreset-native-restore-stop.txt')
+        if ($LASTEXITCODE -ne 0) { throw 'iisreset /stop failed before restoring original native bridge.' }
+        Copy-Item $nativeBridgeBackup $nativeBridgeDestination -Force
+        $restoredNativeHash = (Get-FileHash $nativeBridgeDestination -Algorithm SHA256).Hash
+        $expectedNativeHash = (Get-FileHash $nativeBridgeBackup -Algorithm SHA256).Hash
+        if ($restoredNativeHash -ne $expectedNativeHash) { throw 'Original native bridge restore hash mismatch.' }
+        & iisreset.exe /start | Out-File (Join-Path $evidenceRoot 'iisreset-native-restore-start.txt')
+        if ($LASTEXITCODE -ne 0) { throw 'iisreset /start failed after restoring original native bridge.' }
+        Say 'Restored original aspnetcorev2_inprocess.dll.'
+    }
+    if ($NativeBridgeDiagnosticPath -and (Test-Path $nativePendingLog)) {
+        Remove-Item $nativePendingLog -Force -ErrorAction SilentlyContinue
+        Remove-Item $nativeTraceDirectory -Force -ErrorAction SilentlyContinue
+    }
+
+    if ($runtimeAssemblyReplaced -and (Test-Path $runtimeAssemblyBackup)) {
+        $restoredSuccessfully = $false
+        for ($attempt = 1; $attempt -le 10; $attempt++) {
+            try {
+                Copy-Item $runtimeAssemblyBackup $runtimeAssemblyPath -Force -ErrorAction Stop
+                $restoredSuccessfully = $true
+                break
+            } catch {
+                Start-Sleep -Seconds 2
+            }
+        }
+        if (-not $restoredSuccessfully) {
+            throw "Original IIS assembly remained locked after stopping test worker PID $workerPid; original backup is preserved at $runtimeAssemblyBackup."
+        }
+        if (Test-Path $runtimePdbBackup) {
+            Copy-Item $runtimePdbBackup $runtimePdbPath -Force
+        } elseif ($runtimePdbPath -and (Test-Path $runtimePdbPath)) {
+            Remove-Item $runtimePdbPath -Force
+        }
+        $restored = (Get-FileHash $runtimeAssemblyPath -Algorithm SHA256).Hash
+        $expected = (Get-FileHash $runtimeAssemblyBackup -Algorithm SHA256).Hash
+        if ($restored -ne $expected) { throw 'Original IIS server assembly restore hash mismatch.' }
+        Say 'Restored original Microsoft.AspNetCore.Server.IIS.dll.'
+    }
+
+    if ($werChanged) {
+        if (Test-Path $werBackup) {
+            Remove-Item $werKey -Recurse -Force -ErrorAction SilentlyContinue
+            reg.exe import $werBackup | Out-File (Join-Path $evidenceRoot 'wer-restore.txt')
+        } else {
+            Remove-Item $werKey -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}) | ForEach-Object { $_.Value })
+        $targetHeapLines = @($heapObserverLines | Where-Object { $_ -match 'branch=heap chunks=224(?:\s|$)' })
+        $forcedHeapGcLines = @($targetHeapLines | Where-Object { $_ -match 'forcedGcExecuted=true' })
+        $invalidatedHeapLines = @($forcedHeapGcLines | Where-Object {
+            $_ -match 'weakAliveAfterGC=false' -or $_ -match 'descriptorMovedAfterGC=true'
+        })
+        Say "DIRECT_PRODUCTION_HEAP_POISON_APPLIED=$directHeapPoisonAppliedCount SKIPPED=$directHeapPoisonSkippedCount TARGETS=$($targetHeapLines.Count) FORCED_GC=$($forcedHeapGcLines.Count) INVALIDATED=$($invalidatedHeapLines.Count)"
+        if ($directHeapPoisonAppliedCount -lt 1) {
+            throw 'No confirmed overwrite of the exact production heap HTTP_DATA_CHUNK array occurred; stale-descriptor consumption result is inconclusive.'
+        }
+        if ($targetHeapLines.Count -lt 1 -or $forcedHeapGcLines.Count -lt 1) {
+            throw 'No confirmed 224-chunk pending heap operation completed the forced-GC diagnostic window.'
+        }
+    } elseif ($FiberStaleDescriptorProbe) {
         $stage = 'fiber-stack-reclaim-descriptor-probe'
+        Say "STAGE=$stage"
+        Run-IntegrityCase 'fiber-stack-reclaim-descriptor-probe' '/stream-segments?segments=19&segmentSize=458752' 'structure-poison-segments' 1 65536 128 19 458752
+    } elseif ($UseStockAssembly) {
+        # The Pipe sequence exposes separate stack/heap descriptor counts; assert
+        # threshold classes rather than brittle exact counts.
+        if ($PoisonPendingDescriptors) {
+            Run-IntegrityCase 'structure-poison-stack-descriptor-control' '/stream-segments?segments=19&segmentSize=1048576' 'structure-poison-segments' 1 65536 128 19 1048576
+            Run-IntegrityCase 'structure-poison-heap-descriptor-control' '/stream-segments?segments=243&segmentSize=65536' 'structure-poison-segments' 1 65536 128 243 65536
+        } else {
+            Run-IntegrityCase 'stock-stack-integrity' '/stream-segments?segments=19&segmentSize=1048576' 'segments' 4 65536 128 19 1048576
+            Run-IntegrityCase 'stock-heap-integrity' '/stream-segments?segments=243&segmentSize=65536' 'segments' 4 65536 128 243 65536
+            if (-not $NativeBridgeDiagnosticPath) {
+                # Buffered controls belong only to the uninstrumented baseline. Including
+                # them in the native trace run could contaminate pending-write counts.
+                Run-IntegrityCase 'stock-buffered-stack-control' '/stream-segments?buffered=1&segments=19&segmentSize=1048576' 'segments' 4 65536 128 19 1048576
+                Run-IntegrityCase 'stock-buffered-heap-control' '/stream-segments?buffered=1&segments=243&segmentSize=65536' 'segments' 4 65536 128 243 65536
+            }
+        }
+    } elseif ($DelayedPoisonPendingDescriptors) {
+        # Instrumented managed observer supplies an exact InvokeOperation-return marker.
+        # The native worker mutates only if the post-return descriptor bytes still match
+        # the captured snapshot, avoiding writes into unrelated reused stack/heap objects.
+        Run-IntegrityCase 'delayed-structure-poison-stack-descriptor' '/stream-segments?segments=19&segmentSize=1048576' 'structure-poison-segments' 1 65536 128 19 1048576
+        Run-IntegrityCase 'delayed-structure-poison-heap-descriptor' '/stream-segments?segments=243&segmentSize=65536' 'structure-poison-segments' 1 65536 128 243 65536
+    } elseif ($PostReturnStackDescriptorPoison) {
+        # Runtime behavior proof independent of TTD: compare a clean response to one
+        # whose stack descriptors are cleared after InvokeOperation returns.
+        $stage = 'post-return-poison-baseline'
+        Say "STAGE=$stage"
+        Run-IntegrityCase 'post-return-stack-baseline' '/stream?size=65536&iterations=304' 'stream' 1 65536 304
+        # Use dedicated descriptor pages so the exact pointer passed to IIS remains mapped
+        # while PAGE_GUARD captures any native read after the managed InvokeOperation return.
+        $stackGuardMarkerPath = Join-Path $nativeTraceDirectory 'enable-guard-page-descriptors'
+        $heapGuardMarkerPath = Join-Path $nativeTraceDirectory 'enable-guard-page-heap-descriptors'
+        $guardPoisonMarkerPath = Join-Path $publish 'enable-guard-page-descriptor-poison'
+        New-Item -ItemType Directory -Force -Path $nativeTraceDirectory | Out-Null
+        $guardMarkerReadGrant = 'IIS AppPool\' + $poolName + ':(OI)(CI)RX'
+        & icacls.exe $nativeTraceDirectory /grant $guardMarkerReadGrant | Out-File (Join-Path $evidenceRoot 'guard-marker-acl.txt')
+        if ($LASTEXITCODE -ne 0) { throw 'Could not grant the IIS app pool read access to guard-page marker files.' }
+
+        try {
+            'Use a dedicated guarded descriptor backing for the stack branch.' | Set-Content -Encoding UTF8 $stackGuardMarkerPath
+            if (-not (Test-Path -LiteralPath $stackGuardMarkerPath)) { throw "Stack guard marker was not created: $stackGuardMarkerPath" }
+            $stage = 'post-return-stack-guard-control'
+            Say "STAGE=$stage"
+            Run-IntegrityCase 'post-return-stack-guard-control' '/stream?size=65536&iterations=304' 'stream' 1 65536 304
+
+            'Replace returned descriptors with safe Z-backed descriptors after managed return.' | Set-Content -Encoding UTF8 $guardPoisonMarkerPath
+            if (-not (Test-Path -LiteralPath $guardPoisonMarkerPath)) { throw "Descriptor poison marker was not created: $guardPoisonMarkerPath" }
+            $stage = 'post-return-stack-guard-poison'
+            Say "STAGE=$stage"
+            Run-IntegrityCase 'post-return-stack-guard-poison' '/stream?size=65536&iterations=304' 'structure-poison-stream' 1 65536 304
+        } finally {
+            Remove-Item $stackGuardMarkerPath,$guardPoisonMarkerPath -Force -ErrorAction SilentlyContinue
+        }
+
+        $stage = 'post-return-heap-natural-control'
+        Say "STAGE=$stage"
+        Run-IntegrityCase 'post-return-heap-natural-control' '/stream-segments?segments=243&segmentSize=65536' 'segments' 1 65536 128 243 65536
+
+        try {
+            'Use a dedicated guarded descriptor backing for the heap branch.' | Set-Content -Encoding UTF8 $heapGuardMarkerPath
+            if (-not (Test-Path -LiteralPath $heapGuardMarkerPath)) { throw "Heap guard marker was not created: $heapGuardMarkerPath" }
+            $stage = 'post-return-heap-guard-control'
+            Say "STAGE=$stage"
+            Run-IntegrityCase 'post-return-heap-guard-control' '/stream-segments?segments=243&segmentSize=65536' 'segments' 1 65536 128 243 65536
+
+            'Replace returned descriptors with safe Z-backed descriptors after managed return.' | Set-Content -Encoding UTF8 $guardPoisonMarkerPath
+            $stage = 'post-return-heap-guard-poison'
+            Say "STAGE=$stage"
+            Run-IntegrityCase 'post-return-heap-guard-poison' '/stream-segments?segments=243&segmentSize=65536' 'structure-poison-segments' 1 65536 128 243 65536
+        } finally {
+            Remove-Item $heapGuardMarkerPath,$guardPoisonMarkerPath -Force -ErrorAction SilentlyContinue
+        }
+
+        # Exercise the separate WebSocketWriteOperation -> HttpWebsocketsWriteBytes native path.
+        # It shares AsyncWriteOperationBase, so the same exact descriptor-page VEH guard applies.
+        $stage = 'post-return-websocket-native-guard'
+        Say "STAGE=$stage"
+        $wsClient = Join-Path $LabRoot 'scripts\websocket-slow-client.py'
+        $wsOut = Join-Path $evidenceRoot 'post-return-websocket-integrity.txt'
+        $wsErr = Join-Path $evidenceRoot 'post-return-websocket-integrity.err.txt'
+        $wsArgs = @()
+        if ($python.Name -eq 'py.exe') { $wsArgs += '-3' }
+        $wsArgs += @($wsClient,'--url',"$($baseUrl -replace '^http','ws')/websocket-stream?size=16777216&iterations=4",'--delay-ms','5','--receive-buffer','32768')
+        $wsProcess = Start-Process -FilePath $python.Source -ArgumentList $wsArgs -PassThru -NoNewWindow -RedirectStandardOutput $wsOut -RedirectStandardError $wsErr
+        if (-not $wsProcess.WaitForExit(240000)) {
+            Stop-Process -Id $wsProcess.Id -Force -ErrorAction SilentlyContinue
+            throw 'WebSocket slow-reader validation timed out.'
+        }
+        $wsOutput = if (Test-Path $wsOut) { Get-Content -Raw $wsOut } else { '' }
+        $wsError = if (Test-Path $wsErr) { Get-Content -Raw $wsErr } else { '' }
+        if ($wsProcess.ExitCode -ne 0 -or $wsOutput -notmatch '(?m)^WEBSOCKET_RESULT=PASS\b') {
+            throw "WebSocket native-path validation failed: $wsOutput $wsError"
+        }
+        Write-Host "WEBSOCKET_NATIVE_PATH=$wsOutput"
+    } elseif ($TtdTracePath) {
+        # Establish a clean response baseline against the stock ANCM before poisoning.
+        $stage = 'run-stack-baseline'
+        Say "STAGE=$stage"
+        Run-IntegrityCase 'ttd-stack-baseline-batched-112-chunks' '/stream-segments?segments=21&segmentSize=458752&batchSegments=7' 'segments' 1 65536 128 21 458752
+        # Clear only expired stack descriptor bytes after InvokeOperation has returned.
+        $postReturnStackPoisonMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors'
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $postReturnStackPoisonMarkerPath) | Out-Null
+    foreach ($guardMarker in @((Join-Path $nativeTraceDirectory 'enable-guard-page-descriptors'),(Join-Path $nativeTraceDirectory 'enable-guard-page-heap-descriptors'))) {
+        if (Test-Path $guardMarker) { Remove-Item $guardMarker -Force -ErrorAction SilentlyContinue }
+    }
+        'Replace expired stack descriptor pBuffer fields with the pinned Z payload after managed return.' | Set-Content -Encoding UTF8 $postReturnStackPoisonMarkerPath
+        try {
+            $stage = 'run-post-return-stack-poison-112-chunks'
+            Say "STAGE=$stage"
+            Run-IntegrityCase 'ttd-stack-post-return-descriptor-poison-batched-112-chunks' '/stream-segments?segments=21&segmentSize=458752&batchSegments=7' 'structure-poison-segments' 1 65536 128 21 458752
+        } finally {
+            Remove-Item $postReturnStackPoisonMarkerPath -Force -ErrorAction SilentlyContinue
+        }
+        # Compare the heap descriptor path without intentional mutation.
+        $stage = 'run-heap-natural-control'
+        Say "STAGE=$stage"
+        Run-IntegrityCase 'ttd-heap-natural-request' '/stream-segments?segments=243&segmentSize=65536' 'segments' 1 65536 128 243 65536
+
+        # Poison the ORIGINAL managed descriptor array immediately after fixed() exits.
+        $heapPoisonMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-poison-heap-descriptors'
+        'Overwrite original heap descriptors after fixed() scope exit.' | Set-Content -Encoding UTF8 $heapPoisonMarkerPath
+        try {
+            $stage = 'run-heap-post-fixed-poison'
+            Say "STAGE=$stage"
+            Run-IntegrityCase 'ttd-heap-post-fixed-poison' '/stream-segments?segments=243&segmentSize=65536' 'structure-poison-segments' 1 65536 128 243 65536
+        } finally {
+            Remove-Item $heapPoisonMarkerPath -Force -ErrorAction SilentlyContinue
+        }
+
+        # Exercise WebSocketWriteOperation -> HttpWebsocketsWriteBytes while TTD records
+        # the original stack/array descriptor addresses (no guard-page substitution).
+        $stage = 'ttd-websocket-native-write'
+        Say "STAGE=$stage"
+        $wsClient = Join-Path $LabRoot 'scripts\websocket-slow-client.py'
+        $wsOut = Join-Path $evidenceRoot 'ttd-websocket-integrity.txt'
+        $wsErr = Join-Path $evidenceRoot 'ttd-websocket-integrity.err.txt'
+        $wsArgs = @()
+        if ($python.Name -eq 'py.exe') { $wsArgs += '-3' }
+        $wsArgs += @($wsClient,'--url',"$($baseUrl -replace '^http','ws')/websocket-stream?size=16777216&iterations=4",'--delay-ms','5','--receive-buffer','32768')
+        $wsHeapPoisonMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-poison-heap-descriptors'
+        'Overwrite original WebSocket descriptor arrays after fixed() exits.' | Set-Content -Encoding UTF8 $wsHeapPoisonMarkerPath
+        try {
+            $wsProcess = Start-Process -FilePath $python.Source -ArgumentList $wsArgs -PassThru -NoNewWindow -RedirectStandardOutput $wsOut -RedirectStandardError $wsErr
+            if (-not $wsProcess.WaitForExit(240000)) {
+                Stop-Process -Id $wsProcess.Id -Force -ErrorAction SilentlyContinue
+                throw 'TTD WebSocket native-write validation timed out.'
+            }
+            $wsOutput = if (Test-Path $wsOut) { Get-Content -Raw $wsOut } else { '' }
+            $wsError = if (Test-Path $wsErr) { Get-Content -Raw $wsErr } else { '' }
+            if ($wsOutput -notmatch '(?m)^WEBSOCKET_RESULT=PASS\b') {
+                throw "TTD WebSocket native-write validation failed: exitCode=$($wsProcess.ExitCode) $wsOutput $wsError"
+            }
+            Write-Host "TTD_WEBSOCKET_NATIVE_PATH=$wsOutput exitCode=$($wsProcess.ExitCode)"
+        } finally {
+            Remove-Item $wsHeapPoisonMarkerPath -Force -ErrorAction SilentlyContinue
+        }    } else {
+        try { Run-PressureCase 'stackalloc' '/stream-segments?segments=19&segmentSize=1048576' 8 }
+        catch { [void]$caseFailures.Add("instrumented-stack-pressure: $($_.Exception.Message)"); Write-Warning $caseFailures[$caseFailures.Count - 1] }
+        try { Run-PressureCase 'heap-array' '/stream-segments?segments=243&segmentSize=65536' 2 }
+        catch { [void]$caseFailures.Add("instrumented-heap-pressure: $($_.Exception.Message)"); Write-Warning $caseFailures[$caseFailures.Count - 1] }
+        Run-IntegrityCase 'instrumented-stack-integrity' '/stream-segments?segments=19&segmentSize=1048576' 'segments' 4 65536 128 19 1048576
+        Run-IntegrityCase 'instrumented-heap-integrity' '/stream-segments?segments=243&segmentSize=65536' 'segments' 4 65536 128 243 65536
+    }
+    Say 'Buffered-control path is intentionally excluded from this diagnostic build to avoid perturbing a path outside the documented no-buffering lifetime contract.'
+    # The instrumented stale-pointer diagnostic is only applied to explicitly unbuffered paths.
+    # Run the buffered control separately with the unmodified IIS shared-framework assembly.
+
+    Start-Sleep -Seconds 4
+    Get-ChildItem $logs -Filter 'stdout*.log' -ErrorAction SilentlyContinue |
+        ForEach-Object { Copy-Item $_.FullName (Join-Path $evidenceRoot $_.Name) -Force }
+    $diagnosticLog = Join-Path $logs 'iis-lifetime-diagnostics.log'
+    if (Test-Path -LiteralPath $diagnosticLog) {
+        Copy-Item -LiteralPath $diagnosticLog -Destination (Join-Path $evidenceRoot 'iis-lifetime-diagnostics.log') -Force
+    }
+    Get-ChildItem $logs -Filter 'stdout*.log' -ErrorAction SilentlyContinue |
+        Select-String -Pattern 'IIS-CHUNK-LIFETIME' |
+        ForEach-Object { $_.Line } | Set-Content (Join-Path $evidenceRoot 'instrumentation-markers.txt')
+
+    $events = Get-WinEvent -FilterHashtable @{ LogName='Application'; StartTime=(Get-Date).AddMinutes(-30) } -ErrorAction SilentlyContinue |
+        Where-Object { $_.Id -in @(1000,1001) -and $_.Message -match 'w3wp' }
+    $events | Select-Object TimeCreated,Id,ProviderName,Message | Format-List |
+        Out-File (Join-Path $evidenceRoot 'w3wp-application-events.txt')
+    Get-ChildItem $dumps -Filter '*.dmp' -ErrorAction SilentlyContinue |
+        Select-Object Name,Length,LastWriteTime |
+        Export-Csv -NoTypeInformation (Join-Path $evidenceRoot 'dumps.csv')
+
+    $markerPath = Join-Path $evidenceRoot 'instrumentation-markers.txt'
+    [string[]]$markers = @()
+    if ($NativeBridgeDiagnosticPath -and (Test-Path $nativePendingLog)) {
+        Copy-Item $nativePendingLog (Join-Path $evidenceRoot 'native-pending.log') -Force
+    }
+    $nativeWriteResultLines = @()
+    $nativeSynchronousWriteLines = @()
+    $nativePendingLines = @()
+    $nativeCompletionLines = @()
+    $nativeStaleProbeLines = @()
+    $nativeStaleProbeChangedLines = @()
+    $nativeStaleProbeUnreadableLines = @()
+    $nativeStaleProbeStablePendingLines = @()
+    $nativeStaleProbeStablePendingChangedLines = @()
+    $nativePendingStackLines = @()
+    $nativePendingHeapLines = @()
+    $nativePoisonAfterReturnLines = @()
+    $nativePoisonImmediateLines = @()
+    $nativePoisonStablePendingLines = @()
+    $nativePoisonStackLines = @()
+    $nativePoisonHeapLines = @()
+    $nativeDelayedPoisonLines = @()
+    $nativeDelayedPoisonStableLines = @()
+    $nativeDelayedPoisonWriteLines = @()
+    $nativeCorrelatedCompletions = 0
+    $nativeUnmatchedCompletionCount = 0
+    $nativeTraceLines = @()
+    $nativeDescriptorPoisonedChunks = 0
+    $nativeEvidencePath = Join-Path $evidenceRoot 'native-pending.log'
+    if (Test-Path $nativeEvidencePath) {
+        $nativeTraceLines = @(Get-Content $nativeEvidencePath)
+        $nativeWriteResultLines = @($nativeTraceLines | Where-Object { $_ -match 'IIS-NATIVE-PENDING-TRACE event=WRITE_RESULT' })
+        $nativeSynchronousWriteLines = @($nativeWriteResultLines | Where-Object { $_ -match 'completionExpected=false' })
+        $nativePendingLines = @($nativeTraceLines | Where-Object { $_ -match 'IIS-NATIVE-PENDING-TRACE event=PENDING .*pending=true' })
+        $nativeCompletionLines = @($nativeTraceLines | Where-Object { $_ -match 'IIS-NATIVE-PENDING-TRACE event=COMPLETION' })
+        $nativeStaleProbeLines = @($nativeTraceLines | Where-Object { $_ -match 'IIS-NATIVE-PENDING-TRACE event=STALE_PROBE' })
+        $nativeStaleProbeChangedLines = @($nativeStaleProbeLines | Where-Object { $_ -match 'changed=true' })
+        $nativeStaleProbeUnreadableLines = @($nativeStaleProbeLines | Where-Object { $_ -match 'readable=false' })
+        $nativeStaleProbeStablePendingLines = @($nativeStaleProbeLines | Where-Object { $_ -match 'callbackNotEnteredBefore=true' -and $_ -match 'callbackNotEnteredAfter=true' })
+        $nativeStaleProbeStablePendingChangedLines = @($nativeStaleProbeStablePendingLines | Where-Object { $_ -match 'changed=true' })
+        $poisonChunkCounts = @($nativeTraceLines | ForEach-Object { if ($_ -match 'event=DESCRIPTOR_POISON_IMMEDIATE_AFTER_API_RETURN.*poisoned=(\d+)') { [int]$Matches[1] } })
+        if ($poisonChunkCounts.Count -gt 0) { $nativeDescriptorPoisonedChunks = ($poisonChunkCounts | Measure-Object -Sum).Sum }
+        $nativePoisonImmediateLines = @($nativeTraceLines | Where-Object { $_ -match 'event=DESCRIPTOR_POISON_IMMEDIATE_AFTER_API_RETURN' })
+        $nativePoisonAfterReturnLines = $nativePoisonImmediateLines
+        $nativePoisonStablePendingLines = @($nativePoisonImmediateLines | Where-Object { $_ -match 'callbackNotEnteredBefore=true' -and $_ -match 'callbackNotEnteredAfter=true' -and $_ -match 'poisoned=(\d+)' -and [int]$Matches[1] -gt 0 })
+        $nativePoisonStackLines = @($nativePoisonStablePendingLines | Where-Object { $_ -match 'chunks=(\d+)' -and [int]$Matches[1] -ge 8 -and [int]$Matches[1] -lt 128 })
+        $nativePoisonHeapLines = @($nativePoisonStablePendingLines | Where-Object { $_ -match 'chunks=(\d+)' -and [int]$Matches[1] -ge 128 })
+        $nativeDelayedPoisonLines = @($nativeTraceLines | Where-Object { $_ -match 'event=DESCRIPTOR_POISON_AFTER_RETURN' })
+        $nativeDelayedPoisonStableLines = @($nativeDelayedPoisonLines | Where-Object { $_ -match 'managedReturnObserved=true' -and $_ -match 'pending=true' -and $_ -match 'callbackNotEnteredBefore=true' -and $_ -match 'callbackNotEnteredAfter=true' })
+        $nativeDelayedPoisonWriteLines = @($nativeDelayedPoisonStableLines | Where-Object { $_ -match 'writeSucceeded=true' -and $_ -match 'snapshotMatches=true' })
+        $nativePendingStackLines = @($nativePendingLines | Where-Object { if ($_ -match 'chunks=(\d+)') { $chunkCount = [int]$Matches[1]; $chunkCount -ge 8 -and $chunkCount -lt 128 } })
+        $nativePendingHeapLines = @($nativePendingLines | Where-Object { $_ -match 'chunks=(\d+)' -and [int]$Matches[1] -ge 128 })
+        $pendingSequences = @($nativePendingLines | ForEach-Object { if ($_ -match 'sequence=(\d+)') { $Matches[1] } } | Sort-Object -Unique)
+        $completionSequences = @($nativeCompletionLines | ForEach-Object { if ($_ -match 'sequence=(\d+)') { $Matches[1] } } | Sort-Object -Unique)
+        $nativeCorrelatedCompletions = @($pendingSequences | Where-Object { $completionSequences -contains $_ }).Count
+    }
+    if ($NativeBridgeDiagnosticPath) {
+        if ($nativeWriteResultLines.Count -eq 0) {
+            [void]$caseFailures.Add('Native bridge emitted no WriteEntityChunks result records; patched ANCM load is unverified.')
+        } else {
+            if ($nativePendingLines.Count -eq 0) {
+                [void]$caseFailures.Add('No completionExpected=true WriteEntityChunks call was observed; this workload did not establish the pending lifetime condition.')
+            }
+            if ($nativePendingStackLines.Count -eq 0) {
+                [void]$caseFailures.Add('No native pending write with fewer than 128 descriptors was observed for the stackalloc branch.')
+            }
+            if ($nativePendingHeapLines.Count -eq 0) {
+                [void]$caseFailures.Add('No native pending write with at least 128 descriptors was observed for the heap-array branch.')
+            }
+            $nativeUnmatchedCompletionCount = [Math]::Max(0, $nativePendingLines.Count - $nativeCorrelatedCompletions)
+            if ($nativeCorrelatedCompletions -eq 0) {
+                [void]$caseFailures.Add('No pending WriteEntityChunks operation could be paired with an AsyncCompletion callback.')
+            }
+            elseif ($nativeUnmatchedCompletionCount -gt 1) {
+                [void]$caseFailures.Add("Only $nativeCorrelatedCompletions of $($nativePendingLines.Count) native pending writes had a matching AsyncCompletion callback; $nativeUnmatchedCompletionCount unmatched pending records exceeds the one-record diagnostic tolerance.")
+            }
+            elseif ($nativeUnmatchedCompletionCount -gt 0) {
+                Say "NATIVE_TRACE_NOTE=$nativeUnmatchedCompletionCount pending record lacked a native completion log; the TTD analyzer will exclude records without a complete native interval."
+            }
+            if ($DelayedPoisonPendingDescriptors) {
+                if ($nativeDelayedPoisonLines.Count -eq 0) {
+                    [void]$caseFailures.Add('No delayed descriptor probe was recorded after the managed InvokeOperation return marker.')
+                }
+                if ($nativeDelayedPoisonStableLines.Count -eq 0) {
+                    [void]$caseFailures.Add('No delayed descriptor probe remained pending before and after the probe; no post-return poison window was established.')
+                }
+                if ($nativeDelayedPoisonWriteLines.Count -eq 0) {
+                    Say 'DELAYED_DESCRIPTOR_POISON_NOTE=No snapshot-matching descriptor region was safely mutated after managed return; this is inconclusive for stale-pointer consumption.'
+                }
+                if (-not (@($poisonCaseResults | Where-Object { $_ -match '^delayed-poison-stack-descriptor=(ALL_Z|PARTIAL_Z|NONE_ORIGINAL_S|NO_POISON_EFFECT)' }).Count)) {
+                    [void]$caseFailures.Add('The delayed stack descriptor response had no interpretable result.')
+                }
+                if (-not (@($poisonCaseResults | Where-Object { $_ -match '^delayed-poison-heap-descriptor=(ALL_Z|PARTIAL_Z|NONE_ORIGINAL_S|NO_POISON_EFFECT)' }).Count)) {
+                    [void]$caseFailures.Add('The delayed heap descriptor response had no interpretable result.')
+                }
+            }
+            if ($PoisonPendingDescriptors) {
+                if ($nativePoisonStackLines.Count -eq 0) {
+                    [void]$caseFailures.Add('No immediate post-WriteEntityChunks descriptor mutation was observed while the stackalloc write remained pending.')
+                }
+                if ($nativePoisonHeapLines.Count -eq 0) {
+                    [void]$caseFailures.Add('No immediate post-WriteEntityChunks descriptor mutation was observed while the heap-array write remained pending.')
+                }
+                if (-not (@($poisonCaseResults | Where-Object { $_ -match '^poison-stack-descriptor-control=(ALL_Z|PARTIAL_Z|NONE_ORIGINAL_S|NO_POISON_EFFECT)' }).Count)) {
+                    [void]$caseFailures.Add('The stackalloc immediate-poison response produced no interpretable result.')
+                }
+                if (-not (@($poisonCaseResults | Where-Object { $_ -match '^poison-heap-descriptor-control=(ALL_Z|PARTIAL_Z|NONE_ORIGINAL_S|NO_POISON_EFFECT)' }).Count)) {
+                    [void]$caseFailures.Add('The heap-array immediate-poison response produced no interpretable result.')
+                }
+            }
+        }
+    }
+
+    if (Test-Path $markerPath) { $markers = [IO.File]::ReadAllLines($markerPath) }
+    $pending = @($markers | Where-Object { $_ -match 'pending=true' })
+    $stack = @($pending | Where-Object { $_ -match 'branch=stack' })
+    $heap = @($pending | Where-Object { $_ -match 'branch=heap' })
+    $heapCollected = @($heap | Where-Object { $_ -match 'weakAliveAfterGC=False' })
+    $stackReturned = @($stack | Where-Object { $_ -match 'methodReturned=True|bytesChangedAfterReturn=True' })
+    $stackSmall = @($stack | Where-Object { if ($_ -match 'chunks=(\d+)') { $chunkCount = [int]$Matches[1]; $chunkCount -ge 8 -and $chunkCount -lt 128 } })
+    $heapLarge = @($heap | Where-Object { $_ -match 'chunks=(\d+)' -and [int]$Matches[1] -ge 128 })
+    $descriptorSizes = @($markers | ForEach-Object { if ($_ -match 'descriptorSize=(\d+)') { [int]$Matches[1] } } | Sort-Object -Unique)
+    $dmp = @(Get-ChildItem $dumps -Filter '*.dmp' -ErrorAction SilentlyContinue)
+    if ($DirectStackTtdProbe) {
+        # One response may be split into multiple pending native writes; the GC
+        # pressure side-request is disabled for this exact TTD run. Select by the
+        # expected 112-descriptor production stackalloc shape, not a brittle global
+        # "one pending operation" count.
+        $directStackTarget = @($stack | Where-Object {
+            $_ -match 'chunks=(\d+)' -and [int]$Matches[1] -eq 112
+        })
+        if ($directStackTarget.Count -eq 0) {
+            [void]$caseFailures.Add("No pending production stackalloc write with the expected 112 descriptors was observed; stack=$($stack.Count), allPending=$($pending.Count).")
+        }
+        if (@($stack | Where-Object { $_ -notmatch 'chunks=(\d+)' -or [int]$Matches[1] -ge 128 }).Count -gt 0) {
+            [void]$caseFailures.Add('A direct production stack sample did not stay below the 128-descriptor stackalloc threshold.')
+        }
+    } elseif ($FiberStaleDescriptorProbe) {
+        if ($stack.Count -eq 0) { [void]$caseFailures.Add('No pending stack-descriptor samples were observed by the Fiber probe workload.') }
+        if ($stackSmall.Count -eq 0) { [void]$caseFailures.Add('No pending stack-branch sample below the 128-descriptor threshold was observed by the Fiber probe workload.') }
+    } elseif (-not $UseStockAssembly) {
+        if ($stack.Count -eq 0) { [void]$caseFailures.Add('No pending stack-descriptor samples were observed.') }
+        if ($heap.Count -eq 0) { [void]$caseFailures.Add('No pending heap-descriptor samples were observed.') }
+        if ($stackSmall.Count -eq 0) { [void]$caseFailures.Add('No pending stack-branch sample below the 128-descriptor threshold was observed.') }
+        if ($heapLarge.Count -eq 0) { [void]$caseFailures.Add('No pending heap-branch sample at or above the 128-descriptor threshold was observed.') }
+    }
+    if ($caseFailures.Count -gt 0) {
+        $caseFailures | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'test-case-failures.txt')
+    } else {
+        'NONE' | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'test-case-failures.txt')
+    }
+
+    [ordered]@{
+        timestamp = (Get-Date).ToString('o')
+        healthCheck = 'PASS'
+        hostingModel = 'InProcess'
+        runtime = $RuntimeVersion
+        assemblyMode = $(if ($UseStockAssembly) { 'stock-unmodified' } else { 'instrumented-diagnostic' })
+        loadedAssemblySha256 = $expectedLoadedHash
+        pendingWritesObserved = $pending.Count
+        nativeBridgeWriteEntityChunksCallsObserved = $nativeWriteResultLines.Count
+        nativeBridgeSynchronousWritesObserved = $nativeSynchronousWriteLines.Count
+        nativeBridgePendingWritesObserved = $nativePendingLines.Count
+        nativeDescriptorPoisonEvents = $nativeTraceLines | Where-Object { $_ -match 'event=DESCRIPTOR_POISON_AFTER_RETURN' } | Measure-Object | Select-Object -ExpandProperty Count
+        nativeDescriptorPoisonedChunks = $nativeDescriptorPoisonedChunks
+        nativeDescriptorPoisonMutationMode = 'immediate-after-WriteEntityChunks-return-before-managed-return'
+        nativeDescriptorPoisonImmediateEvents = $nativePoisonImmediateLines.Count
+        nativeDescriptorPoisonStablePending = $nativePoisonStablePendingLines.Count
+        nativeDescriptorPoisonStackWrites = $nativePoisonStackLines.Count
+        nativeDescriptorPoisonHeapWrites = $nativePoisonHeapLines.Count
+        nativeDelayedDescriptorPoisonEvents = $nativeDelayedPoisonLines.Count
+        nativeDelayedDescriptorPoisonStablePending = $nativeDelayedPoisonStableLines.Count
+        nativeDelayedDescriptorPoisonSuccessfulWrites = $nativeDelayedPoisonWriteLines.Count
+        nativePendingStackBranchWrites = $nativePendingStackLines.Count
+        nativePendingHeapBranchWrites = $nativePendingHeapLines.Count
+        nativeBridgeCompletionCallbacksObserved = $nativeCompletionLines.Count
+        nativePendingCompletionPairs = $nativeCorrelatedCompletions
+        nativePendingUnmatchedCompletionRecords = $nativeUnmatchedCompletionCount
+        nativeDescriptorStaleProbeSamples = $nativeStaleProbeLines.Count
+        nativeDescriptorChangedWhilePending = $nativeStaleProbeChangedLines.Count
+        nativeDescriptorUnreadableWhilePending = $nativeStaleProbeUnreadableLines.Count
+        nativeDescriptorSamplesBracketedByNoCompletion = $nativeStaleProbeStablePendingLines.Count
+        nativeDescriptorChangedWhileCompletionNotEntered = $nativeStaleProbeStablePendingChangedLines.Count
+        descriptorPoisonEnabled = [bool]$PoisonPendingDescriptors
+        delayedDescriptorPoisonEnabled = [bool]$DelayedPoisonPendingDescriptors
+        descriptorPoisonResults = @($poisonCaseResults)
+        stackPending = $stack.Count
+        stackDescriptorsOutOfScopeWhilePending = $stackReturned.Count
+        fiberStaleDescriptorProbeEnabled = [bool]$FiberStaleDescriptorProbe
+        directStackTtdProbeEnabled = [bool]$DirectStackTtdProbe
+        directStackPostReturnPoisonApplied = $directStackPoisonAppliedCount
+        directStackPostReturnPoisonEnabled = [bool]$DirectStackTtdProbe
+        fiberStaleDescriptorProbeResult = $(if ($poisonCaseResults.Count -gt 0 -and $poisonCaseResults[$poisonCaseResults.Count - 1] -match 'FULL_LENGTH_ALL_Z|TRUNCATED_ALL_Z|MIXED_OR_OTHER') { $poisonCaseResults[$poisonCaseResults.Count - 1] } elseif ($FiberStaleDescriptorProbe) { 'NO_STALE_DESCRIPTOR_EFFECT_OBSERVED' } else { 'NOT_RUN' })
+        stackSamplesBelow128 = $stackSmall.Count
+        heapSamplesAtLeast128 = $heapLarge.Count
+        descriptorElementSizes = $descriptorSizes
+        pointerReadAfterReturn = $false
+        heapPending = $heap.Count
+        heapArrayCollectedWhilePending = $heapCollected.Count
+        w3wpCrashDumps = $dmp.Count
+        w3wpApplicationEvents = @($events).Count
+        testCaseFailures = $caseFailures.Count
+        diagnosticMarkerFile = 'instrumentation-markers.txt'
+        diagnosticMarkerCount = $markers.Count
+    } | ConvertTo-Json -Depth 6 | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'validation-summary.json')
+
+    if ($caseFailures.Count -gt 0) {
+        $caseFailures | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'test-case-failures.txt')
+        throw "Validation completed with $($caseFailures.Count) test failure(s); see test-case-failures.txt and collected crash/event evidence."
+    }
+
+    if ($pending.Count -eq 0 -and -not $UseStockAssembly) { Say 'INCONCLUSIVE: no completionExpected=true writes were observed.' }
+    if ($heapCollected.Count -gt 0) { Say 'OBSERVED: heap descriptor array WeakReference was dead after forced GC in the pending diagnostic window.' }
+    if ($stackReturned.Count -gt 0) { Say 'OBSERVED: stack descriptor lifetime ended when InvokeOperation returned while completion was still pending; no stale pointer read was performed.' }
+}
+catch {
+    $caught = $_
+    $hresultUnsigned = ([long]$caught.Exception.HResult -band 4294967295)
+    [ordered]@{ stage=$stage; message=$caught.Exception.Message; exceptionType=$caught.Exception.GetType().FullName; hresult=('0x{0:X8}' -f $hresultUnsigned); scriptStackTrace=$caught.ScriptStackTrace; position=$caught.InvocationInfo.PositionMessage; exception=$caught.Exception.ToString() } | ConvertTo-Json -Depth 6 | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'harness-exception-details.json')
+    Say "FAIL_STAGE=$stage TYPE=$($caught.Exception.GetType().FullName) HRESULT=0x$('{0:X8}' -f $hresultUnsigned) MESSAGE=$($caught.Exception.Message)"
+    if (Test-Path -LiteralPath $logs) { Get-ChildItem -LiteralPath $logs -Filter 'stdout*.log' -File -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $evidenceRoot ('failure-' + $_.Name)) -Force } }
+    throw
+}
+finally {
+    if (Test-Path $fiberProbeMarkerPath) { Remove-Item $fiberProbeMarkerPath -Force -ErrorAction SilentlyContinue }
+    if (Test-Path $poisonMarkerPath) { Remove-Item $poisonMarkerPath -Force -ErrorAction SilentlyContinue }
+    if (Test-Path $delayedPoisonMarkerPath) { Remove-Item $delayedPoisonMarkerPath -Force -ErrorAction SilentlyContinue }
+    if (Test-Path $readProbeMarkerPath) { Remove-Item $readProbeMarkerPath -Force -ErrorAction SilentlyContinue }
+    if (Test-Path $forceGcMarkerPath) { Remove-Item $forceGcMarkerPath -Force -ErrorAction SilentlyContinue }
+    $postReturnStackPoisonMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors'
+    if (Test-Path $postReturnStackPoisonMarkerPath) { Remove-Item $postReturnStackPoisonMarkerPath -Force -ErrorAction SilentlyContinue }
+    if ($siteCreated) { Stop-Website -Name $siteName -ErrorAction SilentlyContinue; Remove-Website -Name $siteName -ErrorAction SilentlyContinue }
+    if ($poolCreated) { Stop-WebAppPool -Name $poolName -ErrorAction SilentlyContinue }
+
+    # IIS can keep the managed assembly mapped after the site stops. Terminate only
+    # the worker PID returned by this private loopback test app, then wait for file unlock.
+    if ($workerPid) {
+        $worker = Get-Process -Id $workerPid -ErrorAction SilentlyContinue
+        if ($worker) {
+            Stop-Process -Id $workerPid -Force -ErrorAction SilentlyContinue
+            try { Wait-Process -Id $workerPid -Timeout 20 -ErrorAction SilentlyContinue } catch {}
+        }
+    }
+    if ($ttdProcess) {
+        if (-not $ttdProcess.WaitForExit(180000)) {
+            Stop-Process -Id $ttdProcess.Id -Force -ErrorAction SilentlyContinue
+            throw 'TTD recorder did not finalize after the IIS worker exited.'
+        }
+        "exitCode=$($ttdProcess.ExitCode)" | Set-Content (Join-Path $evidenceRoot 'ttd-recorder-exit.txt')
+        if ($TtdTracePath -and (Test-Path $TtdTracePath)) {
+            Copy-Item $TtdTracePath (Join-Path $evidenceRoot 'iis-worker.ttd.run') -Force
+            Say "TTD trace finalized; bytes=$((Get-Item $TtdTracePath).Length)"
+        } else {
+            throw 'TTD recorder exited without producing a trace file.'
+        }
+    }
+    if ($poolCreated) { Remove-WebAppPool -Name $poolName -ErrorAction SilentlyContinue }
+
+    if ($nativeBridgeReplaced -and (Test-Path $nativeBridgeBackup) -and $nativeBridgeDestination) {
+        & iisreset.exe /stop | Out-File (Join-Path $evidenceRoot 'iisreset-native-restore-stop.txt')
+        if ($LASTEXITCODE -ne 0) { throw 'iisreset /stop failed before restoring original native bridge.' }
+        Copy-Item $nativeBridgeBackup $nativeBridgeDestination -Force
+        $restoredNativeHash = (Get-FileHash $nativeBridgeDestination -Algorithm SHA256).Hash
+        $expectedNativeHash = (Get-FileHash $nativeBridgeBackup -Algorithm SHA256).Hash
+        if ($restoredNativeHash -ne $expectedNativeHash) { throw 'Original native bridge restore hash mismatch.' }
+        & iisreset.exe /start | Out-File (Join-Path $evidenceRoot 'iisreset-native-restore-start.txt')
+        if ($LASTEXITCODE -ne 0) { throw 'iisreset /start failed after restoring original native bridge.' }
+        Say 'Restored original aspnetcorev2_inprocess.dll.'
+    }
+    if ($NativeBridgeDiagnosticPath -and (Test-Path $nativePendingLog)) {
+        Remove-Item $nativePendingLog -Force -ErrorAction SilentlyContinue
+        Remove-Item $nativeTraceDirectory -Force -ErrorAction SilentlyContinue
+    }
+
+    if ($runtimeAssemblyReplaced -and (Test-Path $runtimeAssemblyBackup)) {
+        $restoredSuccessfully = $false
+        for ($attempt = 1; $attempt -le 10; $attempt++) {
+            try {
+                Copy-Item $runtimeAssemblyBackup $runtimeAssemblyPath -Force -ErrorAction Stop
+                $restoredSuccessfully = $true
+                break
+            } catch {
+                Start-Sleep -Seconds 2
+            }
+        }
+        if (-not $restoredSuccessfully) {
+            throw "Original IIS assembly remained locked after stopping test worker PID $workerPid; original backup is preserved at $runtimeAssemblyBackup."
+        }
+        if (Test-Path $runtimePdbBackup) {
+            Copy-Item $runtimePdbBackup $runtimePdbPath -Force
+        } elseif ($runtimePdbPath -and (Test-Path $runtimePdbPath)) {
+            Remove-Item $runtimePdbPath -Force
+        }
+        $restored = (Get-FileHash $runtimeAssemblyPath -Algorithm SHA256).Hash
+        $expected = (Get-FileHash $runtimeAssemblyBackup -Algorithm SHA256).Hash
+        if ($restored -ne $expected) { throw 'Original IIS server assembly restore hash mismatch.' }
+        Say 'Restored original Microsoft.AspNetCore.Server.IIS.dll.'
+    }
+
+    if ($werChanged) {
+        if (Test-Path $werBackup) {
+            Remove-Item $werKey -Recurse -Force -ErrorAction SilentlyContinue
+            reg.exe import $werBackup | Out-File (Join-Path $evidenceRoot 'wer-restore.txt')
+        } else {
+            Remove-Item $werKey -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}) | ForEach-Object { $_.Value })
+        $targetHeapLines = @($heapObserverLines | Where-Object { $_ -match 'branch=heap chunks=224(?:\s|$)' })
+        $forcedHeapGcLines = @($targetHeapLines | Where-Object { $_ -match 'forcedGcExecuted=true' })
+        $invalidatedHeapLines = @($forcedHeapGcLines | Where-Object { $_ -match 'weakAliveAfterGC=false' -or $_ -match 'descriptorMovedAfterGC=true' })
+        Say "DIRECT_PRODUCTION_HEAP_POISON_APPLIED=$directHeapPoisonAppliedCount SKIPPED=$directHeapPoisonSkippedCount TARGETS=$($targetHeapLines.Count) FORCED_GC=$($forcedHeapGcLines.Count) INVALIDATED=$($invalidatedHeapLines.Count)"
+        if ($directHeapPoisonAppliedCount -lt 1) {
+            throw 'No confirmed overwrite of the exact production heap HTTP_DATA_CHUNK array occurred; stale-descriptor consumption result is inconclusive.'
+        }
+        if ($targetHeapLines.Count -lt 1 -or $forcedHeapGcLines.Count -lt 1) {
+            throw 'No confirmed 224-chunk pending heap operation completed the forced-GC diagnostic window.'
+        }
+    } elseif ($FiberStaleDescriptorProbe) {
         Say "STAGE=$stage"
         Run-IntegrityCase 'fiber-stack-reclaim-descriptor-probe' '/stream-segments?segments=19&segmentSize=458752' 'structure-poison-segments' 1 65536 128 19 458752
     } elseif ($UseStockAssembly) {

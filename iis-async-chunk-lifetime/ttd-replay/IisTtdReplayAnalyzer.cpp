@@ -849,7 +849,7 @@ int main(int argc, char** argv)
         const auto pbufferOutputPath = std::filesystem::path(outputPath).parent_path() / "pbuffer-accesses.csv";
         std::ofstream pbufferOutput(pbufferOutputPath, std::ios::out | std::ios::trunc);
         if (!pbufferOutput) throw std::runtime_error("Cannot create pBuffer output CSV: " + pbufferOutputPath.string());
-        pbufferOutput << "owner_sequence,buffer_index,buffer_base,buffer_length,access_sequence,access_step,address,size,access,phase,pc,instruction_bytes,module,thread_id,active_api_call_count,active_api_call_sequences,rax,rbx,rcx,rdx,rsi,rdi,rbp,rsp,r8,r9,r10,r11,r12,r13,r14,r15\n";
+        pbufferOutput << "owner_sequence,buffer_index,buffer_base,buffer_length,access_sequence,access_step,address,size,access,phase,pc,instruction_bytes,module,thread_id,active_api_call_count,active_api_call_sequences,rax,rbx,rcx,rdx,rsi,rdi,rbp,rsp,r8,r9,r10,r11,r12,r13,r14,r15,stack_snapshot_128\n";
 
         size_t pbufferAccesses = 0, pbufferReads = 0, pbufferWrites = 0;
         size_t nativeReadsAfterReleaseRows = 0, nativeReadsAfterGcRows = 0, payloadOperationsPaired = 0;
@@ -914,6 +914,20 @@ int main(int argc, char** argv)
 
                 RegisterContext const registerContext = pcCursor->GetCrossPlatformContext();
                 auto const* x64Context = reinterpret_cast<AMD64_CONTEXT const*>(&registerContext);
+                std::string pbufferStackSnapshot;
+                const uint64_t pbufferRsp = static_cast<uint64_t>(x64Context->Rsp);
+                if (pbufferRsp != 0)
+                {
+                    const auto stackRange = pcCursor->QueryMemoryRange(
+                        GuestAddress{pbufferRsp}, QueryMemoryPolicy::GloballyAggressive);
+                    if (stackRange.Memory.Size > 0 && stackRange.Memory.BaseAddress != nullptr)
+                    {
+                        const size_t stackByteCount = static_cast<size_t>(std::min<uint64_t>(
+                            128, static_cast<uint64_t>(stackRange.Memory.Size)));
+                        pbufferStackSnapshot = FormatInstructionBytes(
+                            static_cast<uint8_t const*>(stackRange.Memory.BaseAddress), stackByteCount);
+                    }
+                }
 
                 std::vector<LONG> activeApiSequences;
                 for (auto const& call : apiCalls)
@@ -1008,7 +1022,8 @@ int main(int argc, char** argv)
                         << "0x" << static_cast<uint64_t>(x64Context->R12) << ","
                         << "0x" << static_cast<uint64_t>(x64Context->R13) << ","
                         << "0x" << static_cast<uint64_t>(x64Context->R14) << ","
-                        << "0x" << static_cast<uint64_t>(x64Context->R15) << "\n";
+                        << "0x" << static_cast<uint64_t>(x64Context->R15) << ","
+                        << "\"" << pbufferStackSnapshot << "\"\n";
 
                     ++pbufferAccesses;
                     if (event.access == DataAccessType::Read)

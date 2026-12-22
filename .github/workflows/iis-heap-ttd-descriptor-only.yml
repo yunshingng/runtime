@@ -1,0 +1,149 @@
+name: IIS heap descriptor-only TTD replay
+
+on:
+  push:
+    branches:
+      - research/iis-heap-ttd-descriptor-only-20261223
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: iis-heap-ttd-descriptor-only-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  replay:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - name: Checkout replay analyzer
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            iis-async-chunk-lifetime
+          sparse-checkout-cone-mode: true
+
+      - name: Download original raw IIS TTD evidence
+        uses: actions/download-artifact@v4
+        with:
+          name: iis-net11-server2022-heap-descriptor-forcegc-raw
+          path: ${{ runner.temp }}/heap-raw
+          run-id: 51143742171
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build exact sequence 7 descriptor-only log
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $raw = Join-Path $env:RUNNER_TEMP 'heap-raw'
+          $trace = Join-Path $raw 'iis-worker.ttd.run'
+          if (-not (Test-Path -LiteralPath $trace -PathType Leaf)) { throw "Original TTD trace missing: $trace" }
+
+          $logs = @(Get-ChildItem -LiteralPath $raw -Filter 'failure-stdout*.log' -File)
+          if ($logs.Count -eq 0) { $logs = @(Get-ChildItem -LiteralPath $raw -Filter 'stdout*.log' -File) }
+          if ($logs.Count -eq 0) { throw 'No original IIS stdout log was found.' }
+
+          $records = @()
+          foreach ($file in $logs) {
+            $records += @(Get-Content -LiteralPath $file.FullName | Where-Object {
+              $_ -match 'IIS-NATIVE-PENDING-TRACE event=PENDING ' -or
+              $_ -match 'IIS-NATIVE-API-CALL event=CALL ' -or
+              $_ -match 'IIS-NATIVE-PBUFFER-RANGE '
+            })
+          }
+          $records = @($records | Sort-Object -Unique)
+          $pending = @($records | Where-Object { $_ -match 'IIS-NATIVE-PENDING-TRACE event=PENDING ' })
+          $apiCalls = @($records | Where-Object { $_ -match 'IIS-NATIVE-API-CALL event=CALL ' })
+          $pBuffers = @($records | Where-Object { $_ -match 'IIS-NATIVE-PBUFFER-RANGE ' })
+
+          $targetLine = @($pending | Where-Object {
+            $_ -match 'sequence=7(?:\s|$)' -and $_ -match 'chunks=240(?:\s|$)'
+          })
+          if ($targetLine.Count -ne 1) { throw "Expected one sequence 7 / 240-chunk pending record; found $($targetLine.Count)." }
+          $targetRanges = @($pBuffers | Where-Object { $_ -match 'IIS-NATIVE-PBUFFER-RANGE sequence=7(?:\s|$)' })
+          if ($targetRanges.Count -ne 240) { throw "Expected 240 pBuffer metadata records for sequence 7; found $($targetRanges.Count)." }
+          if (@($apiCalls | Where-Object { $_ -match 'sequence=7(?:\s|$)' }).Count -ne 1) { throw 'Expected one native API-call record for sequence 7.' }
+
+          # Do not place pBuffer ranges in the analyzer log. This run monitors only
+          # the descriptor array(s), API-call boundaries, and completion/lifetime markers.
+          $nativeLog = Join-Path $raw 'heap-sequence-7-descriptor-only-native-log.txt'
+          Set-Content -LiteralPath $nativeLog -Value @($targetLine + $apiCalls) -Encoding UTF8
+          "HEAP_TRACE=$trace" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "HEAP_NATIVE_LOG=$nativeLog" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "TARGET_DESCRIPTOR_BASE=$([regex]::Match($targetLine[0],'descriptors=(0x[0-9a-fA-F]+)').Groups[1].Value)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "TARGET_PENDING=$($targetLine[0])"
+          Write-Host "TARGET_PBUFFER_METADATA=$($targetRanges.Count) (metadata validated; not watched)"
+          Write-Host "ALL_API_CALL_RECORDS=$($apiCalls.Count) TARGET_DESCRIPTOR_ONLY=1"
+
+      - name: Replay TTD with descriptor-only watchpoints
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $lab = Join-Path $env:GITHUB_WORKSPACE 'iis-async-chunk-lifetime'
+          $analysis = Join-Path $env:RUNNER_TEMP 'heap-sequence-7-descriptor-only-analysis'
+          & (Join-Path $lab 'scripts\run-ttd-replay-analysis.ps1') -LabRoot $lab -TracePath $env:HEAP_TRACE -NativeLogPath $env:HEAP_NATIVE_LOG -OutputDirectory $analysis
+          if ($LASTEXITCODE -ne 0) { throw "Descriptor-only TTD replay failed: $LASTEXITCODE" }
+
+          $descriptorCsv = Join-Path $analysis 'descriptor-accesses.csv'
+          $apiCsv = Join-Path $analysis 'api-calls.csv'
+          if (-not (Test-Path -LiteralPath $descriptorCsv)) { throw 'descriptor-accesses.csv missing.' }
+          if (-not (Test-Path -LiteralPath $apiCsv)) { throw 'api-calls.csv missing.' }
+          $rows = @(Import-Csv -LiteralPath $descriptorCsv | Where-Object { [int]$_.sequence -eq 7 })
+          $apiRows = @(Import-Csv -LiteralPath $apiCsv)
+          $apiTarget = @($apiRows | Where-Object { [int]$_.sequence -eq 7 })
+          $nativePattern = '(?i)(aspnetcorev2_inprocess|aspnetcorev2|iiscore|w3core|httpapi|webengine|webengine4)\.dll'
+          $afterGc = @($rows | Where-Object { $_.phase -in @('AFTER_POST_GC_BEFORE_CALLBACK','IN_CALLBACK') })
+          $afterGcReads = @($afterGc | Where-Object { $_.access -eq 'READ' })
+          $afterGcWrites = @($afterGc | Where-Object { $_.access -in @('WRITE','OVERWRITE') })
+          $nativeAfterGcReads = @($afterGcReads | Where-Object { $_.module -match $nativePattern })
+          $nativeAfterGcWrites = @($afterGcWrites | Where-Object { $_.module -match $nativePattern })
+          $pBufferFieldReads = @($afterGcReads | Where-Object { [int]$_.field_offset -eq 8 })
+          $nativePBufferFieldReads = @($nativeAfterGcReads | Where-Object { [int]$_.field_offset -eq 8 })
+          $otherApiReads = @($afterGcReads | Where-Object {
+            $active = @(([string]$_.active_api_call_sequences -split ';') | Where-Object { $_ -ne '' })
+            @($active | Where-Object { $_ -ne '7' }).Count -gt 0
+          })
+          $summary = [ordered]@{
+            targetSequence = 7
+            targetDescriptorBase = $env:TARGET_DESCRIPTOR_BASE
+            targetChunks = 240
+            targetDescriptorBytes = 7680
+            targetApiCallPaired = ($apiTarget.Count -eq 1 -and $apiTarget[0].has_interval -eq 'true')
+            targetDescriptorAccessRows = $rows.Count
+            descriptorReadsAfterGcThroughCompletion = $afterGcReads.Count
+            descriptorWritesAfterGcThroughCompletion = $afterGcWrites.Count
+            nativeDescriptorReadsAfterGcThroughCompletion = $nativeAfterGcReads.Count
+            nativeDescriptorWritesAfterGcThroughCompletion = $nativeAfterGcWrites.Count
+            allModulesAfterGcReads = @($afterGcReads | Group-Object module | Sort-Object Count -Descending | ForEach-Object { [ordered]@{module=$_.Name;count=$_.Count} })
+            nativeReadSamples = @($nativeAfterGcReads | Select-Object -First 100)
+            readsOfPBufferFieldsAfterGc = $pBufferFieldReads.Count
+            nativeReadsOfPBufferFieldsAfterGc = $nativePBufferFieldReads.Count
+            readsAttributedToOtherApiCalls = $otherApiReads.Count
+            apiCallsUsingSameDescriptorBase = @($apiRows | Where-Object { $_.descriptor_base -eq $env:TARGET_DESCRIPTOR_BASE } | Select-Object sequence,descriptor_base,chunks,has_interval)
+            outcome = $(if (-not ($apiTarget.Count -eq 1 -and $apiTarget[0].has_interval -eq 'true')) {
+              'INCOMPLETE_TARGET_API_WINDOW'
+            } elseif ($nativeAfterGcReads.Count -gt 0) {
+              'NATIVE_DESCRIPTOR_READ_AFTER_GC_CANDIDATE'
+            } elseif ($afterGcReads.Count -gt 0) {
+              'POST_GC_DESCRIPTOR_READ_BUT_NOT_IIS_MODULE'
+            } else {
+              'NO_POST_GC_DESCRIPTOR_READ_OBSERVED'
+            })
+          }
+          $summary | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $analysis 'heap-sequence-7-descriptor-only-summary.json') -Encoding UTF8
+          Write-Host "HEAP_DESCRIPTOR_ONLY_OUTCOME=$($summary.outcome) ROWS=$($rows.Count) AFTER_GC_READS=$($afterGcReads.Count) NATIVE_AFTER_GC_READS=$($nativeAfterGcReads.Count) PBUFFER_FIELD_READS=$($pBufferFieldReads.Count)"
+          Get-Content -Raw (Join-Path $analysis 'heap-sequence-7-descriptor-only-summary.json')
+
+      - name: Upload descriptor-only TTD evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: iis-heap-sequence-7-descriptor-only-analysis
+          path: |
+            ${{ runner.temp }}/heap-sequence-7-descriptor-only-analysis/**
+            ${{ runner.temp }}/heap-raw/heap-sequence-7-descriptor-only-native-log.txt
+          if-no-files-found: warn
+          retention-days: 7
+          compression-level: 6

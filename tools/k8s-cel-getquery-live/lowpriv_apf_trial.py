@@ -32,6 +32,7 @@ METRIC_NAMES = (
     "apiserver_flowcontrol_current_inqueue_requests",
     "apiserver_flowcontrol_rejected_requests_total",
     "apiserver_flowcontrol_request_wait_duration_seconds_count",
+    "apiserver_validating_admission_policy_check_total",
     "apiserver_flowcontrol_request_execution_seconds_count",
 )
 
@@ -306,7 +307,7 @@ def collect_metrics():
         if line.startswith("#") or not line:
             continue
         name = line.split("{",1)[0].split(None,1)[0]
-        if name in METRIC_NAMES or (name.startswith("apiserver_flowcontrol_") and "flow_schema=" in line):
+        if name in METRIC_NAMES or name.startswith("apiserver_validating_admission_policy_check_") or (name.startswith("apiserver_flowcontrol_") and "flow_schema=" in line):
             lines.append(line)
             if name in METRIC_NAMES:
                 try:
@@ -389,22 +390,46 @@ def main():
     if attacker_no_read.get("status") != 403:
         raise RuntimeError(f"attacker unexpectedly has namespace-read access: {attacker_no_read}")
 
-    # Prove this query shape actually reaches and is denied by the VAP before
-    # sending the expensive 50k-iteration requests. This also catches storage
-    # size limits or a payload that accidentally bypasses the intended policy.
+    namespace_snapshot=json.loads(kubectl("get","namespace","cel-query-scaled","-o","json").stdout)
+    binding_snapshot=json.loads(kubectl("get","validatingadmissionpolicybinding","cel-query-scaled","-o","json").stdout)
+    policy_snapshot=json.loads(kubectl("get","validatingadmissionpolicy","cel-query-scaled","-o","json").stdout)
+
+    # Control preflight: the same identity and VAP must deny a simple URL first.
+    simple_preflight=attack_request(identity,1,65_535,-2,"single")
+    simple_metrics=collect_metrics()
+    if not simple_preflight.get("denial_message"):
+        write_json(args.workdir/"lowpriv-apf-trial.json",{
+            "environment":{"server_version":json.loads(kubectl("version","-o","json").stdout).get("serverVersion"),
+                           "attack_identity":identity["attacker_user"],"canary_identity":identity["canary_user"],
+                           "attack_rbac":identity["rbac_checks"],"attacker_namespace_read_probe":attacker_no_read,
+                           "namespace":namespace_snapshot,"binding":binding_snapshot,"policy":policy_snapshot},
+            "simple_shape_preflight":simple_preflight,"metrics_after_simple_preflight":simple_metrics,
+            "conclusion":{"simple_payload_reached_vap_and_was_denied":False,"high_persistent_dos_proven":False}
+        })
+        print(json.dumps({"simple_shape_preflight":simple_preflight,
+                          "conclusion":"STOPPED: even the simple control payload did not hit the expected VAP denial"},indent=2),flush=True)
+        return 0
+
+    # Then preflight the exact high-cardinality query shape with one list item.
+    # This proves that the many-key URL is accepted/rejected by the same VAP,
+    # rather than silently bypassing policy matching or failing at etcd storage.
     shape_preflight=attack_request(identity,1,args.url_bytes,-1,args.query_shape)
+    unique_metrics=collect_metrics()
     if not shape_preflight.get("denial_message"):
         write_json(args.workdir/"lowpriv-apf-trial.json",{
             "environment":{"server_version":json.loads(kubectl("version","-o","json").stdout).get("serverVersion"),
                            "attack_identity":identity["attacker_user"],"canary_identity":identity["canary_user"],
-                           "attack_rbac":identity["rbac_checks"],"attacker_namespace_read_probe":attacker_no_read},
-            "configuration":{"url_bytes":args.url_bytes,"query_shape":args.query_shape,
-                             "iterations_per_request":args.iterations},
-            "high_cardinality_shape_preflight":shape_preflight,
-            "conclusion":{"payload_reached_vap_and_was_denied":False,"high_persistent_dos_proven":False}
+                           "attack_rbac":identity["rbac_checks"],"attacker_namespace_read_probe":attacker_no_read,
+                           "namespace":namespace_snapshot,"binding":binding_snapshot,"policy":policy_snapshot},
+            "simple_shape_preflight":simple_preflight,"high_cardinality_shape_preflight":shape_preflight,
+            "metrics_after_simple_preflight":simple_metrics,"metrics_after_unique_preflight":unique_metrics,
+            "conclusion":{"simple_payload_reached_vap_and_was_denied":True,
+                          "high_cardinality_payload_reached_vap_and_was_denied":False,
+                          "high_persistent_dos_proven":False}
         })
-        print(json.dumps({"high_cardinality_shape_preflight":shape_preflight,
-                          "conclusion":"STOPPED: payload did not produce the expected VAP denial"},indent=2),flush=True)
+        print(json.dumps({"simple_shape_preflight":simple_preflight,
+                          "high_cardinality_shape_preflight":shape_preflight,
+                          "conclusion":"STOPPED: high-cardinality payload did not produce expected VAP denial"},indent=2),flush=True)
         return 0
 
     before=collect_metrics()
@@ -467,6 +492,7 @@ def main():
                      "attack_rbac":identity["rbac_checks"],
                      "attacker_namespace_read_probe":attacker_no_read,
                      "apf_flow_schemas":identity["flow_schemas"],
+                     "namespace":namespace_snapshot,"binding":binding_snapshot,"policy":policy_snapshot,
                      "apf_priority_levels":identity["priority_levels"]},
       "configuration":{"concurrency":args.concurrency,"iterations_per_request":args.iterations,
                        "url_bytes":args.url_bytes,"raw_query_bytes":args.url_bytes-len("https://example.test/?"),

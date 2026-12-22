@@ -30,7 +30,7 @@ jobs:
           $out = Join-Path $env:RUNNER_TEMP 'heap-skim'
           New-Item -ItemType Directory -Force -Path $out | Out-Null
           $patterns = @(
-            'stdout*.log','failure-stdout*.log','*.err.txt','validation-summary.json',
+            'stdout*.log','failure-stdout*.log','*.err.txt','*-integrity.txt','*-integrity-exit.txt','validation-summary.json',
             'harness-exception-details.json','test-case-failures.txt',
             'ttd-recorder-exit.txt','iiscore-build.json','native-bridge-install.json',
             'direct-heap-poison-marker-acl.txt','dotnet-publish.log','iisreset*.txt'

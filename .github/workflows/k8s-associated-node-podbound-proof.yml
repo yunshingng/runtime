@@ -117,7 +117,11 @@ jobs:
             exit 1
           fi
 
-          kubectl --kubeconfig evidence/admin.kubeconfig version -o yaml | tee evidence/kubectl-version.yaml
+          kubectl --kubeconfig evidence/admin.kubeconfig version -o yaml > evidence/kubectl-version.yaml 2> evidence/kubectl-version.stderr || true
+          kubectl --kubeconfig evidence/admin.kubeconfig version -o json > evidence/kubectl-version.json
+          SERVER_COMMIT="$(jq -r '.serverVersion.gitCommit' evidence/kubectl-version.json)"
+          echo "$SERVER_COMMIT" | tee evidence/kube-apiserver-server-git-commit.txt
+          test "$SERVER_COMMIT" = "f0de8c7d4fd3828b6e23c24355b063f863eb4c52"
           kubectl --kubeconfig evidence/admin.kubeconfig get nodes -o wide | tee evidence/nodes.txt
           APISERVER_POD="$(kubectl --kubeconfig evidence/admin.kubeconfig -n kube-system get pods -l component=kube-apiserver -o jsonpath='{.items[0].metadata.name}')"
           kubectl --kubeconfig evidence/admin.kubeconfig -n kube-system exec "$APISERVER_POD" -- /usr/local/bin/kube-apiserver --version | tee evidence/kube-apiserver-version.txt

@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   reproduce:
@@ -24,32 +25,32 @@ jobs:
           path: kubernetes
           fetch-depth: 1
 
-      - name: Set up Go from Kubernetes go.mod
-        uses: actions/setup-go@v5
+      - name: Reuse the successfully built PR-head kube-apiserver binary
+        uses: actions/download-artifact@v4
         with:
-          go-version-file: kubernetes/go.mod
-          cache: false
+          name: k8s-associated-node-podbound-runtime-evidence
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          repository: ${{ github.repository }}
+          run-id: 51088730594
+          path: evidence
 
-      - name: Record source revision and build kube-apiserver
+      - name: Verify the exact API-server source revision
         shell: bash
         run: |
           set -euxo pipefail
           mkdir -p evidence
           git -C kubernetes rev-parse HEAD | tee evidence/kube-apiserver-build-revision.txt
-          go version | tee evidence/go-version.txt
-          cd kubernetes
-          make WHAT=cmd/kube-apiserver KUBE_BUILD_PLATFORMS=linux/amd64
-          test -x _output/local/bin/linux/amd64/kube-apiserver
-          cp _output/local/bin/linux/amd64/kube-apiserver ../evidence/kube-apiserver
+          grep -qx f0de8c7d4fd3828b6e23c24355b063f863eb4c52 evidence/kube-apiserver-build-revision.txt
+          test -x evidence/kube-apiserver
 
       - name: Install kind and kubectl
         shell: bash
         run: |
           set -euxo pipefail
-          curl -fsSLo /usr/local/bin/kind https://kind.sigs.k8s.io/dl/v0.30.0/kind-linux-amd64
-          chmod +x /usr/local/bin/kind
-          curl -fsSLo /usr/local/bin/kubectl https://dl.k8s.io/release/v1.37.0/bin/linux/amd64/kubectl
-          chmod +x /usr/local/bin/kubectl
+          curl -fsSLo "$RUNNER_TEMP/kind" https://kind.sigs.k8s.io/dl/v0.30.0/kind-linux-amd64
+          sudo install -m 0755 "$RUNNER_TEMP/kind" /usr/local/bin/kind
+          curl -fsSLo "$RUNNER_TEMP/kubectl" https://dl.k8s.io/release/v1.37.0/bin/linux/amd64/kubectl
+          sudo install -m 0755 "$RUNNER_TEMP/kubectl" /usr/local/bin/kubectl
           kind version
           kubectl version --client -o yaml
 

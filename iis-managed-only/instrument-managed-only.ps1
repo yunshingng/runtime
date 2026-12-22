@@ -2079,7 +2079,7 @@ $disposeAnchor = @'
 '@
 $disposeAnchor = & $normalize $disposeAnchor
 $disposeReplacement = @'
-    public void Dispose()
+    public unsafe void Dispose()
     {
         var memory = Memory;
         using var handle = memory.Pin();
@@ -2101,6 +2101,9 @@ $poolBlock = $poolBlock.Replace($disposeAnchor.TrimEnd(),$disposeReplacement.Tri
 # the Dispose log this distinguishes stale reads before reuse from legitimate
 # accesses made after a later operation re-rents the same physical address.
 $pool = [IO.File]::ReadAllText($memoryPoolPath).Replace($crlf,$lf)
+$rentSignature = '    public override IMemoryOwner<byte> Rent(int size = AnySize)'
+if (([regex]::Matches($pool,[regex]::Escape($rentSignature))).Count -ne 1) { throw 'Expected one pinned-pool Rent method.' }
+$pool = $pool.Replace($rentSignature,'    public override unsafe IMemoryOwner<byte> Rent(int size = AnySize)')
 $dequeueAnchor = @'
             // block successfully taken from the stack - return it
             return block;

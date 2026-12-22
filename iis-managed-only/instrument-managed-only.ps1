@@ -16,6 +16,7 @@ $writePath = Join-Path $AspNetCoreRoot 'src\Servers\IIS\IIS\src\Core\IO\AsyncIOE
 $markerPath = Join-Path $AspNetCoreRoot 'src\Servers\IIS\IIS\src\Core\IO\IisManagedTtdMarkers.cs'
 $ioPath = Join-Path $AspNetCoreRoot 'src\Servers\IIS\IIS\src\Core\IISHttpContext.IO.cs'
 $serverPath = Join-Path $AspNetCoreRoot 'src\Servers\IIS\IIS\src\Core\IISHttpServer.cs'
+$webHostBuilderPath = Join-Path $AspNetCoreRoot 'src\Servers\IIS\IIS\src\WebHostBuilderIISExtensions.cs'
 $memoryPoolBlockPath = Join-Path $AspNetCoreRoot 'src\Shared\Buffers.MemoryPool\MemoryPoolBlock.cs'
 $memoryPoolPath = Join-Path $AspNetCoreRoot 'src\Shared\Buffers.MemoryPool\PinnedBlockMemoryPool.cs'
 
@@ -2080,6 +2081,20 @@ $poolFactoryReplacement = $poolFactoryAnchor + $lf +
 '        System.Console.Error.WriteLine("IIS-MEMORY-POOL-FACTORY factory=" + memoryPoolFactory.GetType().AssemblyQualifiedName + " pool=" + _memoryPool.GetType().AssemblyQualifiedName + " maxBufferSize=" + _memoryPool.MaxBufferSize.ToString(System.Globalization.CultureInfo.InvariantCulture));'
 $server = $server.Replace($poolFactoryAnchor,$poolFactoryReplacement)
 [IO.File]::WriteAllText($serverPath,$server,[Text.UTF8Encoding]::new($false))
+
+[IO.File]::WriteAllText($serverPath,$server,[Text.UTF8Encoding]::new($false))
+
+# WebApplication.CreateBuilder registers Kestrel's IMemoryPoolFactory first.
+# IIS uses TryAddSingleton by default, so it can retain the prebuilt Kestrel
+# factory whose shared pool sources are not instrumented by this IIS-only build.
+# In this diagnostic run only, make the IIS registration last so IISHttpServer
+# receives the equivalent PinnedBlockMemoryPool implementation compiled from
+# the instrumented shared sources in Microsoft.AspNetCore.Server.IIS.dll.
+$webHostBuilder = [IO.File]::ReadAllText($webHostBuilderPath).Replace($crlf,$lf)
+$poolRegistration = '                    services.TryAddSingleton<IMemoryPoolFactory<byte>, DefaultMemoryPoolFactory>();'
+if (([regex]::Matches($webHostBuilder,[regex]::Escape($poolRegistration))).Count -ne 1) { throw 'Expected one IIS DefaultMemoryPoolFactory registration.' }
+$webHostBuilder = $webHostBuilder.Replace($poolRegistration,'                    services.AddSingleton<IMemoryPoolFactory<byte>, DefaultMemoryPoolFactory>();')
+[IO.File]::WriteAllText($webHostBuilderPath,$webHostBuilder,[Text.UTF8Encoding]::new($false))
 
 # Log actual 4KB block leases returned by IIS PinnedBlockMemoryPool, including
 # the pinned memory base address used by the pBuffer descriptors.

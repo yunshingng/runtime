@@ -41,12 +41,14 @@ struct PendingOperation
     uint64_t completionExitMarker = 0;
     uint64_t payloadReleaseMarker = 0;
     uint64_t payloadGcCompleteMarker = 0;
+    uint64_t payloadPoolReturnMarker = 0;
     Position returnPosition = Position::Invalid;
     Position postGcPosition = Position::Invalid;
     Position completionEntryPosition = Position::Invalid;
     Position completionExitPosition = Position::Invalid;
     Position payloadReleasePosition = Position::Invalid;
     Position payloadGcCompletePosition = Position::Invalid;
+    Position payloadPoolReturnPosition = Position::Invalid;
     bool hasCompleteInterval = false;
 };
 
@@ -123,7 +125,8 @@ static std::vector<PendingOperation> LoadPending(std::string const& path, size_t
             !TryGetHex(line, "completionEntryMarker", op.completionEntryMarker) ||
             !TryGetHex(line, "completionExitMarker", op.completionExitMarker) ||
             !TryGetHex(line, "payloadReleaseMarker", op.payloadReleaseMarker) ||
-            !TryGetHex(line, "payloadGcCompleteMarker", op.payloadGcCompleteMarker))
+            !TryGetHex(line, "payloadGcCompleteMarker", op.payloadGcCompleteMarker) ||
+            !TryGetHex(line, "payloadPoolReturnMarker", op.payloadPoolReturnMarker))
         {
             // Console/file teardown can truncate the very last record. Keep all
             // preceding complete records, but never accept a malformed mid-file row.
@@ -357,6 +360,7 @@ int main(int argc, char** argv)
         std::set<uint64_t> completionExitMarkers;
         std::set<uint64_t> payloadReleaseMarkers;
         std::set<uint64_t> payloadGcCompleteMarkers;
+        std::set<uint64_t> payloadPoolReturnMarkers;
         std::set<uint64_t> apiEntryMarkers;
         std::set<uint64_t> apiExitMarkers;
         for (auto const& op : operations)
@@ -368,6 +372,7 @@ int main(int argc, char** argv)
             completionExitMarkers.insert(op.completionExitMarker);
             payloadReleaseMarkers.insert(op.payloadReleaseMarker);
             payloadGcCompleteMarkers.insert(op.payloadGcCompleteMarker);
+            payloadPoolReturnMarkers.insert(op.payloadPoolReturnMarker);
         }
         for (auto const& payload : payloadRanges)
             descriptorRanges.emplace(payload.address, payload.address + payload.length);
@@ -426,6 +431,13 @@ int main(int argc, char** argv)
             });
         }
         for (uint64_t address : payloadGcCompleteMarkers)
+        {
+            cursor->AddMemoryWatchpoint(MemoryWatchpointData{
+                .Address = GuestAddress{address}, .Size = sizeof(LONG),
+                .AccessMask = DataAccessMask::Write | DataAccessMask::Overwrite
+            });
+        }
+        for (uint64_t address : payloadPoolReturnMarkers)
         {
             cursor->AddMemoryWatchpoint(MemoryWatchpointData{
                 .Address = GuestAddress{address}, .Size = sizeof(LONG),
@@ -640,6 +652,7 @@ int main(int argc, char** argv)
                     (payloadRelease == nullptr || event->position < payloadRelease->position)) payloadRelease = event;
             }
             MemoryEvent const* payloadGcComplete = nullptr;
+            MemoryEvent const* payloadPoolReturn = nullptr;
             if (payloadRelease != nullptr)
             {
                 for (auto const* event : markerEvents(op.payloadGcCompleteMarker))
@@ -648,14 +661,24 @@ int main(int argc, char** argv)
                         (payloadGcComplete == nullptr || event->position < payloadGcComplete->position)) payloadGcComplete = event;
                 }
             }
-            if (payloadRelease == nullptr || payloadGcComplete == nullptr ||
+            if (payloadGcComplete != nullptr)
+            {
+                for (auto const* event : markerEvents(op.payloadPoolReturnMarker))
+                {
+                    if (event->position > payloadGcComplete->position &&
+                        (payloadPoolReturn == nullptr || event->position < payloadPoolReturn->position)) payloadPoolReturn = event;
+                }
+            }
+            if (payloadRelease == nullptr || payloadGcComplete == nullptr || payloadPoolReturn == nullptr ||
                 !(completionEntry->position < payloadRelease->position) ||
                 !(payloadRelease->position < completionExit->position) ||
-                !(completionExit->position < payloadGcComplete->position)) continue;
+                !(completionExit->position < payloadGcComplete->position) ||
+                !(payloadGcComplete->position < payloadPoolReturn->position)) continue;
 
             op.completionExitPosition = completionExit->position;
             op.payloadReleasePosition = payloadRelease->position;
             op.payloadGcCompletePosition = payloadGcComplete->position;
+            op.payloadPoolReturnPosition = payloadPoolReturn->position;
             op.hasCompleteInterval = true;
             ++completePairs;
 
@@ -664,7 +687,7 @@ int main(int argc, char** argv)
                 // Capture the full managed-return-to-callback-exit interval. The
                 // post-GC sub-phase is counted separately because reads there are
                 // the strongest evidence of a reclaimed descriptor being consumed.
-                if (event.position <= op.returnPosition || event.position >= op.completionExitPosition) continue;
+                if (event.position <= op.returnPosition || event.position >= op.payloadPoolReturnPosition) continue;
                 if (!InRange(event.address, event.size, op.descriptors, op.descriptors + op.descriptorBytes)) continue;
                 if (event.access != DataAccessType::Read && !IsWriteAccess(event.access)) continue;
 
@@ -1036,15 +1059,20 @@ int main(int argc, char** argv)
                                         ? "AFTER_RELEASE_BEFORE_COMPLETION_EXIT"
                                         : (event.position < op->payloadGcCompletePosition
                                             ? "AFTER_COMPLETION_EXIT_BEFORE_OWNER_GC"
-                                            : "AFTER_OWNER_GC")))));
+                                            : (event.position < op.payloadPoolReturnPosition
+                                                ? "AFTER_COMPLETION_EXIT_BEFORE_POOL_RETURN"
+                                                : "AFTER_POOL_RETURN"))))));
 
                     const std::string phaseName(phase);
                     const bool afterRelease = phaseName == "AFTER_RELEASE_BEFORE_COMPLETION_EXIT" ||
                         phaseName == "AFTER_COMPLETION_EXIT_BEFORE_OWNER_GC" ||
                         phaseName == "AFTER_OWNER_GC";
-                    const bool afterGc = phaseName == "AFTER_OWNER_GC";
+                    const bool afterGc = phaseName == "AFTER_OWNER_GC" || phaseName == "AFTER_COMPLETION_EXIT_BEFORE_POOL_RETURN" || phaseName == "AFTER_POOL_RETURN";
+                    const bool afterPoolReturn = phaseName == "AFTER_POOL_RETURN";
                     const bool afterCompletionExit = phaseName == "AFTER_COMPLETION_EXIT_BEFORE_OWNER_GC" ||
-                        phaseName == "AFTER_OWNER_GC";
+                        phaseName == "AFTER_OWNER_GC" ||
+                        phaseName == "AFTER_COMPLETION_EXIT_BEFORE_POOL_RETURN" ||
+                        phaseName == "AFTER_POOL_RETURN";
                     if (!afterRelease)
                         attribution.ownersBeforeRelease.insert(payload.sequence);
 
@@ -1115,6 +1143,8 @@ int main(int argc, char** argv)
                             attribution.ownersBeforeManagedReturn.insert(payload.sequence);
                         if (afterCompletionExit)
                             attribution.ownersAfterCompletionExit.insert(payload.sequence);
+                        if (afterPoolReturn)
+                            attribution.ownersAfterPoolReturn.insert(payload.sequence);
                     }
                     if (IsWriteAccess(event.access)) ++pbufferWrites;
                 }
@@ -1126,7 +1156,7 @@ int main(int argc, char** argv)
         const auto eventAttributionPath = std::filesystem::path(outputPath).parent_path() / "pbuffer-event-attribution.csv";
         std::ofstream eventAttributionOutput(eventAttributionPath, std::ios::out | std::ios::trunc);
         if (!eventAttributionOutput) throw std::runtime_error("Cannot create pBuffer event attribution CSV.");
-        eventAttributionOutput << "access_sequence,access_step,address,size,access,pc,module,instruction_bytes,thread_id,active_api_call_sequences,owners_before_managed_return,owners_before_release,owners_after_release,owners_after_gc,owners_after_completion_exit,cross_operation_reuse\n";
+        eventAttributionOutput << "access_sequence,access_step,address,size,access,pc,module,instruction_bytes,thread_id,active_api_call_sequences,owners_before_managed_return,owners_before_release,owners_after_release,owners_after_gc,owners_after_completion_exit,owners_after_pool_return,cross_operation_reuse\n";
         size_t crossOperationReuseReads = 0;
         size_t uniquePhysicalReads = 0;
         size_t uniquePhysicalReadsAfterRelease = 0;

@@ -490,7 +490,7 @@ int main(int argc, char** argv)
 
         std::ofstream output(outputPath, std::ios::out | std::ios::trunc);
         if (!output) throw std::runtime_error("Cannot create output CSV: " + outputPath);
-        output << "sequence,branch,chunks,return_sequence,return_step,post_gc_sequence,post_gc_step,completion_entry_sequence,completion_entry_step,completion_exit_sequence,completion_exit_step,access_sequence,access_step,address,size,access,phase,pc,instruction_bytes,descriptor_bytes_at_access,descriptor_offset,chunk_index,field_offset,rax,rbx,rcx,rdx,rsi,rdi,rbp,rsp,r8,r9,r10,r11,r12,r13,r14,r15,thread_id,module,active_api_call_count,active_api_call_sequences\n";
+        output << "sequence,branch,chunks,return_sequence,return_step,post_gc_sequence,post_gc_step,completion_entry_sequence,completion_entry_step,completion_exit_sequence,completion_exit_step,access_sequence,access_step,address,size,access,phase,pc,instruction_bytes,descriptor_bytes_at_access,descriptor_offset,chunk_index,field_offset,rax,rbx,rcx,rdx,rsi,rdi,rbp,rsp,r8,r9,r10,r11,r12,r13,r14,r15,thread_id,module,active_api_call_count,active_api_call_sequences,stack_snapshot_128\n";
         UniqueCursor pcCursor{ engine->NewCursor() };
         if (!pcCursor) throw std::runtime_error("Failed to create TTD cursor for instruction attribution.");
 
@@ -618,6 +618,19 @@ int main(int argc, char** argv)
                 const uint64_t rdi = static_cast<uint64_t>(x64Context->Rdi);
                 const uint64_t rbp = static_cast<uint64_t>(x64Context->Rbp);
                 const uint64_t rsp = static_cast<uint64_t>(x64Context->Rsp);
+                std::string stackSnapshotAtAccess;
+                if (rsp != 0)
+                {
+                    const auto stackRange = pcCursor->QueryMemoryRange(
+                        GuestAddress{rsp}, QueryMemoryPolicy::GloballyAggressive);
+                    if (stackRange.Memory.Size > 0 && stackRange.Memory.BaseAddress != nullptr)
+                    {
+                        const size_t stackByteCount = static_cast<size_t>(std::min<uint64_t>(
+                            128, static_cast<uint64_t>(stackRange.Memory.Size)));
+                        stackSnapshotAtAccess = FormatBytes(
+                            static_cast<uint8_t const*>(stackRange.Memory.BaseAddress), stackByteCount);
+                    }
+                }
                 const uint64_t r8 = static_cast<uint64_t>(x64Context->R8);
                 const uint64_t r9 = static_cast<uint64_t>(x64Context->R9);
                 const uint64_t r10 = static_cast<uint64_t>(x64Context->R10);
@@ -696,7 +709,7 @@ int main(int argc, char** argv)
                        << "0x" << std::hex << r13 << ","
                        << "0x" << std::hex << r14 << ","
                        << "0x" << std::hex << r15 << std::dec << ","
-                       << event.threadId << "," << narrowModule << "," << activeApiCallSequences.size() << "," << "\"" << activeApiCallList.str() << "\"\n";
+                       << event.threadId << "," << narrowModule << "," << activeApiCallSequences.size() << "," << "\"" << activeApiCallList.str() << "\"," << "\"" << stackSnapshotAtAccess << "\"\n";
 
                 ++totalDescriptorAccesses;
                 const bool isRead = event.access == DataAccessType::Read;

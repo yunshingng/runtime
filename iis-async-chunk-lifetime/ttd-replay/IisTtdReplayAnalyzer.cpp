@@ -315,7 +315,7 @@ int main(int argc, char** argv)
         auto apiCalls = LoadApiCalls(nativeLogPath);
         auto payloadRanges = LoadPayloadRanges(nativeLogPath);
         std::cout << "TTD_REPLAY_PBUFFER_RANGES=" << payloadRanges.size() << "\n";
-        if (payloadRanges.empty()) throw std::runtime_error("No IIS-NATIVE-PBUFFER-RANGE records found.");
+        if (payloadRanges.empty()) std::cout << "TTD_REPLAY_DESCRIPTOR_ONLY_MODE=1\n";
         std::cout << "TTD_REPLAY_SKIPPED_TRUNCATED_FINAL_PENDING=" << skippedTruncatedFinalRecords << "\n";
         std::cout << "TTD_REPLAY_API_CALL_RECORDS=" << apiCalls.size() << "\n";
         if (apiCalls.empty())

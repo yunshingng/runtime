@@ -48,7 +48,7 @@ jobs:
         shell: bash
         run: |
           set -euxo pipefail
-          curl -fsSLo "$RUNNER_TEMP/kind" https://kind.sigs.k8s.io/dl/v0.30.0/kind-linux-amd64
+          curl -fsSLo "$RUNNER_TEMP/kind" https://kind.sigs.k8s.io/dl/v0.33.0/kind-linux-amd64
           sudo install -m 0755 "$RUNNER_TEMP/kind" /usr/local/bin/kind
           curl -fsSLo "$RUNNER_TEMP/kubectl" https://dl.k8s.io/release/v1.37.0/bin/linux/amd64/kubectl
           sudo install -m 0755 "$RUNNER_TEMP/kubectl" /usr/local/bin/kubectl

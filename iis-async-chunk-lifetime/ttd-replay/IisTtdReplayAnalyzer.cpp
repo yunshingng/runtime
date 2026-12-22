@@ -227,6 +227,7 @@ struct PayloadEventAttribution
     std::set<LONG> ownersAfterRelease;
     std::set<LONG> ownersAfterGc;
     std::set<LONG> ownersAfterCompletionExit;
+    std::set<LONG> ownersAfterPoolReturn;
 };
 
 static bool __fastcall MemoryWatchpointCallback(
@@ -1059,14 +1060,16 @@ int main(int argc, char** argv)
                                         ? "AFTER_RELEASE_BEFORE_COMPLETION_EXIT"
                                         : (event.position < op->payloadGcCompletePosition
                                             ? "AFTER_COMPLETION_EXIT_BEFORE_OWNER_GC"
-                                            : (event.position < op.payloadPoolReturnPosition
+                                            : (event.position < op->payloadPoolReturnPosition
                                                 ? "AFTER_COMPLETION_EXIT_BEFORE_POOL_RETURN"
                                                 : "AFTER_POOL_RETURN"))))));
 
                     const std::string phaseName(phase);
                     const bool afterRelease = phaseName == "AFTER_RELEASE_BEFORE_COMPLETION_EXIT" ||
                         phaseName == "AFTER_COMPLETION_EXIT_BEFORE_OWNER_GC" ||
-                        phaseName == "AFTER_OWNER_GC";
+                        phaseName == "AFTER_OWNER_GC" ||
+                        phaseName == "AFTER_COMPLETION_EXIT_BEFORE_POOL_RETURN" ||
+                        phaseName == "AFTER_POOL_RETURN";
                     const bool afterGc = phaseName == "AFTER_OWNER_GC" || phaseName == "AFTER_COMPLETION_EXIT_BEFORE_POOL_RETURN" || phaseName == "AFTER_POOL_RETURN";
                     const bool afterPoolReturn = phaseName == "AFTER_POOL_RETURN";
                     const bool afterCompletionExit = phaseName == "AFTER_COMPLETION_EXIT_BEFORE_OWNER_GC" ||
@@ -1143,6 +1146,8 @@ int main(int argc, char** argv)
                             attribution.ownersBeforeManagedReturn.insert(payload.sequence);
                         if (afterCompletionExit)
                             attribution.ownersAfterCompletionExit.insert(payload.sequence);
+                        if (afterPoolReturn)
+                            attribution.ownersAfterPoolReturn.insert(payload.sequence);
                         if (afterPoolReturn)
                             attribution.ownersAfterPoolReturn.insert(payload.sequence);
                     }

@@ -234,3 +234,66 @@ func TestMissingServiceIndexRetainsWholeAnnotationBackingStrings(t *testing.T) {
 		})
 	}
 }
+
+
+// TestMissingServiceIndexSameKeyOnlyRetainsOneAnnotationBackingString
+// distinguishes recurring PCRs for one Service from requests using unique
+// missing Service names. Go map assignment to an existing equal key retains
+// the original key; later annotation backing strings are not retained by the
+// map key, although each PCR name is appended to the value slice.
+func TestMissingServiceIndexSameKeyOnlyRetainsOneAnnotationBackingString(t *testing.T) {
+	const (
+		namespace      = "tenant"
+		annotationKey  = "kubernetes.io/service-names"
+		maxAnnotationB = 256 * (1 << 10)
+		valueBytes      = maxAnnotationB - len(annotationKey)
+		iterations      = 1000
+		serviceName     = "missing-shared-service"
+	)
+
+	mapper := newHeapMeasurementMapper()
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: namespace,
+			Name:      "repeated-missing-service-pod",
+		},
+	}
+
+	goruntime.GC()
+	debug.FreeOSMemory()
+	var before goruntime.MemStats
+	goruntime.ReadMemStats(&before)
+
+	for i := 0; i < iterations; i++ {
+		value := serviceName + "," + strings.Repeat("x", valueBytes-len(serviceName)-1)
+		requestNamespace := strings.Clone(namespace)
+		pcrName := fmt.Sprintf("pcr-%08d", i)
+		if err := recordFirstMissingFromUserAnnotation(
+			t, mapper, requestNamespace, pcrName, value, pod,
+		); err != nil {
+			t.Fatalf("map repeated missing Service at iteration %d: %v", i, err)
+		}
+	}
+
+	goruntime.GC()
+	debug.FreeOSMemory()
+	var after goruntime.MemStats
+	goruntime.ReadMemStats(&after)
+
+	refs := 0
+	for _, pcrKeys := range mapper.missingServices {
+		refs += len(pcrKeys)
+	}
+	if len(mapper.missingServices) != 1 || refs != iterations {
+		t.Fatalf("expected one key and %d PCR references, got keys=%d refs=%d", iterations, len(mapper.missingServices), refs)
+	}
+	delta := int64(after.HeapAlloc) - int64(before.HeapAlloc)
+	if delta > 1<<20 {
+		t.Fatalf("same-key workload retained more than one large annotation: heap delta=%d bytes", delta)
+	}
+	t.Logf(
+		"HEAP_SAME_KEY_ANNOTATION_RETENTION refs=%d map_keys=%d annotation_bytes=%d retained_heap_delta=%d",
+		refs, len(mapper.missingServices), maxAnnotationB, delta,
+	)
+	goruntime.KeepAlive(mapper)
+}

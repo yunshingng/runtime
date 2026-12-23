@@ -4,6 +4,8 @@ on:
   push:
     branches:
       - pvc-proof-runner-check-20261223
+    paths:
+      - ".github/workflows/pvc-proof-runner-smoke.yml"
   workflow_dispatch:
 
 permissions:

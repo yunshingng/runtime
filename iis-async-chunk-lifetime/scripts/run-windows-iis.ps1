@@ -622,6 +622,19 @@ try {
         $stage = 'run-heap-natural-control'
         Say "STAGE=$stage"
         Run-IntegrityCase 'ttd-heap-natural-request' '/stream-segments?segments=243&segmentSize=65536' 'segments' 1 65536 128 243 65536
+
+        # Redirect stack descriptor pBuffer fields immediately after the native API
+        # reports pending. TTD captures this request so replay can tell whether the
+        # native IIS consumer later dereferences the replacement Z-filled buffer.
+        $pBufferSubstitutionMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\\enable-same-thread-pbuffer-substitution'
+        try {
+            'Substitute each expired stack HTTP_DATA_CHUNK pBuffer with a pinned Z-filled test buffer.' | Set-Content -Encoding UTF8 $pBufferSubstitutionMarkerPath
+            $stage = 'ttd-same-thread-post-return-pbuffer-substitution'
+            Say "STAGE=$stage"
+            Run-IntegrityCase 'ttd-same-thread-post-return-pbuffer-substitution' '/stream-segments?segments=7&segmentSize=458752&batchSegments=7' 'structure-poison-segments' 1 65536 128 7 458752
+        } finally {
+            Remove-Item $pBufferSubstitutionMarkerPath -Force -ErrorAction SilentlyContinue
+        }
     } else {
         try { Run-PressureCase 'stackalloc' '/stream-segments?segments=19&segmentSize=1048576' 8 }
         catch { [void]$caseFailures.Add("instrumented-stack-pressure: $($_.Exception.Message)"); Write-Warning $caseFailures[$caseFailures.Count - 1] }

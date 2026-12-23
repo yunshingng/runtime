@@ -15,9 +15,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
-        name: Checkout isolated E2E branch
-
       - uses: azure/setup-kubectl@v4
         name: Install kubectl
         with:
@@ -230,7 +227,7 @@ jobs:
           kubectl -n kube-system logs deployment/mock-csi -c fake-csi --tail=20
           kubectl -n kube-system logs deployment/mock-csi -c csi-resizer --tail=40
 
-      - name: Run real node-credential, quota and CSI E2E assertions
+      - name: Run impersonated Node identity, quota and CSI E2E assertions
         shell: bash
         run: |
           set -euxo pipefail

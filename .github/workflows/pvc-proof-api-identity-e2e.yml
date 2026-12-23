@@ -316,7 +316,7 @@ jobs:
             local expected="$1"
             local value=""
             for i in $(seq 1 90); do
-              value="$(kubectl get resourcequota e2e-storage-quota -n pvc-attack -o jsonpath='{.status.used.requests.storage}' 2>/dev/null || true)"
+              value="$(kubectl get resourcequota e2e-storage-quota -n pvc-attack -o go-template='{{index .status.used "requests.storage"}}' 2>/dev/null || true)"
               echo "quota_used[$i]=$value expected=$expected"
               [[ "$value" == "$expected" ]] && return 0
               sleep 2
@@ -348,7 +348,27 @@ jobs:
           kubectl apply -f relation-pod.yaml
 
           echo "=== Node identity positive authorization control ==="
-          kubectl --as="system:node:${WORKER_NODE}" --as-group=system:nodes patch pvc victim -n pvc-attack --subresource=status --type=merge --patch '{"status":{"capacity":{"storage":"1Gi"},"allocatedResources":{"storage":"100Gi"},"allocatedResourceStatuses":{"storage":"NodeResizeInfeasible"}}}'
+          patch_rc=1
+          for i in $(seq 1 30); do
+            set +e
+            kubectl --as="system:node:${WORKER_NODE}" --as-group=system:nodes patch pvc victim -n pvc-attack --subresource=status --type=merge --patch '{"status":{"capacity":{"storage":"1Gi"},"allocatedResources":{"storage":"100Gi"},"allocatedResourceStatuses":{"storage":"NodeResizeInfeasible"}}}' >/tmp/related-pvc.log 2>&1
+            patch_rc=$?
+            set -e
+            if [[ "$patch_rc" -eq 0 ]]; then
+              break
+            fi
+            cat /tmp/related-pvc.log
+            if ! grep -qiE 'forbidden|403' /tmp/related-pvc.log; then
+              echo "FAIL: related PVC status patch failed for a non-authorization reason"
+              exit "$patch_rc"
+            fi
+            sleep 2
+          done
+          cat /tmp/related-pvc.log
+          if [[ "$patch_rc" -ne 0 ]]; then
+            echo "FAIL: Node identity could not patch the PVC related to its Pod"
+            exit 1
+          fi
           echo "NODE_IDENTITY_POSITIVE_PATCH=HTTP_200"
 
           echo "=== Unrelated PVC must be forbidden ==="

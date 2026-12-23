@@ -184,7 +184,7 @@ jobs:
           # Build a kubeconfig with only the cluster CA and this bearer token.
           # The default Kind kubeconfig includes an admin client certificate.
           server=$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')
-          ca_data=$(kubectl config view --raw --minify -o jsonpath='{.clusters[0].cluster.certificate-authority-data}')
+          ca_data=$(kubectl config view --raw --flatten --minify -o jsonpath='{.clusters[0].cluster.certificate-authority-data}')
           cat > /tmp/pod-creator.kubeconfig <<EOF
           apiVersion: v1
           kind: Config

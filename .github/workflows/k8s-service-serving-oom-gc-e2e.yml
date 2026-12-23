@@ -1,0 +1,379 @@
+name: Kubernetes ServiceServingSigner stale-only KCM OOM proof
+
+on:
+  push:
+    branches:
+      - proof/k8s-service-serving-index-leak-e2e
+    paths:
+      - .github/workflows/k8s-service-serving-oom-gc-e2e.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  oom-proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout Kubernetes v1.38.0
+        uses: actions/checkout@v4
+        with:
+          repository: kubernetes/kubernetes
+          ref: v1.38.0
+          path: kubernetes
+          fetch-depth: 1
+
+      - name: Set up Kubernetes Go toolchain
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: kubernetes/go.mod
+          cache: true
+          cache-dependency-path: kubernetes/go.sum
+
+      - name: Instrument production mapper with heap/index snapshots
+        working-directory: kubernetes
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("pkg/controller/certificates/podcertssigner/podcertssigner.go")
+          s = p.read_text()
+          import_anchor = '\t"math/big"\n'
+          assert s.count(import_anchor) == 1
+          s = s.replace(import_anchor, import_anchor + '\tdebug "runtime/debug"\n\truntime "runtime"\n', 1)
+
+          append_line = 'm.missingServices[key] = append(m.missingServices[key], types.NamespacedName{Namespace: namespace, Name: pcrName})'
+          assert s.count(append_line) == 1
+          s = s.replace(
+              append_line,
+              append_line + '\n\t\t\tklog.InfoS("OOM_E2E_APPEND", "service", key.String(), "pcr", pcrName, "references", len(m.missingServices[key]))',
+              1,
+          )
+          hook_end = '\t})\n}\n\nfunc (m *KubeServiceCATemplateMapper) enqueueForService'
+          assert s.count(hook_end) == 1
+          snapshot = '''\t})\n\n\t// Test-only heap/index snapshots.\n\tgo func() {\n\t\tticker := time.NewTicker(5 * time.Second)\n\t\tdefer ticker.Stop()\n\t\tfor range ticker.C {\n\t\t\tm.missingServicesLock.RLock()\n\t\t\tkeys := len(m.missingServices)\n\t\t\trefs := 0\n\t\t\tfor _, names := range m.missingServices { refs += len(names) }\n\t\t\tm.missingServicesLock.RUnlock()\n\t\t\truntime.GC()\n\t\t\tdebug.FreeOSMemory()\n\t\t\tvar mem runtime.MemStats\n\t\t\truntime.ReadMemStats(&mem)\n\t\t\tklog.InfoS("OOM_E2E_SNAPSHOT", "keys", keys, "references", refs, "heapAlloc", mem.HeapAlloc, "heapInuse", mem.HeapInuse, "heapSys", mem.HeapSys)\n\t\t}\n\t}()\n}\n\nfunc (m *KubeServiceCATemplateMapper) enqueueForService'''
+          s = s.replace(hook_end, snapshot, 1)
+          p.write_text(s)
+          PY
+          gofmt -w pkg/controller/certificates/podcertssigner/podcertssigner.go
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /tmp/kube-controller-manager ./cmd/kube-controller-manager
+
+      - name: Build constrained-test controller-manager image
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cat > /tmp/Dockerfile.kcm <<'EOF'
+          FROM registry.k8s.io/kube-controller-manager:v1.38.0
+          COPY kube-controller-manager /usr/local/bin/kube-controller-manager
+          EOF
+          docker build -t service-serving-kcm-oom-proof:v1 -f /tmp/Dockerfile.kcm /tmp
+
+      - name: Create Kubernetes v1.38 Kind cluster and cap only KCM at 256Mi
+        shell: bash
+        run: |
+          set -euxo pipefail
+          sudo curl -fsSL https://kind.sigs.k8s.io/dl/v0.33.0/kind-linux-amd64 -o /usr/local/bin/kind
+          sudo chmod +x /usr/local/bin/kind
+          sudo curl -fsSL https://dl.k8s.io/release/v1.38.0/bin/linux/amd64/kubectl -o /usr/local/bin/kubectl
+          sudo chmod +x /usr/local/bin/kubectl
+
+          mkdir -p /tmp/service-serving-ca
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
+            -subj "/CN=service-serving-oom-proof" \
+            -keyout /tmp/service-serving-ca/ca.key \
+            -out /tmp/service-serving-ca/ca.crt
+
+          cat > /tmp/kind-oom.yaml <<'EOF'
+          kind: Cluster
+          apiVersion: kind.x-k8s.io/v1alpha4
+          nodes:
+          - role: control-plane
+            image: kindest/node:v1.38.0
+            extraMounts:
+            - hostPath: /tmp/service-serving-ca
+              containerPath: /etc/kubernetes/service-serving-ca
+              readOnly: true
+            kubeadmConfigPatches:
+            - |
+              kind: ClusterConfiguration
+              apiServer:
+                extraArgs:
+                - name: feature-gates
+                  value: KubeServingCertificatesSigner=true
+              controllerManager:
+                extraArgs:
+                - name: feature-gates
+                  value: KubeServingCertificatesSigner=true
+                - name: service-serving-signer-cert
+                  value: /etc/kubernetes/service-serving-ca/ca.crt
+                - name: service-serving-signer-key
+                  value: /etc/kubernetes/service-serving-ca/ca.key
+                - name: service-serving-trust-bundle
+                  value: /etc/kubernetes/service-serving-ca/ca.crt
+                extraVolumes:
+                - name: service-serving-ca
+                  hostPath: /etc/kubernetes/service-serving-ca
+                  mountPath: /etc/kubernetes/service-serving-ca
+                  readOnly: true
+                  pathType: Directory
+          EOF
+
+          kind build node-image --type release --image kindest/node:v1.38.0 v1.38.0
+          kind create cluster --name service-serving-oom --image kindest/node:v1.38.0 --config /tmp/kind-oom.yaml --wait 240s
+          kind load docker-image service-serving-kcm-oom-proof:v1 --name service-serving-oom
+
+          node=service-serving-oom-control-plane
+          docker exec "$node" sh -ec '
+            manifest=/etc/kubernetes/manifests/kube-controller-manager.yaml
+            sed -i "s#image: .*kube-controller-manager.*#image: service-serving-kcm-oom-proof:v1#" "$manifest"
+          '
+          docker cp "$node":/etc/kubernetes/manifests/kube-controller-manager.yaml /tmp/kcm-oom.yaml
+          python3 -m pip install --quiet pyyaml
+          python3 - <<'PY'
+          from pathlib import Path
+          import yaml
+          p = Path("/tmp/kcm-oom.yaml")
+          doc = yaml.safe_load(p.read_text())
+          containers = doc["spec"]["containers"]
+          assert len(containers) == 1
+          c = containers[0]
+          c["resources"] = {
+              "requests": {"cpu": "200m", "memory": "96Mi"},
+              "limits": {"memory": "256Mi"},
+          }
+          p.write_text(yaml.safe_dump(doc, sort_keys=False))
+          PY
+          docker cp /tmp/kcm-oom.yaml "$node":/etc/kubernetes/manifests/kube-controller-manager.yaml
+
+          kcm=kube-controller-manager-service-serving-oom-control-plane
+          kubectl wait --for=condition=Ready pod/"$kcm" -n kube-system --timeout=300s
+
+          # Static Pods are controlled by their on-node manifest. The mirror Pod
+          # API representation may normalize/omit fields, so verify the manifest
+          # and the actual container cgroup rather than string-matching the mirror Pod.
+          docker exec "$node" grep -n -A8 -B2 'resources:' /etc/kubernetes/manifests/kube-controller-manager.yaml
+          container_id=$(kubectl get pod -n kube-system "$kcm" -o jsonpath='{.status.containerStatuses[0].containerID}' | sed 's#^[^:]*://##')
+          test -n "$container_id"
+          inspect=$(docker exec "$node" crictl inspect "$container_id")
+          pid=$(printf '%s' "$inspect" | jq -r '.info.pid // .status.pid // empty')
+          if [ -z "$pid" ]; then
+            echo "Could not obtain KCM container PID from CRI inspect" >&2
+            printf '%s\n' "$inspect" | jq '.info, .status' || true
+            exit 1
+          fi
+          cgroup_v2=$(docker exec "$node" awk -F: '$1 == "0" {print $3}' "/proc/$pid/cgroup")
+          if [ -n "$cgroup_v2" ] && docker exec "$node" test -f "/sys/fs/cgroup$cgroup_v2/memory.max"; then
+            cgroup="$cgroup_v2"
+            memory_limit=$(docker exec "$node" cat "/sys/fs/cgroup$cgroup/memory.max")
+          else
+            cgroup_v1=$(docker exec "$node" awk -F: '$2 ~ /(^|,)memory(,|$)/ {print $3}' "/proc/$pid/cgroup")
+            if [ -z "$cgroup_v1" ]; then
+              echo "Could not resolve KCM memory cgroup path" >&2
+              docker exec "$node" cat "/proc/$pid/cgroup"
+              exit 1
+            fi
+            cgroup="$cgroup_v1"
+            memory_limit=$(docker exec "$node" cat "/sys/fs/cgroup/memory$cgroup/memory.limit_in_bytes")
+          fi
+          echo "KCM_CONTAINER_ID=$container_id PID=$pid CGROUP=$cgroup MEMORY_LIMIT=$memory_limit"
+          if [ "$memory_limit" != "268435456" ]; then
+            echo "Expected enforced 256Mi cgroup memory.max=268435456; got $memory_limit" >&2
+            exit 1
+          fi
+
+      - name: Verify standard signer RBAC and KCM baseline under memory cap
+        shell: bash
+        run: |
+          set -euxo pipefail
+          kcm=kube-controller-manager-service-serving-oom-control-plane
+          for i in $(seq 1 90); do
+            if kubectl get clusterrole system:controller:kube-service-serving-signer >/dev/null 2>&1 && \
+               kubectl get clusterrolebinding system:controller:kube-service-serving-signer >/dev/null 2>&1; then
+              break
+            fi
+            sleep 2
+          done
+          kubectl auth can-i --as=system:serviceaccount:kube-system:kube-service-serving-signer list podcertificaterequests.certificates.k8s.io --all-namespaces | grep -qx yes
+          kubectl auth can-i --as=system:serviceaccount:kube-system:kube-service-serving-signer create clustertrustbundles.certificates.k8s.io | grep -qx yes
+          if kubectl get clusterrolebinding service-serving-signer-proof-admin >/dev/null 2>&1; then
+            echo "unexpected cluster-admin binding exists" >&2
+            exit 1
+          fi
+
+          for i in $(seq 1 30); do
+            snapshot=$(kubectl logs -n kube-system "$kcm" 2>/dev/null | grep OOM_E2E_SNAPSHOT | tail -n1 || true)
+            if [ -n "$snapshot" ]; then break; fi
+            sleep 2
+          done
+          test -n "$snapshot"
+          echo "BASELINE $snapshot"
+          if [ "$(kubectl get pod -n kube-system "$kcm" -o jsonpath='{.status.containerStatuses[0].restartCount}')" != "0" ]; then
+            echo "KCM restarted before workload generation" >&2
+            exit 1
+          fi
+
+      - name: Accumulate stale keys only after Pods and PCRs are garbage-collected
+        shell: bash
+        run: |
+          set -euo pipefail
+          ns=tenant
+          node=service-serving-oom-control-plane
+          kcm=kube-controller-manager-service-serving-oom-control-plane
+          batch_size=25
+          max_total=1200
+          annotation_key="kubernetes.io/service-names"
+
+          kubectl create namespace "$ns"
+          for i in $(seq 1 60); do
+            if kubectl get serviceaccount default -n "$ns" >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          kubectl get serviceaccount default -n "$ns"
+
+          check_oom() {
+            status=$(kubectl get pod -n kube-system "$kcm" -o json 2>/dev/null || true)
+            reason=$(printf '%s' "$status" | jq -r '.status.containerStatuses[0].lastState.terminated.reason // empty' 2>/dev/null || true)
+            restarts=$(printf '%s' "$status" | jq -r '.status.containerStatuses[0].restartCount // 0' 2>/dev/null || echo 0)
+            if [ "$reason" = "OOMKilled" ] && [ "$restarts" -ge 1 ]; then
+              echo "OOM_CONFIRMED reason=$reason restartCount=$restarts"
+              kubectl logs -n kube-system "$kcm" --previous > /tmp/kcm-oom-previous.log 2>&1 || true
+              grep OOM_E2E_SNAPSHOT /tmp/kcm-oom-previous.log | tail -8 || true
+              grep OOM_E2E_APPEND /tmp/kcm-oom-previous.log | tail -8 || true
+              return 0
+            fi
+            return 1
+          }
+
+          completed_unique_keys=0
+          oom=false
+          while [ "$completed_unique_keys" -lt "$max_total" ]; do
+            start=$completed_unique_keys
+            count=$batch_size
+            if [ $((start + count)) -gt "$max_total" ]; then count=$((max_total - start)); fi
+            batch="batch-$((start / batch_size))"
+            dir="/tmp/$batch"
+            rm -rf "$dir"
+            mkdir -p "$dir"
+            expected=$((start + count))
+
+            python3 - "$start" "$count" "$ns" "$node" "$annotation_key" "$dir" <<'PY'
+          import json, sys
+          from pathlib import Path
+          start, count = int(sys.argv[1]), int(sys.argv[2])
+          namespace, node, key, out = sys.argv[3], sys.argv[4], sys.argv[5], Path(sys.argv[6])
+          total_limit = 256 * 1024
+          value_len = total_limit - len(key)
+          for j in range(count):
+              i = start + j
+              pod = f"oom-ret-{i:05d}"
+              service = f"missing-oom-{i:05d}"
+              value = service + "," + ("x" * (value_len - len(service) - 1))
+              assert len(key) + len(value) == total_limit
+              obj = {
+                  "apiVersion": "v1", "kind": "Pod",
+                  "metadata": {
+                      "name": pod,
+                      "namespace": namespace,
+                      "labels": {"oom-proof-batch": str(start // 25)},
+                  },
+                  "spec": {
+                      "nodeName": node,
+                      "restartPolicy": "Never",
+                      "containers": [{
+                          "name": "hold",
+                          "image": "registry.k8s.io/pause:3.10",
+                          "volumeMounts": [{
+                              "name": "certs",
+                              "mountPath": "/run/certs",
+                              "readOnly": True,
+                          }],
+                      }],
+                      "volumes": [{
+                          "name": "certs",
+                          "projected": {"sources": [{
+                              "podCertificate": {
+                                  "signerName": "kubernetes.io/service-serving",
+                                  "keyType": "ECDSAP256",
+                                  "credentialBundlePath": "credential.pem",
+                                  "userAnnotations": {key: value},
+                              }
+                          }]},
+                      }],
+                  },
+              }
+              (out / f"{pod}.json").write_text(json.dumps(obj))
+          print(f"generated={count} start={start} annotation_bytes={total_limit}")
+          PY
+
+            kubectl create -f "$dir" >/dev/null
+            processed=0
+            for poll in $(seq 1 180); do
+              if check_oom; then oom=true; break; fi
+              processed=$(kubectl logs -n kube-system "$kcm" 2>/dev/null | grep -c OOM_E2E_APPEND || true)
+              pcrs=$(kubectl get podcertificaterequests -n "$ns" -o json 2>/dev/null | jq '[.items[] | select(.spec.signerName == "kubernetes.io/service-serving")] | length' || echo 0)
+              if [ "$processed" -ge "$expected" ] && [ "$pcrs" -ge "$count" ]; then break; fi
+              sleep 2
+            done
+            if [ "$oom" = true ]; then break; fi
+            if [ "$processed" -lt "$expected" ]; then
+              echo "KCM failed to process batch: processed=$processed expected=$expected"
+              kubectl get pods -n "$ns" -o wide || true
+              kubectl get podcertificaterequests -n "$ns" -o name || true
+              kubectl logs -n kube-system "$kcm" --tail=200 || true
+              exit 1
+            fi
+
+            # Delete Pods, then require both owner Pods and owner-referenced PCRs
+            # to disappear from the API before counting the next stale batch.
+            kubectl delete pods -n "$ns" -l oom-proof-batch="$((start / batch_size))" --grace-period=0 --force --wait=false >/dev/null
+            live_pcrs=1
+            live_pods=1
+            for poll in $(seq 1 180); do
+              if check_oom; then oom=true; break; fi
+              live_pcrs=$(kubectl get podcertificaterequests -n "$ns" -o json 2>/dev/null | jq '[.items[] | select(.spec.signerName == "kubernetes.io/service-serving")] | length' || echo 0)
+              live_pods=$(kubectl get pods -n "$ns" -l oom-proof-batch="$((start / batch_size))" -o json 2>/dev/null | jq '.items | length' || echo 0)
+              if [ "$live_pcrs" -eq 0 ] && [ "$live_pods" -eq 0 ]; then break; fi
+              sleep 2
+            done
+            if [ "$oom" = true ]; then break; fi
+            if [ "$live_pcrs" -ne 0 ] || [ "$live_pods" -ne 0 ]; then
+              echo "Owner garbage collection did not finish: live_PCRs=$live_pcrs live_Pods=$live_pods"
+              exit 1
+            fi
+
+            # Wait through two KCM snapshot intervals so informer delete events
+            # are delivered and a post-GC Full GC measurement is captured.
+            sleep 12
+            snapshot=$(kubectl logs -n kube-system "$kcm" 2>/dev/null | grep OOM_E2E_SNAPSHOT | tail -n1 || true)
+            keys=$(printf '%s\n' "$snapshot" | sed -nE 's/.*keys=([0-9]+).*/\1/p')
+            refs=$(printf '%s\n' "$snapshot" | sed -nE 's/.*references=([0-9]+).*/\1/p')
+            heap=$(printf '%s\n' "$snapshot" | sed -nE 's/.*heapAlloc=([0-9]+).*/\1/p')
+            if [ -z "$keys" ] || [ "$keys" -lt "$expected" ] || [ "$refs" -lt "$expected" ]; then
+              echo "Index did not retain batch after API owner objects disappeared: keys=$keys refs=$refs expected=$expected"
+              echo "$snapshot"
+              exit 1
+            fi
+
+            completed_unique_keys=$expected
+            echo "STALE_ONLY_BATCH_COMPLETE deleted_Pods=$live_pods deleted_PCRs=$live_pcrs unique_keys=$keys refs=$refs heapAlloc=$heap"
+            if check_oom; then oom=true; break; fi
+          done
+
+          if [ "$oom" != true ]; then
+            echo "NO_OOM observed after $max_total fully garbage-collected unique stale keys" >&2
+            kubectl get pod -n kube-system "$kcm" -o json | jq '.status.containerStatuses'
+            kubectl logs -n kube-system "$kcm" --tail=100 || true
+            exit 1
+          fi
+
+          echo "STALE_ONLY_OOM_PROOF_PASS completed_fully_gc_batches=$completed_unique_keys"
+          echo "OOM_TRIGGER_SNAPSHOT"
+          grep OOM_E2E_SNAPSHOT /tmp/kcm-oom-previous.log | tail -8 || true
+          echo "OOM_TRIGGER_APPEND_LOGS"
+          grep OOM_E2E_APPEND /tmp/kcm-oom-previous.log | tail -8 || true
+
+      - name: Cleanup Kind cluster
+        if: always()
+        run: kind delete cluster --name service-serving-oom || true

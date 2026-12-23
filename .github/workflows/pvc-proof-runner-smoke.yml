@@ -1,0 +1,46 @@
+name: Hosted runner smoke test
+
+on:
+  push:
+    branches:
+      - pvc-proof-runner-check-20261223
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  runner-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Verify hosted runner and Docker
+        shell: bash
+        run: |
+          set -euxo pipefail
+          uname -a
+          docker version
+          docker info --format 'Docker server: {{.ServerVersion}}'
+
+      - name: Install kind and kubectl
+        shell: bash
+        run: |
+          set -euxo pipefail
+          curl -fsSLo ./kind https://kind.sigs.k8s.io/dl/v0.29.0/kind-linux-amd64
+          chmod +x ./kind
+          sudo mv ./kind /usr/local/bin/kind
+          curl -fsSLo ./kubectl https://dl.k8s.io/release/v1.32.0/bin/linux/amd64/kubectl
+          chmod +x ./kubectl
+          sudo mv ./kubectl /usr/local/bin/kubectl
+          kind version
+          kubectl version --client
+
+      - name: Start disposable kind cluster
+        shell: bash
+        run: |
+          set -euxo pipefail
+          kind create cluster --name pvc-proof-smoke --wait 180s
+          kubectl get nodes -o wide
+          kubectl create namespace pvc-proof-smoke
+          kubectl get namespace pvc-proof-smoke
+          kind delete cluster --name pvc-proof-smoke

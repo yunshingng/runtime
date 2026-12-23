@@ -160,6 +160,16 @@ jobs:
           done
           kubectl get serviceaccount default -n "$ns"
 
+          # The workload principal receives only Pod create permission.
+          kubectl create serviceaccount pod-creator -n "$ns"
+          kubectl create role pod-creator --verb=create --resource=pods -n "$ns"
+          kubectl create rolebinding pod-creator --role=pod-creator --serviceaccount="$ns:pod-creator" -n "$ns"
+          user="system:serviceaccount:$ns:pod-creator"
+          kubectl auth can-i --as="$user" create pods -n "$ns" | grep -qx yes
+          kubectl auth can-i --as="$user" create podcertificaterequests.certificates.k8s.io -n "$ns" | grep -qx no
+          kubectl auth can-i --as="$user" create services -n "$ns" | grep -qx no
+          kubectl auth can-i --as="$user" delete pods -n "$ns" | grep -qx no
+
           python3 - <<'PY'
           import json
           from pathlib import Path
@@ -200,7 +210,8 @@ jobs:
           print(f"pod_bytes={len(json.dumps(doc))} sources=4 per_source_annotation_bytes={total}")
           PY
 
-          kubectl create -f /tmp/four-source-pod.json
+          # This request is impersonated as a principal that can only create Pods.
+          kubectl create --as="$user" -f /tmp/four-source-pod.json
           pcr_count=0
           for i in $(seq 1 180); do
             pcr_count=$(kubectl get podcertificaterequests -n "$ns" -o json | jq '[.items[] | select(.spec.signerName == "kubernetes.io/service-serving")] | length')

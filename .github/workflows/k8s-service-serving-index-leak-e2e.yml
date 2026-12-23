@@ -44,7 +44,6 @@ jobs:
             goruntime "runtime"
             "testing"
 
-            certv1 "k8s.io/api/certificates/v1"
             corev1 "k8s.io/api/core/v1"
             apierrors "k8s.io/apimachinery/pkg/api/errors"
             metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -163,6 +162,10 @@ jobs:
             t.Log("POSITIVE CONTROL: service arrival clears the stale index entry")
           }
           EOF
+
+      - name: Format reproducer
+        working-directory: kubernetes
+        run: gofmt -w pkg/controller/certificates/podcertssigner/missing_service_index_leak_e2e_test.go
 
       - name: Run existing mapper tests and lifecycle reproducer
         working-directory: kubernetes

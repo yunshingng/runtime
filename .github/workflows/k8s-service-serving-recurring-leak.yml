@@ -153,6 +153,14 @@ jobs:
           node=service-serving-recurring-control-plane
           kcm=kube-controller-manager-service-serving-recurring-control-plane
           kubectl create namespace "$ns"
+          # The namespace controller creates the default ServiceAccount asynchronously.
+          for i in $(seq 1 60); do
+            if kubectl get serviceaccount default -n "$ns" >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          kubectl get serviceaccount default -n "$ns"
           cat > /tmp/long-lived-pod.yaml <<'EOF'
           apiVersion: v1
           kind: Pod

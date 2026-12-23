@@ -39,12 +39,15 @@ jobs:
             - role: worker
           YAML
 
-      - uses: helm/kind-action@v1
-        name: Create disposable Kubernetes cluster
-        with:
-          cluster_name: pvc-e2e
-          version: v0.29.0
-          config: kind.yaml
+      - name: Create disposable Kubernetes cluster
+        shell: bash
+        run: |
+          set -euxo pipefail
+          curl -fsSLo ./kind https://kind.sigs.k8s.io/dl/v0.29.0/kind-linux-amd64
+          chmod +x ./kind
+          sudo mv ./kind /usr/local/bin/kind
+          kind create cluster --name pvc-e2e --config kind.yaml --wait 180s
+          kubectl get nodes -o wide
 
       - name: Build fake CSI gRPC controller
         shell: bash

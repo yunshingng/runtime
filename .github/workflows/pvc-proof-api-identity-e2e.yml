@@ -3,7 +3,7 @@ name: Kubernetes PVC allocatedResources E2E (API identity validation)
 on:
   push:
     branches:
-      - pvc-proof-public-e2e-20261223
+      - pvc-proof-k8s-138-20261223
   workflow_dispatch:
 
 permissions:

@@ -991,7 +991,7 @@ int main(int argc, char** argv)
             std::filesystem::path(outputPath).parent_path() / "payload-accesses.csv";
         std::ofstream payloadOutput(payloadOutputPath, std::ios::out | std::ios::trunc);
         if (!payloadOutput) throw std::runtime_error("Cannot create payload access CSV.");
-        payloadOutput << "sequence,descriptor,source_address,pBuffer,BufferLength,access_sequence,access_step,address,size,access,pc,module,thread_id,instruction_bytes,payload_bytes,payload_bytes_size\\n";
+        payloadOutput << "sequence,descriptor,source_address,pBuffer,BufferLength,access_sequence,access_step,address,size,access,pc,module,thread_id,instruction_bytes,payload_bytes,payload_bytes_size\n";
 
         if (!payloadCandidates.empty())
         {
@@ -1018,7 +1018,7 @@ int main(int argc, char** argv)
             payloadCursor->SetReplayFlags(ReplayFlags::ReplaySegmentsSequentially);
             payloadCursor->SetPosition(Position::Min);
             std::cout << "TTD_PAYLOAD_REPLAY_BEGIN candidates=" << payloadCandidates.size()
-                      << " uniqueRanges=" << watchedPayloadRanges.size() << "\\n";
+                      << " uniqueRanges=" << watchedPayloadRanges.size() << "\n";
             auto const payloadReplayResult = payloadCursor->ReplayForward();
             if (payloadReplayResult.StopReason == EventType::Error)
             {
@@ -1110,7 +1110,7 @@ int main(int argc, char** argv)
                                   << event.threadId << ","
                                   << "\"" << codeStream.str() << "\","
                                   << "\"" << payloadStream.str() << "\","
-                                  << payloadBytesSize << "\\n";
+                                  << payloadBytesSize << "\n";
                     ++payloadAccessRows;
                     if (event.access == DataAccessType::Read) ++payloadReadRows;
                     if (IsWriteAccess(event.access)) ++payloadWriteRows;
@@ -1124,7 +1124,7 @@ int main(int argc, char** argv)
                   << " accessRows=" << payloadAccessRows
                   << " reads=" << payloadReadRows
                   << " writes=" << payloadWriteRows
-                  << " output=" << payloadOutputPath.string() << "\\n";
+                  << " output=" << payloadOutputPath.string() << "\n";
 
         std::cout << "TTD_SIMD_CANDIDATE_CAPTURE"
                   << " movupsReadEvents=" << simdMovupsReadEvents

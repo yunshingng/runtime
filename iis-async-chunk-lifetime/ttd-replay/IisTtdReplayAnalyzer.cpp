@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -50,6 +51,16 @@ struct MemoryEvent
     uint64_t size = 0;
     DataAccessType access = DataAccessType::Read;
     Position position = Position::Invalid;
+    uint32_t threadId = 0;
+};
+
+struct DestinationCandidate
+{
+    LONG sequence = 0;
+    uint64_t destination = 0;
+    uint64_t source = 0;
+    Position sourcePosition = Position::Invalid;
+    Position completionExitPosition = Position::Invalid;
     uint32_t threadId = 0;
 };
 
@@ -278,6 +289,7 @@ int main(int argc, char** argv)
         }
 
         ReplayContext context;
+        std::vector<DestinationCandidate> destinationCandidates;
         cursor->SetMemoryWatchpointCallback(MemoryWatchpointCallback, reinterpret_cast<uintptr_t>(&context));
         cursor->SetEventMask(EventMask::MemoryWatchpoint);
         // Keep sequential ordering, but let TTD filter out segments that cannot access the watched descriptor/marker ranges.
@@ -491,6 +503,37 @@ int main(int argc, char** argv)
                         }
                         registerContextHex = contextStream.str();
 
+                        // IISCore's SIMD descriptor-copy sequence starts with
+                        // movups xmm0, [rdi], then writes 32 bytes to
+                        // [rax + (r14 << 5)]. Capture that destination so a
+                        // second replay can watch the actual copied object.
+                        if (event.access == DataAccessType::Read &&
+                            instructionBytes.rfind("0f 10 07", 0) == 0 &&
+                            sizeof(registerContext) >= 0xf0)
+                        {
+                            uint64_t rax = 0;
+                            uint64_t rdi = 0;
+                            uint64_t r14 = 0;
+                            std::memcpy(&rax, contextBytes + 0x78, sizeof(rax));
+                            std::memcpy(&rdi, contextBytes + 0xb0, sizeof(rdi));
+                            std::memcpy(&r14, contextBytes + 0xe8, sizeof(r14));
+                            if (rax != 0 && rdi == event.address && r14 <= (UINT64_MAX >> 5))
+                            {
+                                const uint64_t destination = rax + (r14 << 5);
+                                if (destination <= UINT64_MAX - 32)
+                                {
+                                    destinationCandidates.push_back(DestinationCandidate{
+                                        op.sequence,
+                                        destination,
+                                        rdi,
+                                        event.position,
+                                        op.completionExitPosition,
+                                        event.threadId
+                                    });
+                                }
+                            }
+                        }
+
                         // Overwrite events are recorded before the instruction;
                         // Write events provide the corresponding write observation.
                         // Query the target bytes at the event position for both.
@@ -574,6 +617,178 @@ int main(int argc, char** argv)
             }
         }
         output.close();
+
+        // Re-run the trace with watchpoints on the heap/internal objects that
+        // IISCore copied the stale stack bytes into. This records the actual
+        // destination stores and all later reads of those copied 32-byte slots.
+        std::vector<uint64_t> destinationRanges;
+        for (auto const& candidate : destinationCandidates)
+        {
+            if (std::find(destinationRanges.begin(), destinationRanges.end(), candidate.destination) == destinationRanges.end())
+            {
+                destinationRanges.push_back(candidate.destination);
+            }
+        }
+
+        size_t destinationAccessRows = 0;
+        size_t destinationWritesAfterSource = 0;
+        size_t destinationReadsAfterWrite = 0;
+        std::filesystem::path destinationOutputPath =
+            std::filesystem::path(outputPath).parent_path() / "destination-accesses.csv";
+        std::ofstream destinationOutput(destinationOutputPath, std::ios::out | std::ios::trunc);
+        if (!destinationOutput) throw std::runtime_error("Cannot create destination CSV.");
+        destinationOutput << "sequence,source_sequence,source_position,source_address,destination_base,destination_event_sequence,destination_event_step,address,size,access,pc,module,thread_id,instruction_bytes,destination_bytes,destination_bytes_size,rax,r14,rdi\\n";
+
+        if (!destinationRanges.empty())
+        {
+            UniqueCursor destinationCursor{ engine->NewCursor() };
+            if (!destinationCursor) throw std::runtime_error("Failed to create TTD cursor for destination watchpoints.");
+
+            for (uint64_t destination : destinationRanges)
+            {
+                destinationCursor->AddMemoryWatchpoint(MemoryWatchpointData{
+                    .Address = GuestAddress{destination},
+                    .Size = 32,
+                    .AccessMask = DataAccessMask::ReadWrite | DataAccessMask::Overwrite
+                });
+            }
+
+            ReplayContext destinationContext;
+            destinationCursor->SetMemoryWatchpointCallback(
+                MemoryWatchpointCallback, reinterpret_cast<uintptr_t>(&destinationContext));
+            destinationCursor->SetEventMask(EventMask::MemoryWatchpoint);
+            destinationCursor->SetReplayFlags(ReplayFlags::ReplaySegmentsSequentially);
+            destinationCursor->SetPosition(Position::Min);
+            std::cout << "TTD_DESTINATION_REPLAY_BEGIN candidates=" << destinationCandidates.size()
+                      << " uniqueRanges=" << destinationRanges.size() << "\\n";
+            auto const destinationReplayResult = destinationCursor->ReplayForward();
+            if (destinationReplayResult.StopReason == EventType::Error)
+            {
+                throw std::runtime_error("TTD Replay API reported an error during destination replay.");
+            }
+
+            std::sort(destinationContext.events.begin(), destinationContext.events.end(),
+                [](MemoryEvent const& a, MemoryEvent const& b)
+                {
+                    return std::tie(a.position.Sequence, a.position.Steps, a.address, a.size, a.access, a.threadId) <
+                           std::tie(b.position.Sequence, b.position.Steps, b.address, b.size, b.access, b.threadId);
+                });
+            destinationContext.events.erase(
+                std::unique(destinationContext.events.begin(), destinationContext.events.end(),
+                    [](MemoryEvent const& a, MemoryEvent const& b)
+                    {
+                        return a.position.Sequence == b.position.Sequence &&
+                               a.position.Steps == b.position.Steps &&
+                               a.address == b.address &&
+                               a.size == b.size &&
+                               a.access == b.access &&
+                               a.threadId == b.threadId;
+                    }),
+                destinationContext.events.end());
+
+            for (auto const& candidate : destinationCandidates)
+            {
+                bool sawWrite = false;
+                for (auto const& event : destinationContext.events)
+                {
+                    if (event.threadId != candidate.threadId ||
+                        !(candidate.sourcePosition < event.position) ||
+                        !(event.position < candidate.completionExitPosition) ||
+                        !InRange(event.address, event.size, candidate.destination, candidate.destination + 32))
+                    {
+                        continue;
+                    }
+                    if (event.access != DataAccessType::Read && !IsWriteAccess(event.access)) continue;
+
+                    pcCursor->SetPosition(event.position);
+                    const uint64_t pc = static_cast<uint64_t>(pcCursor->GetProgramCounter());
+                    const auto module = ModuleForPc(*engine, pc, event.position);
+                    const std::wstring moduleName = module;
+                    std::string narrowModule;
+                    narrowModule.reserve(moduleName.size());
+                    for (wchar_t ch : moduleName)
+                    {
+                        narrowModule.push_back((ch >= 0 && ch <= 0x7f) ? static_cast<char>(ch) : '?');
+                    }
+                    std::transform(narrowModule.begin(), narrowModule.end(), narrowModule.begin(),
+                        [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+
+                    uint8_t code[16]{};
+                    (void)pcCursor->QueryMemoryBuffer(GuestAddress{pc}, BufferView{code, sizeof(code)});
+                    std::ostringstream codeStream;
+                    codeStream << std::hex << std::setfill('0');
+                    for (size_t i = 0; i < sizeof(code); ++i)
+                    {
+                        if (i) codeStream << " ";
+                        codeStream << std::setw(2) << static_cast<unsigned>(code[i]);
+                    }
+
+                    auto registers = pcCursor->GetCrossPlatformContext();
+                    auto const* registerBytes = reinterpret_cast<uint8_t const*>(&registers);
+                    uint64_t rax = 0, r14 = 0, rdi = 0;
+                    if (sizeof(registers) >= 0xf0)
+                    {
+                        std::memcpy(&rax, registerBytes + 0x78, sizeof(rax));
+                        std::memcpy(&r14, registerBytes + 0xe8, sizeof(r14));
+                        std::memcpy(&rdi, registerBytes + 0xb0, sizeof(rdi));
+                    }
+
+                    uint8_t destinationBytes[32]{};
+                    auto destinationMemory = pcCursor->QueryMemoryBuffer(
+                        GuestAddress{candidate.destination},
+                        BufferView{destinationBytes, sizeof(destinationBytes)});
+                    const size_t destinationBytesSize =
+                        std::min<size_t>(sizeof(destinationBytes), destinationMemory.Memory.Size);
+                    std::ostringstream destinationStream;
+                    destinationStream << std::hex << std::setfill('0');
+                    for (size_t i = 0; i < destinationBytesSize; ++i)
+                    {
+                        if (i) destinationStream << " ";
+                        destinationStream << std::setw(2) << static_cast<unsigned>(destinationBytes[i]);
+                    }
+
+                    destinationOutput << candidate.sequence << ","
+                        << candidate.sequence << ","
+                        << static_cast<uint64_t>(candidate.sourcePosition.Sequence) << ":"
+                        << static_cast<uint64_t>(candidate.sourcePosition.Steps) << ","
+                        << "0x" << std::hex << candidate.source << std::dec << ","
+                        << "0x" << std::hex << candidate.destination << std::dec << ","
+                        << static_cast<uint64_t>(event.position.Sequence) << ","
+                        << static_cast<uint64_t>(event.position.Steps) << ","
+                        << "0x" << std::hex << event.address << std::dec << ","
+                        << event.size << ","
+                        << AccessName(event.access) << ","
+                        << "0x" << std::hex << pc << std::dec << ","
+                        << narrowModule << ","
+                        << event.threadId << ","
+                        << "\"" << codeStream.str() << "\","
+                        << "\"" << destinationStream.str() << "\","
+                        << destinationBytesSize << ","
+                        << "0x" << std::hex << rax << ","
+                        << "0x" << r14 << ","
+                        << "0x" << rdi << std::dec << "\\n";
+                    ++destinationAccessRows;
+                    if (IsWriteAccess(event.access))
+                    {
+                        sawWrite = true;
+                        ++destinationWritesAfterSource;
+                    }
+                    else if (sawWrite)
+                    {
+                        ++destinationReadsAfterWrite;
+                    }
+                }
+            }
+        }
+        destinationOutput.close();
+
+        std::cout << "TTD_DESTINATION_REPLAY_COMPLETE"
+                  << " candidates=" << destinationCandidates.size()
+                  << " uniqueRanges=" << destinationRanges.size()
+                  << " destinationAccessRows=" << destinationAccessRows
+                  << " destinationWritesAfterSource=" << destinationWritesAfterSource
+                  << " destinationReadsAfterWrite=" << destinationReadsAfterWrite
+                  << " output=" << destinationOutputPath.string() << "\\n";
 
         std::cout << "TTD_REPLAY_COMPLETE"
                   << " markerPairs=" << completePairs

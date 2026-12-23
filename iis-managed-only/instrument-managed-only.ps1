@@ -505,20 +505,25 @@ internal static class IisManagedTtdMarkers
     internal static nint AllocateGuardPage(int sequence, int descriptorBytes)
     {
         var pageSize = System.Environment.SystemPageSize;
-        if (sequence <= 0 || descriptorBytes <= 0 || descriptorBytes > pageSize)
+        if (sequence <= 0 || descriptorBytes <= 0 || descriptorBytes > 16 * 1024 * 1024)
         {
             throw new System.ArgumentOutOfRangeException(nameof(descriptorBytes),
-                $"Guard-page test requires 1..{pageSize} bytes; got {descriptorBytes}.");
+                $"Guard-page test requires 1..16777216 bytes; got {descriptorBytes}.");
         }
 
-        var address = VirtualAlloc(0, (nuint)pageSize, MemReserve | MemCommit, PageReadWrite);
+        // Descriptor arrays may span multiple pages (e.g. 224 x 32 = 7168 bytes).
+        // Allocate a page-rounded, isolated VirtualAlloc region and arm PAGE_GUARD
+        // across the complete range so every descriptor byte remains observable.
+        var allocationSizeBytes = checked(((descriptorBytes + pageSize - 1) / pageSize) * pageSize);
+        var allocationSize = (nuint)allocationSizeBytes;
+        var address = VirtualAlloc(0, allocationSize, MemReserve | MemCommit, PageReadWrite);
         if (address == 0)
         {
-            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "VirtualAlloc for descriptor guard page failed.");
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "VirtualAlloc for descriptor guard region failed.");
         }
 
         EnsureGuardPageExceptionHandler();
-        var state = new GuardPageState(address, (nuint)pageSize);
+        var state = new GuardPageState(address, allocationSize);
         if (!GuardPages.TryAdd(sequence, state))
         {
             VirtualFree(address, 0, MemRelease);
@@ -526,7 +531,7 @@ internal static class IisManagedTtdMarkers
         }
 
         Volatile.Write(ref GuardPageSlots[sequence], state);
-        Log($"IIS-GUARD-DESCRIPTOR-PAGE-ALLOCATED sequence={sequence} address={Hex(address)} pageBytes={pageSize} descriptorBytes={descriptorBytes}");
+        Log($"IIS-GUARD-DESCRIPTOR-PAGE-ALLOCATED sequence={sequence} address={Hex(address)} pageBytes={allocationSizeBytes} pageCount={allocationSizeBytes / pageSize} descriptorBytes={descriptorBytes}");
         return address;
     }
 

@@ -442,6 +442,15 @@ jobs:
           if-no-files-found: warn
           retention-days: 1
 
+      - name: Upload raw TTD trace before replay
+        if: always() && env.RECORD_TTD == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: iis-managed-only-stock-ancm-raw-ttd-prereplay
+          path: iis-async-chunk-lifetime/evidence/managed-only-ttd/iis-worker.ttd.run
+          if-no-files-found: warn
+          retention-days: 1
+
       - name: Replay exact descriptor ranges
         if: ${{ always() && (inputs.record_ttd == true || github.event_name == 'push') }}
         id: ttd_analysis

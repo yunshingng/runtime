@@ -181,6 +181,43 @@ jobs:
             exit 1
           fi
 
+          # Build a kubeconfig with only the cluster CA and this bearer token.
+          # The default Kind kubeconfig includes an admin client certificate.
+          server=$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')
+          ca_data=$(kubectl config view --raw --minify -o jsonpath='{.clusters[0].cluster.certificate-authority-data}')
+          cat > /tmp/pod-creator.kubeconfig <<EOF
+          apiVersion: v1
+          kind: Config
+          clusters:
+          - name: kind
+            cluster:
+              server: $server
+              certificate-authority-data: $ca_data
+          users:
+          - name: pod-creator
+            user:
+              token: $creator_token
+          contexts:
+          - name: pod-creator
+            context:
+              cluster: kind
+              user: pod-creator
+              namespace: $ns
+          current-context: pod-creator
+          EOF
+          whoami=$(kubectl --kubeconfig=/tmp/pod-creator.kubeconfig auth whoami -o json)
+          printf '%s\n' "$whoami" | jq -e --arg expected "system:serviceaccount:$ns:pod-creator" '.status.userInfo.username == $expected' >/dev/null
+          can_create_pods=$(kubectl --kubeconfig=/tmp/pod-creator.kubeconfig auth can-i create pods -n "$ns")
+          can_create_pcrs=$(kubectl --kubeconfig=/tmp/pod-creator.kubeconfig auth can-i create podcertificaterequests.certificates.k8s.io -n "$ns")
+          can_create_services=$(kubectl --kubeconfig=/tmp/pod-creator.kubeconfig auth can-i create services -n "$ns")
+          can_delete_pods=$(kubectl --kubeconfig=/tmp/pod-creator.kubeconfig auth can-i delete pods -n "$ns")
+          echo "VERIFIED_IDENTITY=$(printf '%s' "$whoami" | jq -r '.status.userInfo.username')"
+          echo "RESTRICTED_RBAC create_pods=$can_create_pods create_pcrs=$can_create_pcrs create_services=$can_create_services delete_pods=$can_delete_pods"
+          test "$can_create_pods" = "yes"
+          test "$can_create_pcrs" = "no"
+          test "$can_create_services" = "no"
+          test "$can_delete_pods" = "no"
+
           python3 - "$ns" "$pod" "$node" "$key" "$service" "$value_len" <<'PY'
           import json, sys
           from pathlib import Path
@@ -218,17 +255,17 @@ jobs:
           PY
 
           # Actual Pod CREATE is authenticated with the limited ServiceAccount token.
-          kubectl --token="$creator_token" create -f /tmp/create-only-pod.json
+          kubectl --kubeconfig=/tmp/pod-creator.kubeconfig create -f /tmp/create-only-pod.json
 
           # The same token must not be able to create PCRs or Services, or delete
           # the Pod. Authorization is checked before object validation/lookup.
           printf '%s\n' '{"apiVersion":"certificates.k8s.io/v1","kind":"PodCertificateRequest","metadata":{"name":"forbidden-direct-pcr","namespace":"tenant"}}' > /tmp/forbidden-pcr.json
           set +e
-          kubectl --token="$creator_token" create -f /tmp/forbidden-pcr.json > /tmp/deny-pcr.out 2>&1
+          kubectl --kubeconfig=/tmp/pod-creator.kubeconfig create -f /tmp/forbidden-pcr.json > /tmp/deny-pcr.out 2>&1
           pcr_rc=$?
-          kubectl --token="$creator_token" create service clusterip forbidden-service -n "$ns" --tcp=80:80 > /tmp/deny-service.out 2>&1
+          kubectl --kubeconfig=/tmp/pod-creator.kubeconfig create service clusterip forbidden-service -n "$ns" --tcp=80:80 > /tmp/deny-service.out 2>&1
           service_rc=$?
-          kubectl --token="$creator_token" delete pod "$pod" -n "$ns" > /tmp/deny-delete.out 2>&1
+          kubectl --kubeconfig=/tmp/pod-creator.kubeconfig delete pod "$pod" -n "$ns" > /tmp/deny-delete.out 2>&1
           delete_rc=$?
           set -e
           echo "RESTRICTED_IDENTITY_CHECK create_pcr_rc=$pcr_rc create_service_rc=$service_rc delete_pod_rc=$delete_rc"

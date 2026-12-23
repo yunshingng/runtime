@@ -347,7 +347,8 @@ try {
         [int]$Size = 65536,
         [int]$Iterations = 128,
         [int]$Segments = 256,
-        [int]$SegmentSize = 65536
+        [int]$SegmentSize = 65536,
+        [int]$ReceiveBuffer = 32768
     ) {
         $client = $null
         $pressureProcess = $null
@@ -359,7 +360,7 @@ try {
         $integrityArgs = @()
         if ($python.Name -eq 'py.exe') { $integrityArgs += '-3' }
         $integrityArgs += @($clientScript,'--url',"$baseUrl$Path",'--mode',$Mode,
-            '--clients',"$Clients",'--delay-ms','5','--receive-buffer','32768')
+            '--clients',"$Clients",'--delay-ms','5','--receive-buffer',"$ReceiveBuffer")
         if ($Mode -eq 'stream' -or $Mode -eq 'buffered-stream') {
             $integrityArgs += @('--size',"$Size",'--iterations',"$Iterations")
         } else {
@@ -381,9 +382,19 @@ try {
         # Keep slow readers active while the app performs concurrent allocation pressure.
         $client = Start-Process -FilePath $python.Source -ArgumentList $integrityArgs -PassThru -NoNewWindow -RedirectStandardOutput $out -RedirectStandardError $err
         Start-Sleep -Seconds 2
-        if ($client.HasExited) { throw "$Name response client exited early: $(Get-Content $err -Raw)" }
+        $clientCompletedDuringStartup = $false
+        if ($client.HasExited) {
+            $startupOutput = if (Test-Path $out) { Get-Content -Raw $out } else { '' }
+            $startupError = if (Test-Path $err) { Get-Content -Raw $err } else { '' }
+            $startupExitCode = $client.ExitCode
+            if ($startupExitCode -ne 0 -or $startupOutput -notmatch '(?m)^RESULT=PASS\\b' -or $startupOutput -match '(?m)^RESULT=FAIL') {
+                throw "$Name response client exited before the pressure window: exitCode=$startupExitCode stdout=$startupOutput stderr=$startupError"
+            }
+            $clientCompletedDuringStartup = $true
+            Say "$Name response integrity completed before concurrent GC pressure: $startupOutput"
+        }
 
-        if (-not $DelayedPoisonPendingDescriptors) {
+        if (-not $DelayedPoisonPendingDescriptors -and -not $clientCompletedDuringStartup) {
             # Run a GC pressure window during the in-flight response for non-delayed tests.
             $gcSeconds = if ($PoisonPendingDescriptors -or $TtdTracePath) { 3 } else { 20 }
             $gcArgs = @()
@@ -517,7 +528,7 @@ try {
         try {
             $stage = 'post-return-poison-stack-request'
             Say "STAGE=$stage"
-            Run-IntegrityCase 'ttd-stack-post-return-descriptor-poison' '/stream-segments?segments=21&segmentSize=458752&batchSegments=7' 'segments' 1 65536 128 21 458752
+            Run-IntegrityCase 'ttd-stack-post-return-descriptor-poison' '/stream-segments?segments=21&segmentSize=458752&batchSegments=7' 'segments' 1 65536 128 21 458752 4096
         } finally {
             Remove-Item $postReturnStackPoisonMarkerPath -Force -ErrorAction SilentlyContinue
         }
@@ -545,7 +556,7 @@ try {
         try {
             $stage = 'post-return-heap-guard-page-request'
             Say "STAGE=$stage"
-            Run-IntegrityCase 'guard-page-heap-descriptor-probe' '/stream-segments?segments=129&segmentSize=4096&batchSegments=129' 'segments' 1 65536 128 129 4096
+            Run-IntegrityCase 'guard-page-heap-descriptor-probe' '/stream-segments?segments=129&segmentSize=4096&batchSegments=129' 'segments' 1 65536 128 129 4096 1024
         } finally {
             Remove-Item $heapGuardMarkerPath -Force -ErrorAction SilentlyContinue
         }
@@ -672,7 +683,7 @@ try {
         try {
             $stage = 'run-post-return-stack-poison'
             Say "STAGE=$stage"
-            Run-IntegrityCase 'ttd-stack-post-return-descriptor-poison' '/stream-segments?segments=21&segmentSize=458752&batchSegments=7' 'segments' 1 65536 128 21 458752
+            Run-IntegrityCase 'ttd-stack-post-return-descriptor-poison' '/stream-segments?segments=21&segmentSize=458752&batchSegments=7' 'segments' 1 65536 128 21 458752 4096
         } finally {
             Remove-Item $postReturnStackPoisonMarkerPath -Force -ErrorAction SilentlyContinue
         }

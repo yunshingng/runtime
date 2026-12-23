@@ -4,6 +4,9 @@ on:
   push:
     branches:
       - research/iis-async-chunk-behavior-native-module-20261219
+  pull_request:
+    branches:
+      - research/iis-async-chunk-behavior-native-module-20261219
   workflow_dispatch:
     inputs:
       record_ttd:
@@ -28,7 +31,7 @@ jobs:
       RUNTIME_VERSION: '11.0.1'
       SOURCE_REF: 'v11.0.1'
       TARGET_FRAMEWORK: 'net11.0'
-      RECORD_TTD: ${{ inputs.record_ttd == true || github.event_name == 'push' }}
+      RECORD_TTD: ${{ inputs.record_ttd == true || github.event_name == 'push' || github.event_name == 'pull_request' }}
 
     steps:
       - name: Verify isolated elevated Windows runner
@@ -177,7 +180,7 @@ jobs:
           & (Join-Path $env:GITHUB_WORKSPACE 'iis-managed-only\build-managed-only.ps1') -AspNetCoreRoot $env:ASPNETCORE_SOURCE -RuntimeVersion $env:RUNTIME_VERSION -TargetFramework $env:TARGET_FRAMEWORK
 
       - name: Install Microsoft TTD recorder
-        if: ${{ inputs.record_ttd == true || github.event_name == 'push' }}
+        if: ${{ inputs.record_ttd == true || github.event_name == 'push' || github.event_name == 'pull_request' }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -452,7 +455,7 @@ jobs:
           retention-days: 1
 
       - name: Replay exact descriptor ranges
-        if: ${{ always() && (inputs.record_ttd == true || github.event_name == 'push') }}
+        if: ${{ always() && (inputs.record_ttd == true || github.event_name == 'push' || github.event_name == 'pull_request') }}
         id: ttd_analysis
         shell: pwsh
         run: |

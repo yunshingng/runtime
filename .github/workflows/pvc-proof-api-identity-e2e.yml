@@ -18,7 +18,7 @@ jobs:
       - uses: azure/setup-kubectl@v4
         name: Install kubectl
         with:
-          version: "v1.34.0"
+          version: "v1.38.0"
 
       - name: Create kind config
         shell: bash
@@ -43,10 +43,11 @@ jobs:
         shell: bash
         run: |
           set -euxo pipefail
-          curl -fsSLo ./kind https://kind.sigs.k8s.io/dl/v0.29.0/kind-linux-amd64
+          curl -fsSLo ./kind https://kind.sigs.k8s.io/dl/v0.33.0/kind-linux-amd64
           chmod +x ./kind
           sudo mv ./kind /usr/local/bin/kind
-          kind create cluster --name pvc-e2e --config kind.yaml --wait 180s
+          kind build node-image --type release v1.38.0 --image kindest/node:v1.38.0
+          kind create cluster --name pvc-e2e --image kindest/node:v1.38.0 --config kind.yaml --wait 240s
           kubectl get nodes -o wide
 
       - name: Build fake CSI gRPC controller

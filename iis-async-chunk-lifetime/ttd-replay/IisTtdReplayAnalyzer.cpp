@@ -637,7 +637,7 @@ int main(int argc, char** argv)
             std::filesystem::path(outputPath).parent_path() / "destination-accesses.csv";
         std::ofstream destinationOutput(destinationOutputPath, std::ios::out | std::ios::trunc);
         if (!destinationOutput) throw std::runtime_error("Cannot create destination CSV.");
-        destinationOutput << "sequence,source_sequence,source_position,source_address,destination_base,destination_event_sequence,destination_event_step,address,size,access,pc,module,thread_id,instruction_bytes,destination_bytes,destination_bytes_size,rax,r14,rdi\\n";
+        destinationOutput << "sequence,source_sequence,source_position,source_address,destination_base,destination_event_sequence,destination_event_step,address,size,access,pc,module,thread_id,instruction_bytes,destination_bytes,destination_bytes_size,rax,r14,rdi\n";
 
         if (!destinationRanges.empty())
         {
@@ -660,7 +660,7 @@ int main(int argc, char** argv)
             destinationCursor->SetReplayFlags(ReplayFlags::ReplaySegmentsSequentially);
             destinationCursor->SetPosition(Position::Min);
             std::cout << "TTD_DESTINATION_REPLAY_BEGIN candidates=" << destinationCandidates.size()
-                      << " uniqueRanges=" << destinationRanges.size() << "\\n";
+                      << " uniqueRanges=" << destinationRanges.size() << "\n";
             auto const destinationReplayResult = destinationCursor->ReplayForward();
             if (destinationReplayResult.StopReason == EventType::Error)
             {
@@ -766,7 +766,7 @@ int main(int argc, char** argv)
                         << destinationBytesSize << ","
                         << "0x" << std::hex << rax << ","
                         << "0x" << r14 << ","
-                        << "0x" << rdi << std::dec << "\\n";
+                        << "0x" << rdi << std::dec << "\n";
                     ++destinationAccessRows;
                     if (IsWriteAccess(event.access))
                     {
@@ -788,7 +788,7 @@ int main(int argc, char** argv)
                   << " destinationAccessRows=" << destinationAccessRows
                   << " destinationWritesAfterSource=" << destinationWritesAfterSource
                   << " destinationReadsAfterWrite=" << destinationReadsAfterWrite
-                  << " output=" << destinationOutputPath.string() << "\\n";
+                  << " output=" << destinationOutputPath.string() << "\n";
 
         std::cout << "TTD_REPLAY_COMPLETE"
                   << " markerPairs=" << completePairs

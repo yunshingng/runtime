@@ -191,6 +191,71 @@ static bool IsWriteAccess(DataAccessType type)
     return type == DataAccessType::Write || type == DataAccessType::Overwrite;
 }
 
+static std::vector<std::string> ParseCsvFields(std::string const& line)
+{
+    std::vector<std::string> fields;
+    std::string field;
+    bool quoted = false;
+    for (size_t i = 0; i < line.size(); ++i)
+    {
+        const char ch = line[i];
+        if (ch == '"')
+        {
+            if (quoted && i + 1 < line.size() && line[i + 1] == '"')
+            {
+                field.push_back('"');
+                ++i;
+            }
+            else
+            {
+                quoted = !quoted;
+            }
+        }
+        else if (ch == ',' && !quoted)
+        {
+            fields.push_back(std::move(field));
+            field.clear();
+        }
+        else
+        {
+            field.push_back(ch);
+        }
+    }
+    fields.push_back(std::move(field));
+    return fields;
+}
+
+static bool ParseHexBytes(std::string const& text, std::vector<uint8_t>& bytes)
+{
+    bytes.clear();
+    int high = -1;
+    for (unsigned char ch : text)
+    {
+        if (std::isspace(ch)) continue;
+        int value = -1;
+        if (ch >= '0' && ch <= '9') value = ch - '0';
+        else if (ch >= 'a' && ch <= 'f') value = ch - 'a' + 10;
+        else if (ch >= 'A' && ch <= 'F') value = ch - 'A' + 10;
+        else return false;
+        if (high < 0) high = value;
+        else
+        {
+            bytes.push_back(static_cast<uint8_t>((high << 4) | value));
+            high = -1;
+        }
+    }
+    return high < 0;
+}
+
+static uint64_t ReadU64(std::vector<uint8_t> const& bytes, size_t offset)
+{
+    if (offset > bytes.size() || bytes.size() - offset < sizeof(uint64_t))
+        throw std::runtime_error("Register context is shorter than the AMD64 register offset.");
+    uint64_t value = 0;
+    std::memcpy(&value, bytes.data() + offset, sizeof(value));
+    return value;
+}
+
 static std::string AccessName(DataAccessType type)
 {
     switch (type)
@@ -630,6 +695,82 @@ int main(int argc, char** argv)
             }
         }
         output.close();
+
+        // Fallback candidate extraction from the CSV just written. This is
+        // intentionally independent of the in-callback candidate path above:
+        // the CSV is the durable record containing the exact PC, source address,
+        // instruction bytes, and raw AMD64_CONTEXT snapshot for each access.
+        size_t csvFallbackRows = 0;
+        size_t csvFallbackMatches = 0;
+        if (destinationCandidates.empty())
+        {
+            std::ifstream csvInput(outputPath);
+            if (!csvInput) throw std::runtime_error("Cannot reopen descriptor CSV for destination candidate fallback.");
+            std::string line;
+            (void)std::getline(csvInput, line); // header
+            while (std::getline(csvInput, line))
+            {
+                auto fields = ParseCsvFields(line);
+                if (fields.size() < 26) continue;
+                if (fields[16] != "READ" ||
+                    fields[19].rfind("0f 10 07", 0) != 0 ||
+                    fields[24].find("iiscore") == std::string::npos)
+                {
+                    continue;
+                }
+                ++csvFallbackRows;
+
+                uint64_t sequence = 0;
+                uint64_t sourceAddress = 0;
+                uint64_t accessSequence = 0;
+                uint64_t accessStep = 0;
+                uint64_t threadId = 0;
+                try
+                {
+                    sequence = std::stoull(fields[0], nullptr, 10);
+                    sourceAddress = std::stoull(fields[14], nullptr, 0);
+                    accessSequence = std::stoull(fields[12], nullptr, 10);
+                    accessStep = std::stoull(fields[13], nullptr, 10);
+                    threadId = std::stoull(fields[23], nullptr, 10);
+                }
+                catch (...)
+                {
+                    continue;
+                }
+
+                std::vector<uint8_t> contextBytes;
+                if (!ParseHexBytes(fields[25], contextBytes) || contextBytes.size() < 0xf0)
+                    continue;
+
+                const uint64_t rax = ReadU64(contextBytes, 0x78);
+                const uint64_t rdi = ReadU64(contextBytes, 0xb0);
+                const uint64_t r14 = ReadU64(contextBytes, 0xe8);
+                if (rdi != sourceAddress || rax == 0 || r14 > (UINT64_MAX >> 5))
+                    continue;
+
+                auto operation = std::find_if(operations.begin(), operations.end(),
+                    [sequence](PendingOperation const& candidate) { return candidate.sequence == static_cast<LONG>(sequence); });
+                if (operation == operations.end()) continue;
+
+                const uint64_t destination = rax + (r14 << 5);
+                if (destination > UINT64_MAX - 32) continue;
+
+                destinationCandidates.push_back(DestinationCandidate{
+                    static_cast<LONG>(sequence),
+                    destination,
+                    sourceAddress,
+                    Position{accessSequence, accessStep},
+                    operation->completionExitPosition,
+                    static_cast<uint32_t>(threadId)
+                });
+                ++csvFallbackMatches;
+            }
+        }
+
+        std::cout << "TTD_CSV_DESTINATION_FALLBACK"
+                  << " scannedInstructionRows=" << csvFallbackRows
+                  << " matchedCandidates=" << csvFallbackMatches
+                  << " totalCandidates=" << destinationCandidates.size() << "\n";
 
         // Re-run the trace with watchpoints on the heap/internal objects that
         // IISCore copied the stale stack bytes into. This records the actual

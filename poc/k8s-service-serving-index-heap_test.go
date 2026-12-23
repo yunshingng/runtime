@@ -348,3 +348,130 @@ func TestExistingServiceWithoutMatchingSelectorAlsoPopulatesMissingIndex(t *test
 	}
 	t.Log("PROOF: pre-existing Service with no matching selector also enters missingServices")
 }
+
+
+// blockingServiceGetter returns a Service client whose first GET waits for an
+// explicit release. It lets the concurrency test observe the production
+// mapper's lock scope without relying on network timing.
+type blockingServiceGetter struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (g blockingServiceGetter) Services(string) corev1clients.ServiceInterface {
+	return blockingServiceClient{entered: g.entered, release: g.release}
+}
+
+type blockingServiceClient struct {
+	corev1clients.ServiceInterface
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (c blockingServiceClient) Get(ctx context.Context, name string, _ metav1.GetOptions) (*corev1.Service, error) {
+	c.entered <- struct{}{}
+	select {
+	case <-c.release:
+		return nil, apierrors.NewNotFound(schema.GroupResource{Resource: "services"}, name)
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// TestMissingServiceAPIGETBlocksUnrelatedCachedServiceLookup proves that the
+// mapper's global missingServices write lock is held across the live API GET.
+// Even a different request for a Service already present in the informer cache
+// cannot finish while an unrelated missing-Service GET is stalled.
+func TestMissingServiceAPIGETBlocksUnrelatedCachedServiceLookup(t *testing.T) {
+	const namespace = "tenant"
+
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{
+		cache.NamespaceIndex: cache.MetaNamespaceIndexFunc,
+	})
+	if err := indexer.Add(&corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: "valid-service"},
+		Spec: corev1.ServiceSpec{
+			Selector: map[string]string{"app": "good"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	mapper := NewKubeServiceCATemplateMapper(
+		blockingServiceGetter{entered: entered, release: release},
+		nil,
+		corev1listers.NewServiceLister(indexer),
+		"cluster.local",
+	)
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: namespace,
+			Name:      "good-pod",
+			Labels:    map[string]string{"app": "good"},
+		},
+	}
+
+	missingPCR := newPCRBuilder(t, namespace).
+		WithSigner("kubernetes.io/service-serving").
+		WithServices("never-created-service").
+		B()
+	missingPCR.Name = "pcr-missing"
+	firstDone := make(chan error, 1)
+	go func() {
+		_, event, err := mapper.MapPodCertRequestToX509Template(context.Background(), missingPCR, pod)
+		if err == nil && (event == nil || event.Reason != refServiceNotFoundReason) {
+			err = fmt.Errorf("expected %q event from missing-Service request, got %#v", refServiceNotFoundReason, event)
+		}
+		firstDone <- err
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("missing-Service lookup did not enter the live API GET")
+	}
+
+	validPCR := newPCRBuilder(t, namespace).
+		WithSigner("kubernetes.io/service-serving").
+		WithServices("valid-service").
+		B()
+	validPCR.Name = "pcr-valid"
+	secondDone := make(chan error, 1)
+	go func() {
+		_, event, err := mapper.MapPodCertRequestToX509Template(context.Background(), validPCR, pod)
+		if err == nil && event != nil {
+			err = fmt.Errorf("valid Service unexpectedly produced signing error: %#v", event)
+		}
+		secondDone <- err
+	}()
+
+	select {
+	case err := <-secondDone:
+		close(release)
+		t.Fatalf("cached valid-Service lookup completed while unrelated API GET held mapper lock: %v", err)
+	case <-time.After(150 * time.Millisecond):
+		// Expected: the second request is blocked on missingServicesLock.
+	}
+
+	close(release)
+	select {
+	case err := <-firstDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("missing-Service request did not finish after releasing the GET")
+	}
+	select {
+	case err := <-secondDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("cached valid-Service request did not finish after lock release")
+	}
+
+	t.Log("PROOF: an unrelated missing-Service API GET holds the global mapper lock and blocks a valid cached-Service request")
+}

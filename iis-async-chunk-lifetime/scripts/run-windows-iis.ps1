@@ -535,6 +535,53 @@ try {
         } finally {
             Remove-Item $heapPoisonMarkerPath -Force -ErrorAction SilentlyContinue
         }
+        # Exercise the distinct WebSocketsAsyncIOEngine -> HttpWebsocketsWriteBytes
+        # -> IHttpResponse2::WriteEntityChunks callback path with the same isolated
+        # PAGE_GUARD descriptor backing used by the HTTP write test above.
+        $python = Get-Command python.exe -ErrorAction SilentlyContinue
+        if (-not $python) { $python = Get-Command py.exe -ErrorAction Stop }
+        $wsClient = Join-Path $LabRoot 'scripts\websocket_integrity_client.py'
+        if (-not (Test-Path -LiteralPath $wsClient)) { throw "WebSocket test client missing: $wsClient" }
+        $wsBytes = 16777216
+        $wsUrl = "ws://127.0.0.1:$Port/ws-send?size=$wsBytes"
+        $wsGuardMarker = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-guard-page-descriptors'
+
+        function Run-GuardedWebSocketCase([string]$Name, [bool]$GuardDescriptors) {
+            if ($GuardDescriptors) {
+                'Use an isolated VirtualAlloc descriptor page and PAGE_GUARD after native API return.' |
+                    Set-Content -Encoding UTF8 $wsGuardMarker
+            } else {
+                Remove-Item -LiteralPath $wsGuardMarker -Force -ErrorAction SilentlyContinue
+            }
+
+            $wsOut = Join-Path $evidenceRoot "$Name-integrity.txt"
+            $wsErr = Join-Path $evidenceRoot "$Name-integrity.err.txt"
+            $wsArgs = @($wsClient,'--url',$wsUrl,'--expected-bytes',"$wsBytes",'--expected-fill','W','--delay-before-read','3','--receive-buffer','16384','--timeout','180')
+            if ($python.Name -eq 'py.exe') { $wsArgs = @('-3') + $wsArgs }
+            $wsProcess = Start-Process -FilePath $python.Source -ArgumentList $wsArgs -PassThru -NoNewWindow -RedirectStandardOutput $wsOut -RedirectStandardError $wsErr
+            if (-not $wsProcess.WaitForExit(240000)) {
+                Stop-Process -Id $wsProcess.Id -Force -ErrorAction SilentlyContinue
+                throw "$Name WebSocket client timed out."
+            }
+            $wsOutput = if (Test-Path -LiteralPath $wsOut) { Get-Content -Raw $wsOut } else { '' }
+            $wsError = if (Test-Path -LiteralPath $wsErr) { Get-Content -Raw $wsErr } else { '' }
+            if ($wsProcess.ExitCode -ne 0 -or $wsOutput -notmatch '(?m)^RESULT=PASS\b') {
+                throw "$Name WebSocket integrity failed: exitCode=$($wsProcess.ExitCode) stdout=$wsOutput stderr=$wsError"
+            }
+            Say "$Name WebSocket integrity PASS: $wsOutput"
+        }
+
+        try {
+            $stage = 'websocket-native-write-baseline'
+            Say "STAGE=$stage"
+            Run-GuardedWebSocketCase 'websocket-native-write-baseline' $false
+
+            $stage = 'websocket-native-write-guarded-descriptors'
+            Say "STAGE=$stage"
+            Run-GuardedWebSocketCase 'websocket-native-write-guarded-descriptors' $true
+        } finally {
+            Remove-Item -LiteralPath $wsGuardMarker -Force -ErrorAction SilentlyContinue
+        }
     } elseif ($WebSocketAsyncWriteProbe) {
         # Exercise the separate WebSocketsAsyncIOEngine -> HttpWebsocketsWriteBytes ->
         # IHttpResponse2::WriteEntityChunks path with the same post-return descriptor poison.

@@ -553,7 +553,8 @@ int main(int argc, char** argv)
                      narrowModule.find("kernel32") != std::string::npos ||
                      narrowModule.find("aspnetcorev2") != std::string::npos ||
                      narrowModule.find("iiscore") != std::string::npos ||
-                     narrowModule.find("w3core") != std::string::npos))
+                     narrowModule.find("w3core") != std::string::npos ||
+                     narrowModule == "<unmapped>"))
                 {
                     uint8_t code[16]{};
                     auto codeResult = pcCursor->QueryMemoryBuffer(GuestAddress{pc}, BufferView{code, sizeof(code)});
@@ -586,7 +587,8 @@ int main(int argc, char** argv)
 
                     // Capture raw x64 register context for IISCore accesses so
                     // register-relative write destinations can be reconstructed.
-                    if (narrowModule.find("iiscore") != std::string::npos)
+                    if (narrowModule.find("iiscore") != std::string::npos ||
+                        (narrowModule == "<unmapped>" && instructionBytes.rfind("0f 10 07", 0) == 0))
                     {
                         auto registerContext = pcCursor->GetCrossPlatformContext();
                         auto const* contextBytes = reinterpret_cast<uint8_t const*>(&registerContext);

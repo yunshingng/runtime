@@ -647,6 +647,19 @@ try {
     # The instrumented stale-pointer diagnostic is only applied to explicitly unbuffered paths.
     # Run the buffered control separately with the unmodified IIS shared-framework assembly.
 
+    $stage = 'capture-loaded-w3wp-modules'
+    Say "STAGE=$stage"
+    $loadedModules = @(Get-Process -Id $workerPid -Module -ErrorAction Stop | ForEach-Object {
+        [pscustomobject]@{
+            moduleName = [string]$_.ModuleName
+            fileName = [string]$_.FileName
+            baseAddress = ('0x{0:X}' -f $_.BaseAddress.ToInt64())
+            size = [int]$_.ModuleMemorySize
+        }
+    })
+    $loadedModules | ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 (Join-Path $evidenceRoot 'w3wp-modules.json')
+    Say "W3WP_MODULE_SNAPSHOT modules=$($loadedModules.Count)"
+
     Start-Sleep -Seconds 4
     $markerLines = [System.Collections.Generic.List[string]]::new()
     Get-ChildItem $logs -Filter 'stdout*.log' -ErrorAction SilentlyContinue |

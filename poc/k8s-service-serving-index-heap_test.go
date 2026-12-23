@@ -3,6 +3,7 @@ package podcertssigner
 import (
 	"context"
 	"fmt"
+	"strings"
 	goruntime "runtime"
 	"runtime/debug"
 	"testing"
@@ -79,6 +80,9 @@ func TestMissingServiceIndexHeapRetentionScaling(t *testing.T) {
 			}
 			start := time.Now()
 			for i := 0; i < tc.count; i++ {
+				// Each PCR came from a separately decoded API object; clone its
+				// Namespace string so the retained slice value models that allocation.
+				requestNamespace := strings.Clone(namespace)
 				pcrName := fmt.Sprintf("pcr-%08d", i)
 				serviceName := "never-created-service"
 				if tc.uniqueServices {
@@ -87,7 +91,7 @@ func TestMissingServiceIndexHeapRetentionScaling(t *testing.T) {
 					serviceName = fmt.Sprintf("missing-%08d", i)
 				}
 				event, err := mapper.checkServiceForPod(
-					context.Background(), namespace, serviceName, pcrName, pod,
+					context.Background(), requestNamespace, serviceName, pcrName, pod,
 				)
 				if err != nil {
 					t.Fatalf("check missing Service at iteration %d: %v", i, err)

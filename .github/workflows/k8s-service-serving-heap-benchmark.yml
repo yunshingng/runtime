@@ -1,0 +1,52 @@
+name: Kubernetes ServiceServingSigner stale-index heap benchmark
+
+on:
+  push:
+    branches:
+      - proof/k8s-service-serving-index-leak-e2e
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  heap-benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout the PoC harness
+        uses: actions/checkout@v4
+        with:
+          path: poc
+
+      - name: Checkout Kubernetes v1.38.0
+        uses: actions/checkout@v4
+        with:
+          repository: kubernetes/kubernetes
+          ref: v1.38.0
+          path: kubernetes
+          fetch-depth: 1
+
+      - name: Set up the Kubernetes Go toolchain
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: kubernetes/go.mod
+          cache: true
+          cache-dependency-path: kubernetes/go.sum
+
+      - name: Install isolated heap benchmark into the production package
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cp poc/poc/k8s-service-serving-index-heap_test.go \
+            kubernetes/pkg/controller/certificates/podcertssigner/missing_service_index_heap_test.go
+
+      - name: Measure retained heap after full GC
+        working-directory: kubernetes
+        shell: bash
+        run: |
+          set -euxo pipefail
+          gofmt -w pkg/controller/certificates/podcertssigner/missing_service_index_heap_test.go
+          go test ./pkg/controller/certificates/podcertssigner \
+            -run '^TestMissingServiceIndexHeapRetentionScaling$' \
+            -count=1 -v

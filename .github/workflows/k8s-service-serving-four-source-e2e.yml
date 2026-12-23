@@ -1,0 +1,277 @@
+name: Kubernetes ServiceServingSigner one-Pod four-max-annotation E2E
+
+on:
+  push:
+    branches:
+      - proof/k8s-service-serving-index-leak-e2e
+    paths:
+      - .github/workflows/k8s-service-serving-four-source-e2e.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  four-source:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout Kubernetes v1.38.0
+        uses: actions/checkout@v4
+        with:
+          repository: kubernetes/kubernetes
+          ref: v1.38.0
+          path: kubernetes
+          fetch-depth: 1
+
+      - name: Set up Kubernetes Go toolchain
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: kubernetes/go.mod
+          cache: true
+          cache-dependency-path: kubernetes/go.sum
+
+      - name: Instrument production mapper with heap/index snapshots
+        working-directory: kubernetes
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("pkg/controller/certificates/podcertssigner/podcertssigner.go")
+          s = p.read_text()
+          import_anchor = '\t"math/big"\n'
+          assert s.count(import_anchor) == 1
+          s = s.replace(import_anchor, import_anchor + '\tdebug "runtime/debug"\n\truntime "runtime"\n', 1)
+          append_line = 'm.missingServices[key] = append(m.missingServices[key], types.NamespacedName{Namespace: namespace, Name: pcrName})'
+          assert s.count(append_line) == 1
+          s = s.replace(
+              append_line,
+              append_line + '\n\t\t\tklog.InfoS("FOURSOURCE_APPEND", "service", key.String(), "pcr", pcrName, "references", len(m.missingServices[key]))',
+              1,
+          )
+          hook_end = '\t})\n}\n\nfunc (m *KubeServiceCATemplateMapper) enqueueForService'
+          assert s.count(hook_end) == 1
+          snapshot = '''\t})\n\n\t// Test-only heap/index snapshots.\n\tgo func() {\n\t\tticker := time.NewTicker(5 * time.Second)\n\t\tdefer ticker.Stop()\n\t\tfor range ticker.C {\n\t\t\tm.missingServicesLock.RLock()\n\t\t\tkeys := len(m.missingServices)\n\t\t\trefs := 0\n\t\t\tfor _, names := range m.missingServices { refs += len(names) }\n\t\t\tm.missingServicesLock.RUnlock()\n\t\t\truntime.GC()\n\t\t\tdebug.FreeOSMemory()\n\t\t\tvar mem runtime.MemStats\n\t\t\truntime.ReadMemStats(&mem)\n\t\t\tklog.InfoS("FOURSOURCE_SNAPSHOT", "keys", keys, "references", refs, "heapAlloc", mem.HeapAlloc)\n\t\t}\n\t}()\n}\n\nfunc (m *KubeServiceCATemplateMapper) enqueueForService'''
+          s = s.replace(hook_end, snapshot, 1)
+          p.write_text(s)
+          PY
+          gofmt -w pkg/controller/certificates/podcertssigner/podcertssigner.go
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /tmp/kube-controller-manager ./cmd/kube-controller-manager
+
+      - name: Build instrumented kube-controller-manager image
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cat > /tmp/Dockerfile.kcm <<'EOF'
+          FROM registry.k8s.io/kube-controller-manager:v1.38.0
+          COPY kube-controller-manager /usr/local/bin/kube-controller-manager
+          EOF
+          docker build -t service-serving-kcm-four-source:v1 -f /tmp/Dockerfile.kcm /tmp
+
+      - name: Create Kubernetes v1.38 Kind cluster with signer and standard RBAC
+        shell: bash
+        run: |
+          set -euxo pipefail
+          sudo curl -fsSL https://kind.sigs.k8s.io/dl/v0.33.0/kind-linux-amd64 -o /usr/local/bin/kind
+          sudo chmod +x /usr/local/bin/kind
+          sudo curl -fsSL https://dl.k8s.io/release/v1.38.0/bin/linux/amd64/kubectl -o /usr/local/bin/kubectl
+          sudo chmod +x /usr/local/bin/kubectl
+          mkdir -p /tmp/service-serving-ca
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
+            -subj "/CN=service-serving-four-source-e2e" \
+            -keyout /tmp/service-serving-ca/ca.key \
+            -out /tmp/service-serving-ca/ca.crt
+          cat > /tmp/kind-four-source.yaml <<'EOF'
+          kind: Cluster
+          apiVersion: kind.x-k8s.io/v1alpha4
+          nodes:
+          - role: control-plane
+            image: kindest/node:v1.38.0
+            extraMounts:
+            - hostPath: /tmp/service-serving-ca
+              containerPath: /etc/kubernetes/service-serving-ca
+              readOnly: true
+            kubeadmConfigPatches:
+            - |
+              kind: ClusterConfiguration
+              apiServer:
+                extraArgs:
+                - name: feature-gates
+                  value: KubeServingCertificatesSigner=true
+              controllerManager:
+                extraArgs:
+                - name: feature-gates
+                  value: KubeServingCertificatesSigner=true
+                - name: service-serving-signer-cert
+                  value: /etc/kubernetes/service-serving-ca/ca.crt
+                - name: service-serving-signer-key
+                  value: /etc/kubernetes/service-serving-ca/ca.key
+                - name: service-serving-trust-bundle
+                  value: /etc/kubernetes/service-serving-ca/ca.crt
+                extraVolumes:
+                - name: service-serving-ca
+                  hostPath: /etc/kubernetes/service-serving-ca
+                  mountPath: /etc/kubernetes/service-serving-ca
+                  readOnly: true
+                  pathType: Directory
+          EOF
+          kind build node-image --type release --image kindest/node:v1.38.0 v1.38.0
+          kind create cluster --name service-serving-four-source --image kindest/node:v1.38.0 --config /tmp/kind-four-source.yaml --wait 240s
+          kind load docker-image service-serving-kcm-four-source:v1 --name service-serving-four-source
+          docker exec service-serving-four-source-control-plane sh -ec '
+            manifest=/etc/kubernetes/manifests/kube-controller-manager.yaml
+            sed -i "s#image: .*kube-controller-manager.*#image: service-serving-kcm-four-source:v1#" "$manifest"
+          '
+          kubectl wait --for=condition=Ready pod/kube-controller-manager-service-serving-four-source-control-plane -n kube-system --timeout=240s
+
+      - name: Verify the upstream signer role is sufficient
+        shell: bash
+        run: |
+          set -euxo pipefail
+          for i in $(seq 1 90); do
+            if kubectl get clusterrole system:controller:kube-service-serving-signer >/dev/null 2>&1 && \
+               kubectl get clusterrolebinding system:controller:kube-service-serving-signer >/dev/null 2>&1; then
+              break
+            fi
+            sleep 2
+          done
+          kubectl auth can-i --as=system:serviceaccount:kube-system:kube-service-serving-signer list podcertificaterequests.certificates.k8s.io --all-namespaces | grep -qx yes
+          kubectl auth can-i --as=system:serviceaccount:kube-system:kube-service-serving-signer create clustertrustbundles.certificates.k8s.io | grep -qx yes
+          if kubectl get clusterrolebinding service-serving-signer-proof-admin >/dev/null 2>&1; then
+            echo "unexpected cluster-admin binding exists" >&2
+            exit 1
+          fi
+
+      - name: Create one Pod with four maximum-size independent sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          ns=tenant
+          pod=one-pod-four-large-certificates
+          node=service-serving-four-source-control-plane
+          kcm=kube-controller-manager-service-serving-four-source-control-plane
+          expected=4
+          annotation_key="kubernetes.io/service-names"
+          kubectl create namespace "$ns"
+          for i in $(seq 1 60); do
+            if kubectl get serviceaccount default -n "$ns" >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          kubectl get serviceaccount default -n "$ns"
+
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          namespace = "tenant"
+          node = "service-serving-four-source-control-plane"
+          key = "kubernetes.io/service-names"
+          total = 256 * 1024
+          value_len = total - len(key)
+          sources = []
+          for i in range(4):
+              service = f"missing-four-{i:02d}"
+              value = service + "," + ("x" * (value_len - len(service) - 1))
+              assert len(key) + len(value) == total
+              sources.append({
+                  "podCertificate": {
+                      "signerName": "kubernetes.io/service-serving",
+                      "keyType": "ECDSAP256",
+                      "credentialBundlePath": f"credential-{i}.pem",
+                      "userAnnotations": {key: value},
+                  }
+              })
+          doc = {
+              "apiVersion": "v1",
+              "kind": "Pod",
+              "metadata": {"name": "one-pod-four-large-certificates", "namespace": namespace},
+              "spec": {
+                  "nodeName": node,
+                  "restartPolicy": "Never",
+                  "containers": [{
+                      "name": "hold",
+                      "image": "registry.k8s.io/pause:3.10",
+                      "volumeMounts": [{"name": "certs", "mountPath": "/run/certs", "readOnly": True}],
+                  }],
+                  "volumes": [{"name": "certs", "projected": {"sources": sources}}],
+              },
+          }
+          Path("/tmp/four-source-pod.json").write_text(json.dumps(doc))
+          print(f"pod_bytes={len(json.dumps(doc))} sources=4 per_source_annotation_bytes={total}")
+          PY
+
+          kubectl create -f /tmp/four-source-pod.json
+          pcr_count=0
+          for i in $(seq 1 180); do
+            pcr_count=$(kubectl get podcertificaterequests -n "$ns" -o json | jq '[.items[] | select(.spec.signerName == "kubernetes.io/service-serving")] | length')
+            if [ "$pcr_count" -ge "$expected" ]; then break; fi
+            sleep 2
+          done
+          if [ "$pcr_count" -ne "$expected" ]; then
+            kubectl get pod -n "$ns" "$pod" -o yaml || true
+            kubectl get podcertificaterequests -n "$ns" -o yaml || true
+            kubectl get events -n "$ns" --sort-by=.lastTimestamp || true
+            exit 1
+          fi
+          kubectl get podcertificaterequests -n "$ns" -o json | jq -e --arg key "$annotation_key" '
+            [.items[] | select(.spec.signerName == "kubernetes.io/service-serving")] |
+            length == 4 and all(.[]; (.spec.unverifiedUserAnnotations[$key] | length) == (262144 - ($key | length)))
+          ' >/dev/null
+
+          for i in $(seq 1 90); do
+            append_count=$(kubectl logs -n kube-system "$kcm" 2>/dev/null | grep -c FOURSOURCE_APPEND || true)
+            if [ "$append_count" -ge "$expected" ]; then break; fi
+            sleep 2
+          done
+          if [ "$append_count" -lt "$expected" ]; then
+            kubectl logs -n kube-system "$kcm" --tail=300 || true
+            exit 1
+          fi
+
+          kubectl delete pod -n "$ns" "$pod" --grace-period=0 --force --wait=true
+          live_pcrs=-1
+          for i in $(seq 1 90); do
+            live_pcrs=$(kubectl get podcertificaterequests -n "$ns" -o json | jq '[.items[] | select(.spec.signerName == "kubernetes.io/service-serving")] | length')
+            if [ "$live_pcrs" -eq 0 ]; then break; fi
+            sleep 2
+          done
+          if [ "$live_pcrs" -ne 0 ]; then
+            kubectl get podcertificaterequests -n "$ns" -o yaml || true
+            exit 1
+          fi
+          sleep 12
+
+          snapshot=$(kubectl logs -n kube-system "$kcm" | grep FOURSOURCE_SNAPSHOT | tail -n1)
+          keys=$(printf '%s\n' "$snapshot" | sed -nE 's/.*keys=([0-9]+).*/\1/p')
+          refs=$(printf '%s\n' "$snapshot" | sed -nE 's/.*references=([0-9]+).*/\1/p')
+          heap=$(printf '%s\n' "$snapshot" | sed -nE 's/.*heapAlloc=([0-9]+).*/\1/p')
+          echo "FOUR_SOURCE_RESULT one_pod=true sources=$expected deleted_pcrs=$expected live_pcrs=$live_pcrs map_keys=$keys refs=$refs heap_after_gc=$heap"
+          grep FOURSOURCE_APPEND <(kubectl logs -n kube-system "$kcm") | tail -4
+          echo "$snapshot"
+          if [ "$keys" -ne 4 ] || [ "$refs" -ne 4 ]; then
+            echo "expected 4 distinct keys and references, got keys=$keys refs=$refs" >&2
+            exit 1
+          fi
+
+          for i in $(seq 0 3); do
+            service=$(printf 'missing-four-%02d' "$i")
+            kubectl create service clusterip "$service" -n "$ns" --tcp=80:80 >/dev/null
+          done
+
+          cleared=false
+          for i in $(seq 1 30); do
+            snap=$(kubectl logs -n kube-system "$kcm" | grep FOURSOURCE_SNAPSHOT | tail -n1)
+            cur_keys=$(printf '%s\n' "$snap" | sed -nE 's/.*keys=([0-9]+).*/\1/p')
+            cur_refs=$(printf '%s\n' "$snap" | sed -nE 's/.*references=([0-9]+).*/\1/p')
+            if [ "$cur_keys" = "0" ] && [ "$cur_refs" = "0" ]; then cleared=true; break; fi
+            sleep 2
+          done
+          if [ "$cleared" != true ]; then
+            echo "Service Add positive control failed: $snap" >&2
+            exit 1
+          fi
+          echo "POSITIVE_CONTROL keys=0 refs=0"
+
+      - name: Cleanup Kind cluster
+        if: always()
+        run: kind delete cluster --name service-serving-four-source || true

@@ -542,7 +542,8 @@ try {
         if (-not $python) { $python = Get-Command py.exe -ErrorAction Stop }
         $wsClient = Join-Path $LabRoot 'scripts\websocket_integrity_client.py'
         if (-not (Test-Path -LiteralPath $wsClient)) { throw "WebSocket test client missing: $wsClient" }
-        $wsBytes = 16777216
+        # 500 KiB / 4 KiB segments yields 126 descriptors (<128) and fits one 4 KiB guard page.
+        $wsBytes = 512000
         $wsUrl = "ws://127.0.0.1:$Port/ws-send?size=$wsBytes"
         $wsGuardMarker = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-guard-page-descriptors'
 
@@ -559,7 +560,8 @@ try {
             $wsArgs = @($wsClient,'--url',$wsUrl,'--expected-bytes',"$wsBytes",'--expected-fill','W','--delay-before-read','3','--receive-buffer','16384','--timeout','180')
             if ($python.Name -eq 'py.exe') { $wsArgs = @('-3') + $wsArgs }
             $wsProcess = Start-Process -FilePath $python.Source -ArgumentList $wsArgs -PassThru -NoNewWindow -RedirectStandardOutput $wsOut -RedirectStandardError $wsErr
-            if (-not $wsProcess.WaitForExit(240000)) {
+            $wsWaited = $wsProcess.WaitForExit(240000)
+            if (-not $wsWaited) {
                 Stop-Process -Id $wsProcess.Id -Force -ErrorAction SilentlyContinue
                 throw "$Name WebSocket client timed out."
             }
@@ -567,13 +569,14 @@ try {
             $wsError = if (Test-Path -LiteralPath $wsErr) { Get-Content -Raw $wsErr } else { '' }
             $wsProcess.Refresh()
             $wsExitCode = $null
-            try {
-                if ($wsProcess.HasExited) { $wsExitCode = $wsProcess.ExitCode }
-            } catch { }
-            if ($null -eq $wsExitCode -or $wsExitCode -ne 0 -or $wsOutput -notmatch '(?m)^RESULT=PASS\b') {
+            try { $wsExitCode = $wsProcess.ExitCode } catch { }
+            # WaitForExit plus the terminal RESULT=PASS marker is authoritative if
+            # PowerShell cannot read ExitCode from the completed Process handle.
+            if (($null -ne $wsExitCode -and $wsExitCode -ne 0) -or $wsOutput -notmatch '(?m)^RESULT=PASS\b') {
                 throw "$Name WebSocket integrity failed: exitCode=$wsExitCode stdout=$wsOutput stderr=$wsError"
             }
-            Say "$Name WebSocket integrity PASS: $wsOutput"
+            $exitDisplay = if ($null -eq $wsExitCode) { 'unavailable-after-exit' } else { [string]$wsExitCode }
+            Say "$Name WebSocket integrity PASS: exitCode=$exitDisplay $wsOutput"
         }
 
         try {

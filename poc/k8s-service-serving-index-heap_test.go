@@ -297,3 +297,53 @@ func TestMissingServiceIndexSameKeyOnlyRetainsOneAnnotationBackingString(t *test
 	)
 	goruntime.KeepAlive(mapper)
 }
+
+
+// TestExistingServiceWithoutMatchingSelectorAlsoPopulatesMissingIndex shows
+// that the reverse index is also populated for ServiceNotMatched, not only
+// ServiceNotFound. A pre-existing Service with no selector produces a
+// non-fatal event and is placed in the same index.
+func TestExistingServiceWithoutMatchingSelectorAlsoPopulatesMissingIndex(t *testing.T) {
+	const namespace = "tenant"
+	const serviceName = "selectorless-service"
+
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{
+		cache.NamespaceIndex: cache.MetaNamespaceIndexFunc,
+	})
+	if err := indexer.Add(&corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: serviceName},
+		Spec:       corev1.ServiceSpec{}, // no selector
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mapper := NewKubeServiceCATemplateMapper(
+		noRecordServiceGetter{},
+		nil,
+		corev1listers.NewServiceLister(indexer),
+		"cluster.local",
+	)
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: namespace,
+			Name:      "does-not-match",
+			Labels:    map[string]string{"app": "different"},
+		},
+	}
+	pcr := newPCRBuilder(t, namespace).
+		WithSigner("kubernetes.io/service-serving").
+		WithServices(serviceName).
+		B()
+	pcr.Name = "pcr-selectorless"
+	_, event, err := mapper.MapPodCertRequestToX509Template(context.Background(), pcr, pod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if event == nil || event.Reason != serviceLabelsNotMatchedReason {
+		t.Fatalf("expected %q event, got %#v", serviceLabelsNotMatchedReason, event)
+	}
+	key := types.NamespacedName{Namespace: namespace, Name: serviceName}
+	if got := len(mapper.missingServices[key]); got != 1 {
+		t.Fatalf("expected one indexed reference for pre-existing selectorless Service, got %d", got)
+	}
+	t.Log("PROOF: pre-existing Service with no matching selector also enters missingServices")
+}

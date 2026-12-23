@@ -35,6 +35,8 @@ struct PendingOperation
     uint64_t descriptors = 0;
     uint64_t descriptorBytes = 0;
     uint64_t chunkCount = 0;
+    uint64_t expectedPBuffer = 0;
+    bool pBufferSubstitutionApplied = false;
     uint64_t returnMarker = 0;
     uint64_t postGcMarker = 0;
     uint64_t completionEntryMarker = 0;
@@ -59,6 +61,7 @@ struct DestinationCandidate
     LONG sequence = 0;
     uint64_t destination = 0;
     uint64_t source = 0;
+    uint64_t expectedPBuffer = 0;
     Position sourcePosition = Position::Invalid;
     Position completionExitPosition = Position::Invalid;
     uint32_t threadId = 0;
@@ -71,6 +74,7 @@ struct PayloadCandidate
     uint64_t source = 0;
     uint64_t buffer = 0;
     uint64_t length = 0;
+    uint64_t expectedPBuffer = 0;
     Position sourcePosition = Position::Invalid;
     Position completionExitPosition = Position::Invalid;
 };
@@ -133,6 +137,8 @@ static std::vector<PendingOperation> LoadPending(std::string const& path)
             op.operationType = operationTypeMatch[1].str();
         }
         op.chunkCount = chunks;
+        (void)TryGetHex(line, "expectedPBuffer", op.expectedPBuffer);
+        op.pBufferSubstitutionApplied = line.find("pBufferSubstitutionApplied=true") != std::string::npos;
         op.descriptorBytes = chunks * elementSize;
         operations.push_back(op);
     }
@@ -295,6 +301,17 @@ int main(int argc, char** argv)
     try
     {
         auto operations = LoadPending(nativeLogPath);
+        const bool hasSubstitutionRecords = std::any_of(operations.begin(), operations.end(),
+            [](PendingOperation const& op) { return op.expectedPBuffer != 0; });
+        if (hasSubstitutionRecords)
+        {
+            operations.erase(std::remove_if(operations.begin(), operations.end(),
+                [](PendingOperation const& op) { return op.expectedPBuffer == 0 || !op.pBufferSubstitutionApplied; }),
+                operations.end());
+            if (operations.empty())
+                throw std::runtime_error("Substitution trace has no pending sequence with an applied unique pBuffer replacement.");
+            std::cout << "TTD_SUBSTITUTION_ONLY_OPERATIONS=" << operations.size() << "\\n";
+        }
 
         auto [engine, createResult] = MakeReplayEngine();
         if (createResult != 0 || engine == nullptr)
@@ -607,18 +624,36 @@ int main(int argc, char** argv)
                                 rax != 0 &&
                                 r14 <= (UINT64_MAX >> 5))
                             {
-                                const uint64_t destination = rax + (r14 << 5);
-                                if (destination <= UINT64_MAX - 32)
+                                // Decode pBuffer from the exact descriptor prefix
+                                // consumed by this IISCore MOVUPS instruction. In the
+                                // substitution experiment, accept only the pointer unique
+                                // to this operation's sequence.
+                                uint8_t descriptorHead[16]{};
+                                auto descriptorHeadResult = pcCursor->QueryMemoryBuffer(
+                                    GuestAddress{rdi}, BufferView{descriptorHead, sizeof(descriptorHead)});
+                                uint64_t observedPBuffer = 0;
+                                if (descriptorHeadResult.Memory.Size >= sizeof(descriptorHead))
                                 {
-                                    destinationCandidates.push_back(DestinationCandidate{
-                                        op.sequence,
-                                        destination,
-                                        rdi,
-                                        event.position,
-                                        op.completionExitPosition,
-                                        event.threadId
-                                    });
-                                    ++simdDestinationCandidates;
+                                    std::memcpy(&observedPBuffer, descriptorHead + 8, sizeof(observedPBuffer));
+                                }
+                                const bool expectedPointerMatches =
+                                    op.expectedPBuffer == 0 || observedPBuffer == op.expectedPBuffer;
+                                if (expectedPointerMatches)
+                                {
+                                    const uint64_t destination = rax + (r14 << 5);
+                                    if (destination <= UINT64_MAX - 32)
+                                    {
+                                        destinationCandidates.push_back(DestinationCandidate{
+                                            op.sequence,
+                                            destination,
+                                            rdi,
+                                            op.expectedPBuffer,
+                                            event.position,
+                                            op.completionExitPosition,
+                                            event.threadId
+                                        });
+                                        ++simdDestinationCandidates;
+                                    }
                                 }
                             }
                         }
@@ -762,6 +797,12 @@ int main(int argc, char** argv)
                 auto operation = std::find_if(operations.begin(), operations.end(),
                     [sequence](PendingOperation const& candidate) { return candidate.sequence == static_cast<LONG>(sequence); });
                 if (operation == operations.end()) continue;
+                if (operation->expectedPBuffer != 0)
+                {
+                    std::vector<uint8_t> descriptorHead;
+                    if (!ParseHexBytes(fields[26], descriptorHead) || descriptorHead.size() < 16 ||
+                        ReadU64(descriptorHead, 8) != operation->expectedPBuffer) continue;
+                }
 
                 const uint64_t destination = rax + (r14 << 5);
                 if (destination > UINT64_MAX - 32) continue;
@@ -770,6 +811,7 @@ int main(int argc, char** argv)
                     static_cast<LONG>(sequence),
                     destination,
                     sourceAddress,
+                    operation->expectedPBuffer,
                     Position{SequenceId{accessSequence}, StepCount{accessStep}},
                     operation->completionExitPosition,
                     static_cast<uint32_t>(threadId)
@@ -928,6 +970,7 @@ int main(int argc, char** argv)
                         std::memcpy(&payloadAddress, destinationBytes + 8, sizeof(payloadAddress));
                         std::memcpy(&payloadLength, destinationBytes + 16, sizeof(payloadLength));
                         if (chunkType == 0 &&
+                            (candidate.expectedPBuffer == 0 || payloadAddress == candidate.expectedPBuffer) &&
                             payloadAddress >= 0x10000 &&
                             payloadLength > 0 &&
                             payloadLength <= 65536 &&
@@ -940,6 +983,7 @@ int main(int argc, char** argv)
                                 candidate.source,
                                 payloadAddress,
                                 payloadLength,
+                                candidate.expectedPBuffer,
                                 candidate.sourcePosition,
                                 candidate.completionExitPosition
                             });

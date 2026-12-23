@@ -33,6 +33,7 @@ $fieldBlock = @'
     internal bool DiagnosticPoisonMarkerExists { get; set; }
     internal bool DiagnosticPBufferSubstitutionMarkerExists { get; set; }
     internal bool DiagnosticPBufferSubstitutionApplied { get; set; }
+    internal nint DiagnosticPBufferAddress { get; set; }
     internal object DiagnosticPostReturnGate { get; } = new();
     internal byte[]? DiagnosticDescriptorSnapshot { get; private set; }
     internal WeakReference? DiagnosticDescriptorArray { get; private set; }
@@ -48,6 +49,7 @@ $base = $base.Replace($initAnchor, $initAnchor + $lf +
 '        DiagnosticChunkCount = 0;' + $lf +
 '        DiagnosticDescriptorSize = 0;' + $lf +
 '        DiagnosticBufferLength = 0;' + $lf +
+'        DiagnosticPBufferAddress = 0;' + $lf +
 '        DiagnosticHeapArray = false;' + $lf +
 '        DiagnosticPoisonApplied = false;' + $lf +
 '        DiagnosticPoisonMarkerExists = false;' + $lf +
@@ -96,6 +98,11 @@ $stackReplacement = @'
             }
             else
             {
+                if (System.IO.File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-same-thread-pbuffer-substitution"))
+                {
+                    DiagnosticSequence = IisManagedTtdMarkers.AllocateSequence();
+                    DiagnosticPBufferAddress = IisManagedTtdMarkers.AllocateUniquePBuffer(DiagnosticSequence);
+                }
                 var chunks = stackalloc HTTP_DATA_CHUNK[chunkCount];
                 hr = WriteSequence(_requestHandler, chunkCount, _buffer, chunks, out completionExpected);
                 if (completionExpected)
@@ -112,6 +119,10 @@ $stackReplacement = @'
                         var descriptorByteCount = checked(chunkCount * sizeof(HTTP_DATA_CHUNK));
                         DiagnosticDescriptorSnapshot = new ReadOnlySpan<byte>((void*)chunks, descriptorByteCount).ToArray();
                     }
+                }
+                else if (DiagnosticPBufferAddress != 0)
+                {
+                    IisManagedTtdMarkers.ReleaseUniquePBuffer(DiagnosticSequence, "synchronous-completion");
                 }
             }
 '@
@@ -179,6 +190,7 @@ $base = $base.Replace($resetAnchor,$resetAnchor + $lf +
 '        DiagnosticChunkCount = 0;' + $lf +
 '        DiagnosticDescriptorSize = 0;' + $lf +
 '        DiagnosticBufferLength = 0;' + $lf +
+'        DiagnosticPBufferAddress = 0;' + $lf +
 '        DiagnosticHeapArray = false;' + $lf +
 '        DiagnosticPoisonApplied = false;' + $lf +
 '        DiagnosticPoisonMarkerExists = false;' + $lf +
@@ -230,7 +242,7 @@ $invokeReplacement = @'
             if (!writeOperation.DiagnosticHeapArray &&
                 writeOperation.DiagnosticPBufferSubstitutionMarkerExists &&
                 writeOperation.DiagnosticDescriptorAddress != 0 &&
-                IisManagedTtdMarkers.ControlledPBufferAddress != 0)
+                writeOperation.DiagnosticPBufferAddress != 0)
             {
                 var snapshot = writeOperation.DiagnosticDescriptorSnapshot;
                 var descriptorBase = (byte*)writeOperation.DiagnosticDescriptorAddress;
@@ -273,7 +285,7 @@ $invokeReplacement = @'
                             for (var i = 0; i < descriptorCount; i++)
                             {
                                 var item = descriptorBase + (i * descriptorSize);
-                                *(nint*)(item + 8) = IisManagedTtdMarkers.ControlledPBufferAddress;
+                                *(nint*)(item + 8) = writeOperation.DiagnosticPBufferAddress;
                             }
                             writeOperation.DiagnosticPBufferSubstitutionApplied = true;
                         }
@@ -503,6 +515,7 @@ internal static class IisManagedTtdMarkers
     private static GCHandle ControlledPBufferPin;
     internal static nint ControlledPBufferAddress;
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<int, StackPoisonRequest> PendingPoisonRequests = new();
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<int, GCHandle> UniquePBufferPins = new();
 
 #pragma warning disable CA2255 // Test-only module initializer for diagnostic marker initialization.
     [ModuleInitializer]
@@ -520,6 +533,40 @@ internal static class IisManagedTtdMarkers
         Console.Error.WriteLine($"IIS-MANAGED-TTD markerArrays return=0x{unchecked((ulong)ReturnPin.AddrOfPinnedObject().ToInt64()):X} postGc=0x{unchecked((ulong)PostGcPin.AddrOfPinnedObject().ToInt64()):X} completionEntry=0x{unchecked((ulong)CompletionEntryPin.AddrOfPinnedObject().ToInt64()):X} completionExit=0x{unchecked((ulong)CompletionExitPin.AddrOfPinnedObject().ToInt64()):X} pBufferReplacement=0x{unchecked((ulong)ControlledPBufferAddress):X} bytes={ControlledPBufferLength}");
     }
 #pragma warning restore CA2255
+
+    internal static nint AllocateUniquePBuffer(int sequence)
+    {
+        if (sequence <= 0 || sequence > MaxOperations)
+        {
+            throw new ArgumentOutOfRangeException(nameof(sequence));
+        }
+
+        // Pin a sequence-specific payload before WriteEntityChunks. The expired
+        // stack descriptor can then be rewritten inline after InvokeOperation
+        // returns without allocating or calling a helper first.
+        var payload = new byte[ControlledPBufferLength];
+        Array.Fill(payload, (byte)'Z');
+        var pin = GCHandle.Alloc(payload, GCHandleType.Pinned);
+        if (!UniquePBufferPins.TryAdd(sequence, pin))
+        {
+            pin.Free();
+            throw new InvalidOperationException($"Duplicate unique pBuffer sequence {sequence}.");
+        }
+
+        var address = pin.AddrOfPinnedObject();
+        Log($"IIS-UNIQUE-PBUFFER sequence={sequence} address={Hex(address)} bytes={ControlledPBufferLength}");
+        return address;
+    }
+
+    internal static void ReleaseUniquePBuffer(int sequence, string reason)
+    {
+        if (UniquePBufferPins.TryRemove(sequence, out var pin))
+        {
+            var address = pin.AddrOfPinnedObject();
+            pin.Free();
+            Log($"IIS-UNIQUE-PBUFFER-RELEASED sequence={sequence} address={Hex(address)} reason={reason}");
+        }
+    }
 
     private sealed class StackPoisonRequest
     {
@@ -887,10 +934,10 @@ internal static class IisManagedTtdMarkers
         if (!operation.DiagnosticHeapArray)
         {
             Console.Error.WriteLine(
-                $"IIS-PENDING-STACK-PROBE sequence={sequence} chunks={chunks} bufferBytes={operation.DiagnosticBufferLength} markerExists={operation.DiagnosticPoisonMarkerExists.ToString().ToLowerInvariant()} poisonApplied={operation.DiagnosticPoisonApplied.ToString().ToLowerInvariant()} pBufferSubstitutionEnabled={operation.DiagnosticPBufferSubstitutionMarkerExists.ToString().ToLowerInvariant()} pBufferSubstitutionApplied={operation.DiagnosticPBufferSubstitutionApplied.ToString().ToLowerInvariant()} descriptors={Hex(address)}");
+                $"IIS-PENDING-STACK-PROBE sequence={sequence} chunks={chunks} bufferBytes={operation.DiagnosticBufferLength} markerExists={operation.DiagnosticPoisonMarkerExists.ToString().ToLowerInvariant()} poisonApplied={operation.DiagnosticPoisonApplied.ToString().ToLowerInvariant()} pBufferSubstitutionEnabled={operation.DiagnosticPBufferSubstitutionMarkerExists.ToString().ToLowerInvariant()} pBufferSubstitutionApplied={operation.DiagnosticPBufferSubstitutionApplied.ToString().ToLowerInvariant()} expectedPBuffer={Hex(operation.DiagnosticPBufferAddress)} descriptors={Hex(address)}");
         }
         Console.Error.WriteLine(
-            $"IIS-NATIVE-PENDING-TRACE event=PENDING sequence={sequence} operationType={operation.GetType().FullName} handler=0x0 descriptors={Hex(address)} chunks={chunks} descriptorSize={elementSize} returnMarker={Hex(returnMarker)} postGcMarker={Hex(postGcMarker)} completionEntryMarker={Hex(completionEntryMarker)} completionExitMarker={Hex(completionExitMarker)} tick={Environment.TickCount64} hr=0x00000000");
+            $"IIS-NATIVE-PENDING-TRACE event=PENDING sequence={sequence} operationType={operation.GetType().FullName} handler=0x0 descriptors={Hex(address)} chunks={chunks} descriptorSize={elementSize} returnMarker={Hex(returnMarker)} postGcMarker={Hex(postGcMarker)} completionEntryMarker={Hex(completionEntryMarker)} completionExitMarker={Hex(completionExitMarker)} expectedPBuffer={Hex(operation.DiagnosticPBufferAddress)} pBufferSubstitutionApplied={operation.DiagnosticPBufferSubstitutionApplied.ToString().ToLowerInvariant()} tick={Environment.TickCount64} hr=0x00000000");
 
         var forceGcRequested = File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-force-descriptor-gc");
         var forcedGcExecuted = false;
@@ -951,6 +998,7 @@ internal static class IisManagedTtdMarkers
         if (sequence > 0 && sequence <= MaxOperations)
         {
             Store(CompletionExitPin, sequence);
+            ReleaseUniquePBuffer(sequence, "completion-exit");
             PendingPoisonRequests.TryRemove(sequence, out _);
             ReleaseGuardPage(sequence, "completion-exit");
         }

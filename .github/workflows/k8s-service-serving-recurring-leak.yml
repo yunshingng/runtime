@@ -64,7 +64,6 @@ jobs:
           FROM registry.k8s.io/kube-controller-manager:v1.38.0
           COPY kube-controller-manager /usr/local/bin/kube-controller-manager
           EOF
-          cp /tmp/kube-controller-manager /tmp/kube-controller-manager
           docker build -t service-serving-kcm-recurring:v1 -f /tmp/Dockerfile.kcm /tmp
 
       - name: Create Kubernetes v1.38 cluster with the signer enabled on API server and controller-manager

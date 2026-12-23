@@ -501,7 +501,7 @@ int main(int argc, char** argv)
                         {
                             auto memoryResult = pcCursor->QueryMemoryBuffer(
                                 GuestAddress{event.address}, BufferView{memoryBytes, requested});
-                            memoryBytesSize = std::min<size_t>(requested, memoryResult.ValidSize);
+                            memoryBytesSize = std::min<size_t>(requested, memoryResult.Memory.Size);
                             std::ostringstream memoryStream;
                             memoryStream << std::hex << std::setfill('0');
                             for (size_t i = 0; i < memoryBytesSize; ++i)

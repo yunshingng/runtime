@@ -691,8 +691,10 @@ int main(int argc, char** argv)
                 bool sawWrite = false;
                 for (auto const& event : destinationContext.events)
                 {
-                    if (event.threadId != candidate.threadId ||
-                        !(candidate.sourcePosition < event.position) ||
+                    // The destination may be consumed on an async completion
+                    // worker, so correlate by target address and operation lifetime,
+                    // not by the thread that performed the original SIMD copy.
+                    if (!(candidate.sourcePosition < event.position) ||
                         !(event.position < candidate.completionExitPosition) ||
                         !InRange(event.address, event.size, candidate.destination, candidate.destination + 32))
                     {

@@ -12,11 +12,16 @@ jobs:
   parser-check:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout branch
-        uses: actions/checkout@v4
-      - name: Install actionlint and validate E2E workflows
+      - name: Fetch candidate workflow files
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p /tmp/pvc-workflows
+          curl -fsSLo /tmp/pvc-workflows/original.yml https://raw.githubusercontent.com/yunshingng/runtime/pvc-proof-public-e2e-20261223/.github/workflows/pvc-allocatedresources-e2e.yml
+          curl -fsSLo /tmp/pvc-workflows/identity.yml https://raw.githubusercontent.com/yunshingng/runtime/pvc-proof-public-e2e-20261223/.github/workflows/pvc-proof-api-identity-e2e.yml
+      - name: Install actionlint and validate candidate workflows
         shell: bash
         run: |
           set -euxo pipefail
           go install github.com/rhysd/actionlint/cmd/actionlint@latest
-          "$HOME/go/bin/actionlint" -color -verbose .github/workflows/pvc-allocatedresources-e2e.yml .github/workflows/pvc-proof-api-identity-e2e.yml
+          "$HOME/go/bin/actionlint" -color -verbose /tmp/pvc-workflows/original.yml /tmp/pvc-workflows/identity.yml

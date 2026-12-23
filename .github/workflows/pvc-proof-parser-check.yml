@@ -12,8 +12,11 @@ jobs:
   parser-check:
     runs-on: ubuntu-latest
     steps:
-      - name: Confirm workflow parsing and hosted runner
+      - name: Checkout branch
+        uses: actions/checkout@v4
+      - name: Install actionlint and validate E2E workflows
+        shell: bash
         run: |
           set -euxo pipefail
-          echo "PARSER_CHECK=PASS"
-          uname -a
+          go install github.com/rhysd/actionlint/cmd/actionlint@latest
+          "$HOME/go/bin/actionlint" -color -verbose .github/workflows/pvc-allocatedresources-e2e.yml .github/workflows/pvc-proof-api-identity-e2e.yml

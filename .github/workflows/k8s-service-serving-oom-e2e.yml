@@ -149,9 +149,36 @@ jobs:
 
           kcm=kube-controller-manager-service-serving-oom-control-plane
           kubectl wait --for=condition=Ready pod/"$kcm" -n kube-system --timeout=300s
-          kubectl get pod -n kube-system "$kcm" -o json | jq -e '.spec.containers[0].resources.limits.memory == "256Mi"' >/dev/null
-          echo "KCM memory limit:"
-          kubectl get pod -n kube-system "$kcm" -o jsonpath='{.spec.containers[0].resources}'; echo
+
+          # Static Pods are controlled by their on-node manifest. The mirror Pod
+          # API representation may normalize/omit fields, so verify the manifest
+          # and the actual container cgroup rather than string-matching the mirror Pod.
+          docker exec "$node" grep -n -A8 -B2 'resources:' /etc/kubernetes/manifests/kube-controller-manager.yaml
+          container_id=$(kubectl get pod -n kube-system "$kcm" -o jsonpath='{.status.containerStatuses[0].containerID}' | sed 's#^[^:]*://##')
+          test -n "$container_id"
+          inspect=$(docker exec "$node" crictl inspect "$container_id")
+          pid=$(printf '%s' "$inspect" | jq -r '.info.pid // .status.pid // empty')
+          if [ -z "$pid" ]; then
+            echo "Could not obtain KCM container PID from CRI inspect" >&2
+            printf '%s\n' "$inspect" | jq '.info, .status' || true
+            exit 1
+          fi
+          cgroup=$(docker exec "$node" awk -F: '$1 == "0" {print $3}' "/proc/$pid/cgroup")
+          if [ -z "$cgroup" ]; then
+            echo "Could not resolve KCM cgroup path" >&2
+            docker exec "$node" cat "/proc/$pid/cgroup"
+            exit 1
+          fi
+          if docker exec "$node" test -f "/sys/fs/cgroup$cgroup/memory.max"; then
+            memory_limit=$(docker exec "$node" cat "/sys/fs/cgroup$cgroup/memory.max")
+          else
+            memory_limit=$(docker exec "$node" cat "/sys/fs/cgroup$cgroup/memory/memory.limit_in_bytes")
+          fi
+          echo "KCM_CONTAINER_ID=$container_id PID=$pid CGROUP=$cgroup MEMORY_LIMIT=$memory_limit"
+          if [ "$memory_limit" != "268435456" ]; then
+            echo "Expected enforced 256Mi cgroup memory.max=268435456; got $memory_limit" >&2
+            exit 1
+          fi
 
       - name: Verify standard signer RBAC and KCM baseline under memory cap
         shell: bash

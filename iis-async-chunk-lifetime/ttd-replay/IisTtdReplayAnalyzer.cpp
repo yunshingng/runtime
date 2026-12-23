@@ -759,7 +759,7 @@ int main(int argc, char** argv)
                     static_cast<LONG>(sequence),
                     destination,
                     sourceAddress,
-                    Position{accessSequence, accessStep},
+                    Position{SequenceId{accessSequence}, StepCount{accessStep}},
                     operation->completionExitPosition,
                     static_cast<uint32_t>(threadId)
                 });

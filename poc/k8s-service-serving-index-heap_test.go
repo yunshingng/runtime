@@ -130,3 +130,105 @@ func TestMissingServiceIndexHeapRetentionScaling(t *testing.T) {
 		})
 	}
 }
+
+
+// recordFirstMissingFromUserAnnotation mirrors the production ServiceNames loop:
+// SplitSeq yields a substring of the original annotation value, and the mapper
+// stores that substring as missingServices' map-key Name.
+func recordFirstMissingFromUserAnnotation(
+	mapper *KubeServiceCATemplateMapper,
+	namespace, pcrName, userAnnotation string,
+	pod *corev1.Pod,
+) error {
+	for serviceName := range strings.SplitSeq(userAnnotation, ",") {
+		event, err := mapper.checkServiceForPod(
+			context.Background(), namespace, serviceName, pcrName, pod,
+		)
+		if err != nil {
+			return err
+		}
+		if event != nil {
+			// Production MapPodCertRequestToX509Template returns immediately
+			// on the first non-nil SigningErrorEvent.
+			return nil
+		}
+	}
+	return fmt.Errorf("expected a missing Service event")
+}
+
+// TestMissingServiceIndexRetainsWholeAnnotationBackingStrings demonstrates
+// that a short service-name substring retained as a map key keeps the entire
+// userAnnotations value backing string live. The value is sized to the
+// Kubernetes 256 KiB aggregate annotation limit (including the key).
+func TestMissingServiceIndexRetainsWholeAnnotationBackingStrings(t *testing.T) {
+	const (
+		namespace        = "tenant"
+		annotationKey    = "kubernetes.io/service-names"
+		maxAnnotationB   = 256 * (1 << 10)
+		annotationValueB = maxAnnotationB - len(annotationKey)
+	)
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: namespace,
+			Name:      "large-annotation-pod",
+		},
+	}
+
+	for _, count := range []int{10, 100, 1000} {
+		t.Run(fmt.Sprintf("unique_missing_services_%d", count), func(t *testing.T) {
+			mapper := newHeapMeasurementMapper()
+			goruntime.GC()
+			debug.FreeOSMemory()
+			var before goruntime.MemStats
+			goruntime.ReadMemStats(&before)
+
+			for i := 0; i < count; i++ {
+				serviceName := fmt.Sprintf("missing-%08d", i)
+				if len(serviceName) > 63 {
+					t.Fatalf("generated Service name exceeds DNS label limit: %q", serviceName)
+				}
+				paddingLength := annotationValueB - len(serviceName) - 1
+				userAnnotation := serviceName + "," + strings.Repeat("x", paddingLength)
+				if len(annotationKey)+len(userAnnotation) != maxAnnotationB {
+					t.Fatalf("annotation size mismatch: key=%d value=%d", len(annotationKey), len(userAnnotation))
+				}
+
+				requestNamespace := strings.Clone(namespace)
+				pcrName := fmt.Sprintf("pcr-%08d", i)
+				if err := recordFirstMissingFromUserAnnotation(
+					mapper, requestNamespace, pcrName, userAnnotation, pod,
+				); err != nil {
+					t.Fatalf("map missing Service %d: %v", i, err)
+				}
+				// userAnnotation must go out of scope on the next iteration.
+				// The map key is the only intended long-lived reference to it.
+			}
+
+			goruntime.GC()
+			debug.FreeOSMemory()
+			var after goruntime.MemStats
+			goruntime.ReadMemStats(&after)
+
+			refs := 0
+			for _, pcrKeys := range mapper.missingServices {
+				refs += len(pcrKeys)
+			}
+			if refs != count || len(mapper.missingServices) != count {
+				t.Fatalf("expected %d retained references and keys, got refs=%d keys=%d", count, refs, len(mapper.missingServices))
+			}
+
+			delta := int64(after.HeapAlloc) - int64(before.HeapAlloc)
+			bytesPerRef := float64(delta) / float64(count)
+			t.Logf(
+				"HEAP_ANNOTATION_RETENTION refs=%d map_keys=%d annotation_bytes=%d retained_heap_delta=%d bytes_per_reference=%.2f",
+				refs, len(mapper.missingServices), maxAnnotationB, delta, bytesPerRef,
+			)
+			// Allow runtime/map overhead and allocator variation, but require
+			// evidence that most of each annotation backing string is retained.
+			if bytesPerRef < float64(annotationValueB)*0.90 {
+				t.Fatalf("expected near-full annotation backing retention; got %.2f bytes/ref, value size=%d", bytesPerRef, annotationValueB)
+			}
+			goruntime.KeepAlive(mapper)
+		})
+	}
+}

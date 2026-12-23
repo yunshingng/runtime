@@ -70,7 +70,7 @@ jobs:
           EOF
           docker build -t service-serving-kcm-oom-proof:v1 -f /tmp/Dockerfile.kcm /tmp
 
-      - name: Create Kubernetes v1.38 Kind cluster and cap only KCM at 256Mi
+      - name: Create Kubernetes v1.38 Kind cluster and run signer KCM in an enforced systemd cgroup
         shell: bash
         run: |
           set -euxo pipefail
@@ -102,118 +102,94 @@ jobs:
                 extraArgs:
                 - name: feature-gates
                   value: KubeServingCertificatesSigner=true
-              controllerManager:
-                extraArgs:
-                - name: feature-gates
-                  value: KubeServingCertificatesSigner=true
-                - name: service-serving-signer-cert
-                  value: /etc/kubernetes/service-serving-ca/ca.crt
-                - name: service-serving-signer-key
-                  value: /etc/kubernetes/service-serving-ca/ca.key
-                - name: service-serving-trust-bundle
-                  value: /etc/kubernetes/service-serving-ca/ca.crt
-                extraVolumes:
-                - name: service-serving-ca
-                  hostPath: /etc/kubernetes/service-serving-ca
-                  mountPath: /etc/kubernetes/service-serving-ca
-                  readOnly: true
-                  pathType: Directory
           EOF
 
           kind build node-image --type release --image kindest/node:v1.38.0 v1.38.0
           kind create cluster --name service-serving-oom --image kindest/node:v1.38.0 --config /tmp/kind-oom.yaml --wait 240s
-          kind load docker-image service-serving-kcm-oom-proof:v1 --name service-serving-oom
 
           node=service-serving-oom-control-plane
+          # Keep the stock static KCM for the PCR cleaner, but disable its
+          # ServiceServingSigner. The isolated test signer below owns that mapper.
           docker exec "$node" sh -ec '
             manifest=/etc/kubernetes/manifests/kube-controller-manager.yaml
-            sed -i "s#image: .*kube-controller-manager.*#image: service-serving-kcm-oom-proof:v1#" "$manifest"
+            sed -i "s/KubeServingCertificatesSigner=true/KubeServingCertificatesSigner=false/g" "$manifest"
           '
-          docker cp "$node":/etc/kubernetes/manifests/kube-controller-manager.yaml /tmp/kcm-oom.yaml
-          python3 -m pip install --quiet pyyaml
-          python3 - <<'PY'
-          from pathlib import Path
-          import yaml
-          p = Path("/tmp/kcm-oom.yaml")
-          doc = yaml.safe_load(p.read_text())
-          containers = doc["spec"]["containers"]
-          assert len(containers) == 1
-          c = containers[0]
-          c["resources"] = {
-              "requests": {"cpu": "200m", "memory": "96Mi"},
-              "limits": {"memory": "256Mi"},
-          }
-          p.write_text(yaml.safe_dump(doc, sort_keys=False))
-          PY
-          docker cp /tmp/kcm-oom.yaml "$node":/etc/kubernetes/manifests/kube-controller-manager.yaml
-
           kcm=kube-controller-manager-service-serving-oom-control-plane
           kubectl wait --for=condition=Ready pod/"$kcm" -n kube-system --timeout=300s
 
-          # Static Pods are controlled by their on-node manifest. The mirror Pod
-          # API representation may normalize/omit fields, so verify the manifest
-          # and the actual container cgroup rather than string-matching the mirror Pod.
-          docker exec "$node" grep -n -A8 -B2 'resources:' /etc/kubernetes/manifests/kube-controller-manager.yaml
-          container_id=$(kubectl get pod -n kube-system "$kcm" -o jsonpath='{.status.containerStatuses[0].containerID}' | sed 's#^[^:]*://##')
-          test -n "$container_id"
-          inspect=$(docker exec "$node" crictl inspect "$container_id")
-          pid=$(printf '%s' "$inspect" | jq -r '.info.pid // .status.pid // empty')
-          if [ -z "$pid" ]; then
-            echo "Could not obtain KCM container PID from CRI inspect" >&2
-            printf '%s\n' "$inspect" | jq '.info, .status' || true
-            exit 1
-          fi
-          cgroup_v2=$(docker exec "$node" awk -F: '$1 == "0" {print $3}' "/proc/$pid/cgroup")
-          if [ -n "$cgroup_v2" ] && docker exec "$node" test -f "/sys/fs/cgroup$cgroup_v2/memory.max"; then
-            cgroup="$cgroup_v2"
-            memory_limit=$(docker exec "$node" cat "/sys/fs/cgroup$cgroup/memory.max")
-          else
-            cgroup_v1=$(docker exec "$node" awk -F: '$2 ~ /(^|,)memory(,|$)/ {print $3}' "/proc/$pid/cgroup")
-            if [ -z "$cgroup_v1" ]; then
-              echo "Could not resolve KCM memory cgroup path" >&2
-              docker exec "$node" cat "/proc/$pid/cgroup"
-              exit 1
+          # Run the production KCM binary directly on the Kind node in its own
+          # systemd service. Unlike a static-Pod mirror spec, MemoryMax here is
+          # enforced by the node's cgroup manager.
+          docker cp /tmp/kube-controller-manager "$node":/usr/local/bin/kube-controller-manager-oom
+          docker exec "$node" chmod +x /usr/local/bin/kube-controller-manager-oom
+          docker exec "$node" systemd-run \
+            --unit=service-serving-signer-oom \
+            --property=MemoryAccounting=yes \
+            --property=MemoryMax=268435456 \
+            --property=MemorySwapMax=0 \
+            --property=Restart=no \
+            /usr/local/bin/kube-controller-manager-oom \
+            --kubeconfig=/etc/kubernetes/controller-manager.conf \
+            --authentication-kubeconfig=/etc/kubernetes/controller-manager.conf \
+            --authorization-kubeconfig=/etc/kubernetes/controller-manager.conf \
+            --bind-address=127.0.0.1 \
+            --secure-port=10258 \
+            --feature-gates=KubeServingCertificatesSigner=true \
+            --service-serving-signer-cert=/etc/kubernetes/service-serving-ca/ca.crt \
+            --service-serving-signer-key=/etc/kubernetes/service-serving-ca/ca.key \
+            --service-serving-trust-bundle=/etc/kubernetes/service-serving-ca/ca.crt \
+            --controllers=service-serving-signer \
+            --leader-elect=false \
+            --use-service-account-credentials=false
+
+          unit=service-serving-signer-oom.service
+          for i in $(seq 1 60); do
+            if docker exec "$node" systemctl is-active --quiet "$unit"; then
+              break
             fi
-            cgroup="$cgroup_v1"
-            memory_limit=$(docker exec "$node" cat "/sys/fs/cgroup/memory$cgroup/memory.limit_in_bytes")
-          fi
-          echo "KCM_CONTAINER_ID=$container_id PID=$pid CGROUP=$cgroup MEMORY_LIMIT=$memory_limit"
+            sleep 2
+          done
+          docker exec "$node" systemctl is-active "$unit"
+
+          cgroup=$(docker exec "$node" systemctl show -p ControlGroup --value "$unit")
+          test -n "$cgroup"
+          memory_limit=$(docker exec "$node" cat "/sys/fs/cgroup$cgroup/memory.max")
+          echo "TEST_KCM_UNIT=$unit CGROUP=$cgroup MEMORY_MAX=$memory_limit"
           if [ "$memory_limit" != "268435456" ]; then
-            echo "Expected enforced 256Mi cgroup memory.max=268435456; got $memory_limit" >&2
+            echo "systemd did not enforce 256Mi on the test KCM: $memory_limit" >&2
             exit 1
           fi
+
+          for i in $(seq 1 30); do
+            logs=$(docker exec "$node" journalctl -u "$unit" --no-pager -o cat || true)
+            if printf '%s\n' "$logs" | grep -q OOM_E2E_SNAPSHOT; then
+              break
+            fi
+            sleep 2
+          done
+          printf '%s\n' "$logs" | tail -n 40
+          printf '%s\n' "$logs" | grep -q OOM_E2E_SNAPSHOT
 
       - name: Verify standard signer RBAC and KCM baseline under memory cap
         shell: bash
         run: |
           set -euxo pipefail
-          kcm=kube-controller-manager-service-serving-oom-control-plane
-          for i in $(seq 1 90); do
-            if kubectl get clusterrole system:controller:kube-service-serving-signer >/dev/null 2>&1 && \
-               kubectl get clusterrolebinding system:controller:kube-service-serving-signer >/dev/null 2>&1; then
-              break
-            fi
-            sleep 2
-          done
+          node=service-serving-oom-control-plane
+          unit=service-serving-signer-oom.service
           kubectl auth can-i --as=system:serviceaccount:kube-system:kube-service-serving-signer list podcertificaterequests.certificates.k8s.io --all-namespaces | grep -qx yes
+          kubectl auth can-i --as=system:serviceaccount:kube-system:kube-service-serving-signer update podcertificaterequests/status --subresource=status --namespace=default | grep -qx yes
           kubectl auth can-i --as=system:serviceaccount:kube-system:kube-service-serving-signer create clustertrustbundles.certificates.k8s.io | grep -qx yes
           if kubectl get clusterrolebinding service-serving-signer-proof-admin >/dev/null 2>&1; then
             echo "unexpected cluster-admin binding exists" >&2
             exit 1
           fi
 
-          for i in $(seq 1 30); do
-            snapshot=$(kubectl logs -n kube-system "$kcm" 2>/dev/null | grep OOM_E2E_SNAPSHOT | tail -n1 || true)
-            if [ -n "$snapshot" ]; then break; fi
-            sleep 2
-          done
-          test -n "$snapshot"
-          echo "BASELINE $snapshot"
-          if [ "$(kubectl get pod -n kube-system "$kcm" -o jsonpath='{.status.containerStatuses[0].restartCount}')" != "0" ]; then
-            echo "KCM restarted before workload generation" >&2
-            exit 1
-          fi
-
+          cg=$(docker exec "$node" systemctl show -p ControlGroup --value "$unit")
+          base_snapshot=$(docker exec "$node" journalctl -u "$unit" --no-pager -o cat | grep OOM_E2E_SNAPSHOT | tail -n1)
+          base_heap=$(printf '%s\n' "$base_snapshot" | sed -nE 's/.*heapAlloc=([0-9]+).*/\1/p')
+          test -n "$base_heap"
+          echo "KCM_CGROUP=$cg BASELINE_HEAP_ALLOC=$base_heap"
+          echo "$base_snapshot"
       - name: Generate batches until stale annotation keys OOM KCM
         shell: bash
         run: |

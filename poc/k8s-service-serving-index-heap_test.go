@@ -136,24 +136,26 @@ func TestMissingServiceIndexHeapRetentionScaling(t *testing.T) {
 // SplitSeq yields a substring of the original annotation value, and the mapper
 // stores that substring as missingServices' map-key Name.
 func recordFirstMissingFromUserAnnotation(
+	t *testing.T,
 	mapper *KubeServiceCATemplateMapper,
 	namespace, pcrName, userAnnotation string,
 	pod *corev1.Pod,
 ) error {
-	for serviceName := range strings.SplitSeq(userAnnotation, ",") {
-		event, err := mapper.checkServiceForPod(
-			context.Background(), namespace, serviceName, pcrName, pod,
-		)
-		if err != nil {
-			return err
-		}
-		if event != nil {
-			// Production MapPodCertRequestToX509Template returns immediately
-			// on the first non-nil SigningErrorEvent.
-			return nil
-		}
+	t.Helper()
+	pcr := newPCRBuilder(t, namespace).WithSigner("kubernetes.io/service-serving").B()
+	pcr.Name = pcrName
+	pcr.Spec.UnverifiedUserAnnotations["kubernetes.io/service-names"] = userAnnotation
+
+	_, event, err := mapper.MapPodCertRequestToX509Template(
+		context.Background(), pcr, pod,
+	)
+	if err != nil {
+		return err
 	}
-	return fmt.Errorf("expected a missing Service event")
+	if event == nil || event.Reason != refServiceNotFoundReason {
+		return fmt.Errorf("expected %q event, got %#v", refServiceNotFoundReason, event)
+	}
+	return nil
 }
 
 // TestMissingServiceIndexRetainsWholeAnnotationBackingStrings demonstrates
@@ -196,7 +198,7 @@ func TestMissingServiceIndexRetainsWholeAnnotationBackingStrings(t *testing.T) {
 				requestNamespace := strings.Clone(namespace)
 				pcrName := fmt.Sprintf("pcr-%08d", i)
 				if err := recordFirstMissingFromUserAnnotation(
-					mapper, requestNamespace, pcrName, userAnnotation, pod,
+					t, mapper, requestNamespace, pcrName, userAnnotation, pod,
 				); err != nil {
 					t.Fatalf("map missing Service %d: %v", i, err)
 				}

@@ -120,10 +120,6 @@ $stackReplacement = @'
                         DiagnosticDescriptorSnapshot = new ReadOnlySpan<byte>((void*)chunks, descriptorByteCount).ToArray();
                     }
                 }
-                else if (DiagnosticPBufferAddress != 0)
-                {
-                    IisManagedTtdMarkers.ReleaseUniquePBuffer(DiagnosticSequence, "synchronous-completion");
-                }
             }
 '@
 $stackReplacement = & $normalize $stackReplacement
@@ -515,6 +511,8 @@ internal static class IisManagedTtdMarkers
     private static GCHandle ControlledPBufferPin;
     internal static nint ControlledPBufferAddress;
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<int, StackPoisonRequest> PendingPoisonRequests = new();
+    // Keep every sequence buffer pinned until w3wp exits. Releasing at completion
+    // allowed the GC to recycle a later sequence's address, weakening trace-wide identity.
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<int, GCHandle> UniquePBufferPins = new();
 
 #pragma warning disable CA2255 // Test-only module initializer for diagnostic marker initialization.
@@ -541,9 +539,10 @@ internal static class IisManagedTtdMarkers
             throw new ArgumentOutOfRangeException(nameof(sequence));
         }
 
-        // Pin a sequence-specific payload before WriteEntityChunks. The expired
-        // stack descriptor can then be rewritten inline after InvokeOperation
-        // returns without allocating or calling a helper first.
+        // Pin a sequence-specific payload before WriteEntityChunks. Never unpin it
+        // during the run: trace-wide pointer identity must survive callback completion
+        // and later allocations. The expired stack descriptor can then be rewritten
+        // inline after InvokeOperation returns without allocating or calling a helper first.
         var payload = new byte[ControlledPBufferLength];
         Array.Fill(payload, (byte)'Z');
         var pin = GCHandle.Alloc(payload, GCHandleType.Pinned);
@@ -556,16 +555,6 @@ internal static class IisManagedTtdMarkers
         var address = pin.AddrOfPinnedObject();
         Log($"IIS-UNIQUE-PBUFFER sequence={sequence} address={Hex(address)} bytes={ControlledPBufferLength}");
         return address;
-    }
-
-    internal static void ReleaseUniquePBuffer(int sequence, string reason)
-    {
-        if (UniquePBufferPins.TryRemove(sequence, out var pin))
-        {
-            var address = pin.AddrOfPinnedObject();
-            pin.Free();
-            Log($"IIS-UNIQUE-PBUFFER-RELEASED sequence={sequence} address={Hex(address)} reason={reason}");
-        }
     }
 
     private sealed class StackPoisonRequest
@@ -998,7 +987,6 @@ internal static class IisManagedTtdMarkers
         if (sequence > 0 && sequence <= MaxOperations)
         {
             Store(CompletionExitPin, sequence);
-            ReleaseUniquePBuffer(sequence, "completion-exit");
             PendingPoisonRequests.TryRemove(sequence, out _);
             ReleaseGuardPage(sequence, "completion-exit");
         }

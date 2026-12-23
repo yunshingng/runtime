@@ -1,0 +1,236 @@
+name: Kubernetes ServiceServingSigner recurring stale-index E2E (standard RBAC)
+
+on:
+  push:
+    branches:
+      - proof/k8s-service-serving-index-leak-e2e
+    paths:
+      - .github/workflows/k8s-service-serving-recurring-leak.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  recurring-leak:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - name: Checkout Kubernetes v1.38.0
+        uses: actions/checkout@v4
+        with:
+          repository: kubernetes/kubernetes
+          ref: v1.38.0
+          path: kubernetes
+          fetch-depth: 1
+
+      - name: Set up Kubernetes Go toolchain
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: kubernetes/go.mod
+          cache: true
+          cache-dependency-path: kubernetes/go.sum
+
+      - name: Instrument production mapper for append and index snapshots
+        working-directory: kubernetes
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("pkg/controller/certificates/podcertssigner/podcertssigner.go")
+          s = p.read_text()
+          append_line = 'm.missingServices[key] = append(m.missingServices[key], types.NamespacedName{Namespace: namespace, Name: pcrName})'
+          assert s.count(append_line) == 1
+          s = s.replace(
+              append_line,
+              append_line + '\n\t\t\tklog.InfoS("RECURRING_E2E_APPEND", "service", key.String(), "pcr", pcrName, "references", len(m.missingServices[key]))',
+              1,
+          )
+          hook_end = '\t})\n}\n\nfunc (m *KubeServiceCATemplateMapper) enqueueForService'
+          assert s.count(hook_end) == 1
+          snapshot = '''\t})\n\n\t// Test-only index observation.\n\tgo func() {\n\t\tticker := time.NewTicker(5 * time.Second)\n\t\tdefer ticker.Stop()\n\t\tfor range ticker.C {\n\t\t\tm.missingServicesLock.RLock()\n\t\t\tkeys := len(m.missingServices)\n\t\t\trefs := 0\n\t\t\tfor _, names := range m.missingServices { refs += len(names) }\n\t\t\tm.missingServicesLock.RUnlock()\n\t\t\tklog.InfoS("RECURRING_E2E_SNAPSHOT", "keys", keys, "references", refs)\n\t\t}\n\t}()\n}\n\nfunc (m *KubeServiceCATemplateMapper) enqueueForService'''
+          s = s.replace(hook_end, snapshot, 1)
+          p.write_text(s)
+          PY
+          gofmt -w pkg/controller/certificates/podcertssigner/podcertssigner.go
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /tmp/kube-controller-manager ./cmd/kube-controller-manager
+
+      - name: Build instrumented controller-manager image
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cat > /tmp/Dockerfile.kcm <<'EOF'
+          FROM registry.k8s.io/kube-controller-manager:v1.38.0
+          COPY kube-controller-manager /usr/local/bin/kube-controller-manager
+          EOF
+          cp /tmp/kube-controller-manager /tmp/kube-controller-manager
+          docker build -t service-serving-kcm-recurring:v1 -f /tmp/Dockerfile.kcm /tmp
+
+      - name: Create Kubernetes v1.38 cluster with the signer enabled on API server and controller-manager
+        shell: bash
+        run: |
+          set -euxo pipefail
+          sudo curl -fsSL https://kind.sigs.k8s.io/dl/v0.33.0/kind-linux-amd64 -o /usr/local/bin/kind
+          sudo chmod +x /usr/local/bin/kind
+          sudo curl -fsSL https://dl.k8s.io/release/v1.38.0/bin/linux/amd64/kubectl -o /usr/local/bin/kubectl
+          sudo chmod +x /usr/local/bin/kubectl
+          mkdir -p /tmp/service-serving-ca
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
+            -subj "/CN=service-serving-recurring-e2e" \
+            -keyout /tmp/service-serving-ca/ca.key \
+            -out /tmp/service-serving-ca/ca.crt
+          cat > /tmp/kind-recurring.yaml <<'EOF'
+          kind: Cluster
+          apiVersion: kind.x-k8s.io/v1alpha4
+          nodes:
+          - role: control-plane
+            image: kindest/node:v1.38.0
+            extraMounts:
+            - hostPath: /tmp/service-serving-ca
+              containerPath: /etc/kubernetes/service-serving-ca
+              readOnly: true
+            kubeadmConfigPatches:
+            - |
+              kind: ClusterConfiguration
+              apiVersion: kubeadm.k8s.io/v1beta4
+              apiServer:
+                extraArgs:
+                - name: feature-gates
+                  value: KubeServingCertificatesSigner=true
+              controllerManager:
+                extraArgs:
+                - name: feature-gates
+                  value: KubeServingCertificatesSigner=true
+                - name: service-serving-signer-cert
+                  value: /etc/kubernetes/service-serving-ca/ca.crt
+                - name: service-serving-signer-key
+                  value: /etc/kubernetes/service-serving-ca/ca.key
+                - name: service-serving-trust-bundle
+                  value: /etc/kubernetes/service-serving-ca/ca.crt
+                extraVolumes:
+                - name: service-serving-ca
+                  hostPath: /etc/kubernetes/service-serving-ca
+                  mountPath: /etc/kubernetes/service-serving-ca
+                  readOnly: true
+                  pathType: Directory
+          EOF
+          kind build node-image --type release --image kindest/node:v1.38.0 v1.38.0
+          kind create cluster --name service-serving-recurring --image kindest/node:v1.38.0 --config /tmp/kind-recurring.yaml --wait 240s
+          kind load docker-image service-serving-kcm-recurring:v1 --name service-serving-recurring
+          docker exec service-serving-recurring-control-plane sh -ec '
+            manifest=/etc/kubernetes/manifests/kube-controller-manager.yaml
+            sed -i "s#image: .*kube-controller-manager.*#image: service-serving-kcm-recurring:v1#" "$manifest"
+          '
+          kubectl wait --for=condition=Ready pod/kube-controller-manager-service-serving-recurring-control-plane -n kube-system --timeout=240s
+
+      - name: Verify upstream bootstrap RBAC without cluster-admin
+        shell: bash
+        run: |
+          set -euxo pipefail
+          for i in $(seq 1 90); do
+            if kubectl get clusterrole system:controller:kube-service-serving-signer >/dev/null 2>&1 && \
+               kubectl get clusterrolebinding system:controller:kube-service-serving-signer >/dev/null 2>&1; then
+              break
+            fi
+            sleep 2
+          done
+          kubectl get clusterrole system:controller:kube-service-serving-signer -o yaml
+          kubectl get clusterrolebinding system:controller:kube-service-serving-signer -o yaml
+          kubectl auth can-i --as=system:serviceaccount:kube-system:kube-service-serving-signer list podcertificaterequests.certificates.k8s.io --all-namespaces | grep -qx yes
+          kubectl auth can-i --as=system:serviceaccount:kube-system:kube-service-serving-signer update podcertificaterequests/status --subresource=status --namespace=default | grep -qx yes
+          kubectl auth can-i --as=system:serviceaccount:kube-system:kube-service-serving-signer create clustertrustbundles.certificates.k8s.io | grep -qx yes
+          if kubectl get clusterrolebinding service-serving-signer-proof-admin >/dev/null 2>&1; then
+            echo "unexpected test-only cluster-admin binding exists" >&2
+            exit 1
+          fi
+
+      - name: Keep one Pod alive and prove kubelet recreates its deleted pending PCR
+        shell: bash
+        run: |
+          set -euo pipefail
+          ns=tenant
+          pod=long-lived-missing-service
+          node=service-serving-recurring-control-plane
+          kcm=kube-controller-manager-service-serving-recurring-control-plane
+          kubectl create namespace "$ns"
+          cat > /tmp/long-lived-pod.yaml <<'EOF'
+          apiVersion: v1
+          kind: Pod
+          metadata:
+            name: long-lived-missing-service
+            namespace: tenant
+          spec:
+            nodeName: service-serving-recurring-control-plane
+            restartPolicy: Never
+            containers:
+            - name: hold
+              image: registry.k8s.io/pause:3.10
+              volumeMounts:
+              - name: certs
+                mountPath: /run/certs
+                readOnly: true
+            volumes:
+            - name: certs
+              projected:
+                sources:
+                - podCertificate:
+                    signerName: kubernetes.io/service-serving
+                    keyType: ECDSAP256
+                    credentialBundlePath: credential.pem
+                    userAnnotations:
+                      kubernetes.io/service-names: never-created-service
+          EOF
+          kubectl apply -f /tmp/long-lived-pod.yaml
+
+          first=""
+          for i in $(seq 1 180); do
+            first=$(kubectl get podcertificaterequests -n "$ns" -o json | jq -r --arg pod "$pod" '.items[] | select(.spec.podName == $pod) | .metadata.name' | head -n1)
+            if [ -n "$first" ]; then break; fi
+            sleep 2
+          done
+          test -n "$first"
+          echo "FIRST_PCR=$first"
+          for i in $(seq 1 60); do
+            count=$(kubectl logs -n kube-system "$kcm" 2>/dev/null | grep -c 'RECURRING_E2E_APPEND' || true)
+            if [ "$count" -ge 1 ]; then break; fi
+            sleep 2
+          done
+          test "$count" -ge 1
+
+          echo "Holding the same Pod for up to 28 minutes so the 15-minute PCR cleaner runs."
+          second=""
+          for i in $(seq 1 112); do
+            second=$(kubectl get podcertificaterequests -n "$ns" -o json | jq -r --arg pod "$pod" '.items[] | select(.spec.podName == $pod) | .metadata.name' | head -n1)
+            count=$(kubectl logs -n kube-system "$kcm" 2>/dev/null | grep -c 'RECURRING_E2E_APPEND' || true)
+            echo "POLL=$i current_pcr=${second:-none} append_count=$count"
+            if [ "$count" -ge 2 ] && [ -n "$second" ] && [ "$second" != "$first" ]; then
+              break
+            fi
+            sleep 15
+          done
+
+          kubectl get pod -n "$ns" "$pod" -o wide
+          test "$(kubectl get pod -n "$ns" "$pod" -o jsonpath='{.metadata.uid}')" != ""
+          test "$(kubectl get service -n "$ns" never-created-service --ignore-not-found)" = ""
+          if [ -z "$second" ] || [ "$second" = "$first" ] || [ "$count" -lt 2 ]; then
+            echo "Kubelet did not recreate a second PCR for the still-existing Pod" >&2
+            kubectl get podcertificaterequests -n "$ns" -o yaml
+            kubectl get events -n "$ns" --sort-by=.lastTimestamp
+            kubectl logs -n kube-system "$kcm" --tail=500
+            exit 1
+          fi
+
+          logs=/tmp/kcm-recurring.log
+          kubectl logs -n kube-system "$kcm" > "$logs"
+          echo "FIRST_PCR=$first"
+          echo "SECOND_PCR=$second"
+          echo "APPEND_COUNT=$(grep -c 'RECURRING_E2E_APPEND' "$logs")"
+          grep 'RECURRING_E2E_APPEND' "$logs" | tail -10
+          grep 'RECURRING_E2E_SNAPSHOT' "$logs" | tail -5
+          echo "FINAL_POD_UID=$(kubectl get pod -n "$ns" "$pod" -o jsonpath='{.metadata.uid}')"
+          echo "FINAL_PCRS=$(kubectl get podcertificaterequests -n "$ns" -o json | jq -r --arg pod "$pod" '[.items[] | select(.spec.podName == $pod) | .metadata.name] | join(",")')"
+
+      - name: Cleanup Kind cluster
+        if: always()
+        run: kind delete cluster --name service-serving-recurring || true

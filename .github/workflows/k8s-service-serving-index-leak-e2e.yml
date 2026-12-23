@@ -296,6 +296,21 @@ jobs:
           node=service-serving-proof-control-plane
           expected=12
 
+          # This local Kind harness does not install feature-specific RBAC
+          # for the alpha ServiceServingSigner. Grant the signer SA cluster-admin
+          # in this disposable cluster so the controller can watch PCRs, publish
+          # its trust bundle, and update request status. This is test-only.
+          kubectl create clusterrolebinding service-serving-signer-proof-admin \
+            --clusterrole=cluster-admin \
+            --serviceaccount=kube-system:kube-service-serving-signer
+
+          kubectl auth can-i --as=system:serviceaccount:kube-system:kube-service-serving-signer \
+            list podcertificaterequests.certificates.k8s.io --all-namespaces | grep -qx yes
+          kubectl auth can-i --as=system:serviceaccount:kube-system:kube-service-serving-signer \
+            create clustertrustbundles.certificates.k8s.io | grep -qx yes
+
+          # Give the signer informer time to recover from its initial forbidden List.
+          sleep 5
           kubectl create namespace "$namespace"
 
           for i in $(seq 1 "$expected"); do

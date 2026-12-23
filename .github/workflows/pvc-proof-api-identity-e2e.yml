@@ -347,38 +347,82 @@ jobs:
           sed -i "s/WORKER_NODE_PLACEHOLDER/$WORKER_NODE/g" relation-pod.yaml
           kubectl apply -f relation-pod.yaml
 
+          echo "=== Prepare direct PATCH client with Node impersonation ==="
+          kubectl config view --raw --minify -o json > /tmp/pvc-e2e-kubeconfig.json
+          python3 - <<'PY'
+          import base64, json
+          cfg = json.load(open("/tmp/pvc-e2e-kubeconfig.json", encoding="utf-8"))
+          user = cfg["users"][0]["user"]
+          cluster = cfg["clusters"][0]["cluster"]
+          for key, path in (
+              ("client-certificate-data", "/tmp/pvc-e2e-admin.crt"),
+              ("client-key-data", "/tmp/pvc-e2e-admin.key"),
+          ):
+              if key not in user:
+                  raise SystemExit(f"missing kubeconfig credential: {key}")
+              with open(path, "wb") as f:
+                  f.write(base64.b64decode(user[key]))
+          ca_key = "certificate-authority-data"
+          if ca_key not in cluster:
+              raise SystemExit(f"missing kubeconfig trust anchor: {ca_key}")
+          with open("/tmp/pvc-e2e-ca.crt", "wb") as f:
+              f.write(base64.b64decode(cluster[ca_key]))
+          PY
+          chmod 0600 /tmp/pvc-e2e-admin.crt /tmp/pvc-e2e-admin.key /tmp/pvc-e2e-ca.crt
+          API_SERVER="$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')"
+
+          node_status_patch() {
+            local claim="$1"
+            local payload="$2"
+            local output="$3"
+            curl --silent --show-error --output "$output" --write-out "%{http_code}" \
+              --cacert /tmp/pvc-e2e-ca.crt \
+              --cert /tmp/pvc-e2e-admin.crt \
+              --key /tmp/pvc-e2e-admin.key \
+              -X PATCH \
+              -H "Impersonate-User: system:node:${WORKER_NODE}" \
+              -H "Impersonate-Group: system:nodes" \
+              -H "Content-Type: application/merge-patch+json" \
+              --data-binary "$payload" \
+              "${API_SERVER}/api/v1/namespaces/pvc-attack/persistentvolumeclaims/${claim}/status"
+          }
+
           echo "=== Node identity positive authorization control ==="
-          patch_rc=1
+          related_payload='{"status":{"capacity":{"storage":"1Gi"},"allocatedResources":{"storage":"100Gi"},"allocatedResourceStatuses":{"storage":"NodeResizeInfeasible"}}}'
+          related_status=""
           for i in $(seq 1 30); do
-            set +e
-            kubectl --as="system:node:${WORKER_NODE}" --as-group=system:nodes patch pvc victim -n pvc-attack --subresource=status --type=merge --patch '{"status":{"capacity":{"storage":"1Gi"},"allocatedResources":{"storage":"100Gi"},"allocatedResourceStatuses":{"storage":"NodeResizeInfeasible"}}}' >/tmp/related-pvc.log 2>&1
-            patch_rc=$?
-            set -e
-            if [[ "$patch_rc" -eq 0 ]]; then
+            related_status="$(node_status_patch victim "$related_payload" /tmp/related-pvc-response.json)"
+            echo "related_status_patch[$i]=HTTP_$related_status"
+            if [[ "$related_status" == "200" ]]; then
               break
             fi
-            cat /tmp/related-pvc.log
-            if ! grep -qiE 'forbidden|403' /tmp/related-pvc.log; then
-              echo "FAIL: related PVC status patch failed for a non-authorization reason"
-              exit "$patch_rc"
+            cat /tmp/related-pvc-response.json
+            if [[ "$related_status" != "403" ]]; then
+              echo "FAIL: related PVC status PATCH failed with HTTP $related_status"
+              exit 1
             fi
             sleep 2
           done
-          cat /tmp/related-pvc.log
-          if [[ "$patch_rc" -ne 0 ]]; then
-            echo "FAIL: Node identity could not patch the PVC related to its Pod"
+          if [[ "$related_status" != "200" ]]; then
+            echo "FAIL: Node identity could not PATCH the PVC related to its Pod"
             exit 1
           fi
           echo "NODE_IDENTITY_POSITIVE_PATCH=HTTP_200"
+          python3 - <<'PY'
+          import json
+          obj = json.load(open("/tmp/related-pvc-response.json", encoding="utf-8"))
+          status = obj.get("status", {})
+          print("PATCHED_PVC_ALLOCATED_RESOURCES=" + json.dumps(status.get("allocatedResources", {}), sort_keys=True))
+          print("PATCHED_PVC_ALLOCATED_RESOURCE_STATUSES=" + json.dumps(status.get("allocatedResourceStatuses", {}), sort_keys=True))
+          PY
 
           echo "=== Unrelated PVC must be forbidden ==="
-          set +e
-          kubectl --as="system:node:${WORKER_NODE}" --as-group=system:nodes patch pvc unrelated -n pvc-attack --subresource=status --type=merge --patch '{"status":{"allocatedResources":{"storage":"100Gi"},"allocatedResourceStatuses":{"storage":"NodeResizeInfeasible"}}}' >/tmp/unrelated-pvc.log 2>&1
-          unrelated_rc=$?
-          set -e
-          cat /tmp/unrelated-pvc.log
-          if [[ "$unrelated_rc" -eq 0 ]] || ! grep -qiE 'forbidden|403' /tmp/unrelated-pvc.log; then
-            echo "FAIL: unrelated PVC status was not forbidden"
+          unrelated_payload='{"status":{"allocatedResources":{"storage":"100Gi"},"allocatedResourceStatuses":{"storage":"NodeResizeInfeasible"}}}'
+          unrelated_status="$(node_status_patch unrelated "$unrelated_payload" /tmp/unrelated-pvc-response.json)"
+          echo "unrelated_status_patch=HTTP_$unrelated_status"
+          cat /tmp/unrelated-pvc-response.json
+          if [[ "$unrelated_status" != "403" ]]; then
+            echo "FAIL: unrelated PVC status PATCH should be forbidden, got HTTP $unrelated_status"
             exit 1
           fi
           echo "NODE_IDENTITY_NEGATIVE_CONTROL=HTTP_403"

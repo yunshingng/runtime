@@ -626,7 +626,7 @@ try {
         # Redirect stack descriptor pBuffer fields immediately after the native API
         # reports pending. TTD captures this request so replay can tell whether the
         # native IIS consumer later dereferences the replacement Z-filled buffer.
-        $pBufferSubstitutionMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\\enable-same-thread-pbuffer-substitution'
+        $pBufferSubstitutionMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-same-thread-pbuffer-substitution'
         try {
             'Substitute each expired stack HTTP_DATA_CHUNK pBuffer with a pinned Z-filled test buffer.' | Set-Content -Encoding UTF8 $pBufferSubstitutionMarkerPath
             $stage = 'ttd-same-thread-post-return-pbuffer-substitution'

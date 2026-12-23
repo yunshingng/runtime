@@ -1,0 +1,19 @@
+name: PVC proof workflow parser check
+
+on:
+  push:
+    branches:
+      - pvc-proof-public-e2e-20261223
+
+permissions:
+  contents: read
+
+jobs:
+  parser-check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Confirm workflow parsing and hosted runner
+        run: |
+          set -euxo pipefail
+          echo "PARSER_CHECK=PASS"
+          uname -a

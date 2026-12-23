@@ -163,16 +163,19 @@ jobs:
             printf '%s\n' "$inspect" | jq '.info, .status' || true
             exit 1
           fi
-          cgroup=$(docker exec "$node" awk -F: '$1 == "0" {print $3}' "/proc/$pid/cgroup")
-          if [ -z "$cgroup" ]; then
-            echo "Could not resolve KCM cgroup path" >&2
-            docker exec "$node" cat "/proc/$pid/cgroup"
-            exit 1
-          fi
-          if docker exec "$node" test -f "/sys/fs/cgroup$cgroup/memory.max"; then
+          cgroup_v2=$(docker exec "$node" awk -F: '$1 == "0" {print $3}' "/proc/$pid/cgroup")
+          if [ -n "$cgroup_v2" ] && docker exec "$node" test -f "/sys/fs/cgroup$cgroup_v2/memory.max"; then
+            cgroup="$cgroup_v2"
             memory_limit=$(docker exec "$node" cat "/sys/fs/cgroup$cgroup/memory.max")
           else
-            memory_limit=$(docker exec "$node" cat "/sys/fs/cgroup$cgroup/memory/memory.limit_in_bytes")
+            cgroup_v1=$(docker exec "$node" awk -F: '$2 ~ /(^|,)memory(,|$)/ {print $3}' "/proc/$pid/cgroup")
+            if [ -z "$cgroup_v1" ]; then
+              echo "Could not resolve KCM memory cgroup path" >&2
+              docker exec "$node" cat "/proc/$pid/cgroup"
+              exit 1
+            fi
+            cgroup="$cgroup_v1"
+            memory_limit=$(docker exec "$node" cat "/sys/fs/cgroup/memory$cgroup/memory.limit_in_bytes")
           fi
           echo "KCM_CONTAINER_ID=$container_id PID=$pid CGROUP=$cgroup MEMORY_LIMIT=$memory_limit"
           if [ "$memory_limit" != "268435456" ]; then

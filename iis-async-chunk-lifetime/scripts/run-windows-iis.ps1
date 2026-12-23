@@ -565,8 +565,13 @@ try {
             }
             $wsOutput = if (Test-Path -LiteralPath $wsOut) { Get-Content -Raw $wsOut } else { '' }
             $wsError = if (Test-Path -LiteralPath $wsErr) { Get-Content -Raw $wsErr } else { '' }
-            if ($wsProcess.ExitCode -ne 0 -or $wsOutput -notmatch '(?m)^RESULT=PASS\b') {
-                throw "$Name WebSocket integrity failed: exitCode=$($wsProcess.ExitCode) stdout=$wsOutput stderr=$wsError"
+            $wsProcess.Refresh()
+            $wsExitCode = $null
+            try {
+                if ($wsProcess.HasExited) { $wsExitCode = $wsProcess.ExitCode }
+            } catch { }
+            if ($null -eq $wsExitCode -or $wsExitCode -ne 0 -or $wsOutput -notmatch '(?m)^RESULT=PASS\b') {
+                throw "$Name WebSocket integrity failed: exitCode=$wsExitCode stdout=$wsOutput stderr=$wsError"
             }
             Say "$Name WebSocket integrity PASS: $wsOutput"
         }

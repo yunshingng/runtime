@@ -1,0 +1,72 @@
+name: Private E2E on public hosted runner
+
+on:
+  push:
+    branches:
+      - pvc-proof-runner-check-20261223
+    paths:
+      - ".github/workflows/pvc-proof-private-runner.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pvc-proof-private-e2e
+  cancel-in-progress: false
+
+jobs:
+  private-e2e:
+    name: Execute private test bundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: pvc-proof-e2e
+    env:
+      HAS_PRIVATE_TOKEN: ${{ secrets.PVC_E2E_PRIVATE_TOKEN != '' }}
+
+    steps:
+      - name: Explain missing private token
+        if: env.HAS_PRIVATE_TOKEN != 'true'
+        shell: bash
+        run: |
+          echo "No private test source was checked out."
+          echo "Configure environment secret PVC_E2E_PRIVATE_TOKEN, then trigger this workflow again."
+
+      - name: Checkout private test source
+        if: env.HAS_PRIVATE_TOKEN == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: yunshingng/wpf-xaml-e2e-lab
+          ref: pvc-allocatedresources-e2e-20261223
+          token: ${{ secrets.PVC_E2E_PRIVATE_TOKEN }}
+          path: private-e2e
+          persist-credentials: true
+          fetch-depth: 1
+
+      - name: Install pinned cluster tools
+        if: env.HAS_PRIVATE_TOKEN == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSLo "$RUNNER_TEMP/kind" https://kind.sigs.k8s.io/dl/v0.29.0/kind-linux-amd64
+          chmod +x "$RUNNER_TEMP/kind"
+          sudo install "$RUNNER_TEMP/kind" /usr/local/bin/kind
+          curl -fsSLo "$RUNNER_TEMP/kubectl" https://dl.k8s.io/release/v1.34.0/bin/linux/amd64/kubectl
+          chmod +x "$RUNNER_TEMP/kubectl"
+          sudo install "$RUNNER_TEMP/kubectl" /usr/local/bin/kubectl
+          python3 -m venv "$RUNNER_TEMP/pvc-e2e-venv"
+          "$RUNNER_TEMP/pvc-e2e-venv/bin/pip" install --quiet pyyaml
+
+      - name: Run private E2E and store evidence privately
+        if: env.HAS_PRIVATE_TOKEN == 'true'
+        shell: bash
+        run: |
+          set +e
+          "$RUNNER_TEMP/pvc-e2e-venv/bin/python" private-e2e/ci/pvc-allocatedresources-private-runner.py >/tmp/private-e2e-handoff.log 2>&1
+          rc=$?
+          set -e
+          if [[ "$rc" -ne 0 ]]; then
+            echo "Private evidence delivery failed; detailed diagnostics were not emitted to this public run."
+            exit 1
+          fi
+          echo "Private test execution finished; its result and detailed diagnostics were committed to the private repository."

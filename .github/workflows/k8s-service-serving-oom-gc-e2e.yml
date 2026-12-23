@@ -240,7 +240,7 @@ jobs:
           ns=tenant
           node=service-serving-oom-control-plane
           kcm=kube-controller-manager-service-serving-oom-control-plane
-          batch_size=25
+          batch_size=5
           max_total=1200
           annotation_key="kubernetes.io/service-names"
 

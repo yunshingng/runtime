@@ -1,0 +1,357 @@
+name: Kubernetes ServiceServingSigner real-cluster large-annotation retention E2E
+
+on:
+  push:
+    branches:
+      - proof/k8s-service-serving-index-leak-e2e
+    paths:
+      - .github/workflows/k8s-service-serving-large-annotation-e2e.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  large-annotation-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - name: Checkout Kubernetes v1.38.0
+        uses: actions/checkout@v4
+        with:
+          repository: kubernetes/kubernetes
+          ref: v1.38.0
+          path: kubernetes
+          fetch-depth: 1
+
+      - name: Set up Kubernetes Go toolchain
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: kubernetes/go.mod
+          cache: true
+          cache-dependency-path: kubernetes/go.sum
+
+      - name: Instrument production mapper with heap and index observations
+        working-directory: kubernetes
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("pkg/controller/certificates/podcertssigner/podcertssigner.go")
+          s = p.read_text()
+
+          import_anchor = '\t"math/big"\n'
+          assert s.count(import_anchor) == 1
+          s = s.replace(import_anchor, import_anchor + '\tdebug "runtime/debug"\n\truntime "runtime"\n', 1)
+
+          map_anchor = 'if serviceNames := pcr.Spec.UnverifiedUserAnnotations[internalcerts.ServiceNamesKey]; len(serviceNames) > 0 {'
+          assert s.count(map_anchor) == 1
+          s = s.replace(
+              map_anchor,
+              map_anchor + '\n\t\tklog.InfoS("LARGE_ANNOTATION_INPUT", "pcr", pcr.Name, "serviceNamesBytes", len(serviceNames))',
+              1,
+          )
+
+          append_line = 'm.missingServices[key] = append(m.missingServices[key], types.NamespacedName{Namespace: namespace, Name: pcrName})'
+          assert s.count(append_line) == 1
+          s = s.replace(
+              append_line,
+              append_line + '\n\t\t\tklog.InfoS("LARGE_ANNOTATION_APPEND", "service", key.String(), "pcr", pcrName, "references", len(m.missingServices[key]))',
+              1,
+          )
+
+          hook_end = '\t})\n}\n\nfunc (m *KubeServiceCATemplateMapper) enqueueForService'
+          assert s.count(hook_end) == 1
+          snapshot = '''\t})\n\n\t// Test-only heap/index snapshots.\n\tgo func() {\n\t\tticker := time.NewTicker(5 * time.Second)\n\t\tdefer ticker.Stop()\n\t\tfor range ticker.C {\n\t\t\tm.missingServicesLock.RLock()\n\t\t\tkeys := len(m.missingServices)\n\t\t\trefs := 0\n\t\t\tfor _, names := range m.missingServices { refs += len(names) }\n\t\t\tm.missingServicesLock.RUnlock()\n\t\t\truntime.GC()\n\t\t\tdebug.FreeOSMemory()\n\t\t\tvar mem runtime.MemStats\n\t\t\truntime.ReadMemStats(&mem)\n\t\t\tklog.InfoS("LARGE_ANNOTATION_SNAPSHOT", "keys", keys, "references", refs, "heapAlloc", mem.HeapAlloc, "heapInuse", mem.HeapInuse, "heapSys", mem.HeapSys)\n\t\t}\n\t}()\n}\n\nfunc (m *KubeServiceCATemplateMapper) enqueueForService'''
+          s = s.replace(hook_end, snapshot, 1)
+          p.write_text(s)
+          PY
+          gofmt -w pkg/controller/certificates/podcertssigner/podcertssigner.go
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /tmp/kube-controller-manager ./cmd/kube-controller-manager
+
+      - name: Build instrumented kube-controller-manager image
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cat > /tmp/Dockerfile.kcm <<'EOF'
+          FROM registry.k8s.io/kube-controller-manager:v1.38.0
+          COPY kube-controller-manager /usr/local/bin/kube-controller-manager
+          EOF
+          docker build -t service-serving-kcm-large-annotation:v1 -f /tmp/Dockerfile.kcm /tmp
+
+      - name: Create Kubernetes v1.38 Kind cluster with official signer RBAC
+        shell: bash
+        run: |
+          set -euxo pipefail
+          sudo curl -fsSL https://kind.sigs.k8s.io/dl/v0.33.0/kind-linux-amd64 -o /usr/local/bin/kind
+          sudo chmod +x /usr/local/bin/kind
+          sudo curl -fsSL https://dl.k8s.io/release/v1.38.0/bin/linux/amd64/kubectl -o /usr/local/bin/kubectl
+          sudo chmod +x /usr/local/bin/kubectl
+
+          mkdir -p /tmp/service-serving-ca
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
+            -subj "/CN=service-serving-large-annotation-e2e" \
+            -keyout /tmp/service-serving-ca/ca.key \
+            -out /tmp/service-serving-ca/ca.crt
+
+          cat > /tmp/kind-large-annotation.yaml <<'EOF'
+          kind: Cluster
+          apiVersion: kind.x-k8s.io/v1alpha4
+          nodes:
+          - role: control-plane
+            image: kindest/node:v1.38.0
+            extraMounts:
+            - hostPath: /tmp/service-serving-ca
+              containerPath: /etc/kubernetes/service-serving-ca
+              readOnly: true
+            kubeadmConfigPatches:
+            - |
+              kind: ClusterConfiguration
+              apiServer:
+                extraArgs:
+                - name: feature-gates
+                  value: KubeServingCertificatesSigner=true
+              controllerManager:
+                extraArgs:
+                - name: feature-gates
+                  value: KubeServingCertificatesSigner=true
+                - name: service-serving-signer-cert
+                  value: /etc/kubernetes/service-serving-ca/ca.crt
+                - name: service-serving-signer-key
+                  value: /etc/kubernetes/service-serving-ca/ca.key
+                - name: service-serving-trust-bundle
+                  value: /etc/kubernetes/service-serving-ca/ca.crt
+                extraVolumes:
+                - name: service-serving-ca
+                  hostPath: /etc/kubernetes/service-serving-ca
+                  mountPath: /etc/kubernetes/service-serving-ca
+                  readOnly: true
+                  pathType: Directory
+          EOF
+
+          kind build node-image --type release --image kindest/node:v1.38.0 v1.38.0
+          kind create cluster --name service-serving-large-annotation --image kindest/node:v1.38.0 --config /tmp/kind-large-annotation.yaml --wait 240s
+          kind load docker-image service-serving-kcm-large-annotation:v1 --name service-serving-large-annotation
+          docker exec service-serving-large-annotation-control-plane sh -ec '
+            manifest=/etc/kubernetes/manifests/kube-controller-manager.yaml
+            sed -i "s#image: .*kube-controller-manager.*#image: service-serving-kcm-large-annotation:v1#" "$manifest"
+          '
+          kubectl wait --for=condition=Ready pod/kube-controller-manager-service-serving-large-annotation-control-plane -n kube-system --timeout=240s
+
+      - name: Verify standard signer RBAC and capture baseline heap
+        shell: bash
+        run: |
+          set -euxo pipefail
+          for i in $(seq 1 90); do
+            if kubectl get clusterrole system:controller:kube-service-serving-signer >/dev/null 2>&1 && \
+               kubectl get clusterrolebinding system:controller:kube-service-serving-signer >/dev/null 2>&1; then
+              break
+            fi
+            sleep 2
+          done
+          kubectl get clusterrole system:controller:kube-service-serving-signer -o name
+          kubectl get clusterrolebinding system:controller:kube-service-serving-signer -o name
+          kubectl auth can-i --as=system:serviceaccount:kube-system:kube-service-serving-signer list podcertificaterequests.certificates.k8s.io --all-namespaces | grep -qx yes
+          kubectl auth can-i --as=system:serviceaccount:kube-system:kube-service-serving-signer update podcertificaterequests/status --subresource=status --namespace=tenant | grep -qx yes
+          kubectl auth can-i --as=system:serviceaccount:kube-system:kube-service-serving-signer create clustertrustbundles.certificates.k8s.io | grep -qx yes
+          if kubectl get clusterrolebinding service-serving-signer-proof-admin >/dev/null 2>&1; then
+            echo "unexpected cluster-admin binding exists" >&2
+            exit 1
+          fi
+
+          kcm=kube-controller-manager-service-serving-large-annotation-control-plane
+          for i in $(seq 1 30); do
+            baseline=$(kubectl logs -n kube-system "$kcm" 2>/dev/null | grep LARGE_ANNOTATION_SNAPSHOT | tail -n1 || true)
+            if [ -n "$baseline" ]; then break; fi
+            sleep 2
+          done
+          base_heap=$(printf '%s\n' "$baseline" | sed -nE 's/.*heapAlloc=([0-9]+).*/\1/p')
+          test -n "$base_heap"
+          echo "BASELINE_HEAP_ALLOC=$base_heap"
+          echo "BASELINE_SNAPSHOT=$baseline"
+
+      - name: Create 100 real kubelet PodCertificateRequests with maximum-size annotations
+        shell: bash
+        run: |
+          set -euo pipefail
+          ns=tenant
+          node=service-serving-large-annotation-control-plane
+          kcm=kube-controller-manager-service-serving-large-annotation-control-plane
+          expected=100
+          annotation_key="kubernetes.io/service-names"
+          kubectl create namespace "$ns"
+          for i in $(seq 1 60); do
+            if kubectl get serviceaccount default -n "$ns" >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          kubectl get serviceaccount default -n "$ns"
+
+          mkdir -p /tmp/large-annotation-pods
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          namespace = "tenant"
+          node = "service-serving-large-annotation-control-plane"
+          annotation_key = "kubernetes.io/service-names"
+          max_total = 256 * 1024
+          value_len = max_total - len(annotation_key)
+          out = Path("/tmp/large-annotation-pods")
+          for i in range(100):
+              pod = f"large-annotation-{i:04d}"
+              service = f"missing-svc-{i:04d}"
+              value = service + "," + ("x" * (value_len - len(service) - 1))
+              assert len(annotation_key) + len(value) == max_total
+              assert len(service) <= 63
+              doc = {
+                  "apiVersion": "v1",
+                  "kind": "Pod",
+                  "metadata": {
+                      "name": pod,
+                      "namespace": namespace,
+                      "labels": {"proof": "large-annotation-retention"},
+                  },
+                  "spec": {
+                      "nodeName": node,
+                      "restartPolicy": "Never",
+                      "containers": [{
+                          "name": "hold",
+                          "image": "registry.k8s.io/pause:3.10",
+                          "volumeMounts": [{"name": "certs", "mountPath": "/run/certs", "readOnly": True}],
+                      }],
+                      "volumes": [{
+                          "name": "certs",
+                          "projected": {
+                              "sources": [{
+                                  "podCertificate": {
+                                      "signerName": "kubernetes.io/service-serving",
+                                      "keyType": "ECDSAP256",
+                                      "credentialBundlePath": "credential.pem",
+                                      "userAnnotations": {annotation_key: value},
+                                  }
+                              }]
+                          },
+                      }],
+                  },
+              }
+              (out / f"{pod}.json").write_text(json.dumps(doc))
+          print(f"generated={100} annotation_value_bytes={value_len} total_annotation_bytes={max_total}")
+          PY
+
+          for file in /tmp/large-annotation-pods/*.json; do
+            kubectl create -f "$file" >/dev/null
+          done
+
+          pcr_count=0
+          for i in $(seq 1 180); do
+            pcr_count=$(kubectl get podcertificaterequests -n "$ns" -o json | jq '[.items[] | select(.spec.signerName == "kubernetes.io/service-serving")] | length')
+            echo "LIVE_PCR_COUNT=$pcr_count"
+            if [ "$pcr_count" -ge "$expected" ]; then break; fi
+            sleep 2
+          done
+          if [ "$pcr_count" -ne "$expected" ]; then
+            kubectl get pods -n "$ns" -o wide || true
+            kubectl get podcertificaterequests -n "$ns" -o yaml || true
+            kubectl get events -n "$ns" --sort-by=.lastTimestamp || true
+            exit 1
+          fi
+
+          kubectl get podcertificaterequests -n "$ns" -o json | jq -e --arg key "$annotation_key" '
+            [.items[] | select(.spec.signerName == "kubernetes.io/service-serving")] |
+            length == 100 and all(.[]; (.spec.unverifiedUserAnnotations[$key] | length) == (262144 - ($key | length)))
+          ' >/dev/null
+
+          for i in $(seq 1 180); do
+            append_count=$(kubectl logs -n kube-system "$kcm" 2>/dev/null | grep -c LARGE_ANNOTATION_APPEND || true)
+            if [ "$append_count" -ge "$expected" ]; then break; fi
+            sleep 2
+          done
+          if [ "$append_count" -lt "$expected" ]; then
+            kubectl logs -n kube-system "$kcm" --tail=500 || true
+            exit 1
+          fi
+
+          echo "APPENDED_REFERENCES=$append_count"
+          kubectl logs -n kube-system "$kcm" | grep LARGE_ANNOTATION_INPUT | tail -5
+          kubectl logs -n kube-system "$kcm" | grep LARGE_ANNOTATION_APPEND | tail -5
+
+      - name: Delete owner Pods, confirm PCR GC, and measure retained KCM heap
+        shell: bash
+        run: |
+          set -euo pipefail
+          ns=tenant
+          kcm=kube-controller-manager-service-serving-large-annotation-control-plane
+          expected=100
+          kubectl delete pods -n "$ns" -l proof=large-annotation-retention --grace-period=0 --force --wait=false
+
+          live_pcrs=-1
+          for i in $(seq 1 180); do
+            live_pcrs=$(kubectl get podcertificaterequests -n "$ns" -o json | jq '[.items[] | select(.spec.signerName == "kubernetes.io/service-serving")] | length')
+            if [ "$live_pcrs" -eq 0 ]; then break; fi
+            sleep 2
+          done
+          if [ "$live_pcrs" -ne 0 ]; then
+            kubectl get podcertificaterequests -n "$ns" -o yaml || true
+            exit 1
+          fi
+
+          sleep 12
+          logs=/tmp/kcm-large-annotation.log
+          kubectl logs -n kube-system "$kcm" > "$logs"
+          snapshot=$(grep LARGE_ANNOTATION_SNAPSHOT "$logs" | tail -n1)
+          keys=$(printf '%s\n' "$snapshot" | sed -nE 's/.*keys=([0-9]+).*/\1/p')
+          refs=$(printf '%s\n' "$snapshot" | sed -nE 's/.*references=([0-9]+).*/\1/p')
+          heap=$(printf '%s\n' "$snapshot" | sed -nE 's/.*heapAlloc=([0-9]+).*/\1/p')
+          base=$(grep LARGE_ANNOTATION_SNAPSHOT "$logs" | head -n1 | sed -nE 's/.*heapAlloc=([0-9]+).*/\1/p')
+          delta=$((heap-base))
+          echo "REAL_KCM_AFTER_GC live_PCRs=$live_pcrs map_keys=$keys refs=$refs baseline_heap_alloc=$base after_heap_alloc=$heap retained_heap_delta=$delta"
+          echo "$snapshot"
+          if [ "$keys" -lt "$expected" ] || [ "$refs" -lt "$expected" ]; then
+            echo "KCM did not retain all stale Service keys after PCR GC" >&2
+            exit 1
+          fi
+          if [ "$delta" -lt 18000000 ]; then
+            echo "expected at least 18 MB retained KCM heap after deleting Pods/PCRs, got $delta" >&2
+            exit 1
+          fi
+
+      - name: Positive control - create missing Services and verify heap release
+        shell: bash
+        run: |
+          set -euo pipefail
+          ns=tenant
+          kcm=kube-controller-manager-service-serving-large-annotation-control-plane
+          for i in $(seq 0 99); do
+            service=$(printf 'missing-svc-%04d' "$i")
+            kubectl create service clusterip "$service" -n "$ns" --tcp=80:80 >/dev/null
+          done
+
+          cleared=false
+          for i in $(seq 1 60); do
+            snapshot=$(kubectl logs -n kube-system "$kcm" 2>/dev/null | grep LARGE_ANNOTATION_SNAPSHOT | tail -n1 || true)
+            keys=$(printf '%s\n' "$snapshot" | sed -nE 's/.*keys=([0-9]+).*/\1/p')
+            refs=$(printf '%s\n' "$snapshot" | sed -nE 's/.*references=([0-9]+).*/\1/p')
+            if [ "$keys" = "0" ] && [ "$refs" = "0" ]; then
+              cleared=true
+              break
+            fi
+            sleep 2
+          done
+          if [ "$cleared" != true ]; then
+            echo "Service Add events did not clear the index" >&2
+            echo "$snapshot"
+            exit 1
+          fi
+
+          sleep 7
+          logs=/tmp/kcm-large-annotation-after-clear.log
+          kubectl logs -n kube-system "$kcm" > "$logs"
+          snapshot=$(grep LARGE_ANNOTATION_SNAPSHOT "$logs" | tail -n1)
+          heap=$(printf '%s\n' "$snapshot" | sed -nE 's/.*heapAlloc=([0-9]+).*/\1/p')
+          echo "POSITIVE_CONTROL keys=0 refs=0 heap_after_release=$heap"
+          echo "$snapshot"
+
+      - name: Cleanup Kind cluster
+        if: always()
+        run: kind delete cluster --name service-serving-large-annotation || true

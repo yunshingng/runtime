@@ -125,6 +125,11 @@ jobs:
           kind load docker-image service-serving-kcm-oom-proof:v1 --name service-serving-oom
 
           node=service-serving-oom-control-plane
+          kcm=kube-controller-manager-service-serving-oom-control-plane
+          # Capture the stock KCM container ID. The mirror Pod can remain Ready
+          # while kubelet is still reconciling a changed static Pod manifest.
+          old_container_id=$(kubectl get pod -n kube-system "$kcm" -o jsonpath='{.status.containerStatuses[0].containerID}' | sed 's#^[^:]*://##')
+          test -n "$old_container_id"
           docker exec "$node" sh -ec '
             manifest=/etc/kubernetes/manifests/kube-controller-manager.yaml
             sed -i "s#image: .*kube-controller-manager.*#image: service-serving-kcm-oom-proof:v1#" "$manifest"
@@ -147,7 +152,21 @@ jobs:
           PY
           docker cp /tmp/kcm-oom.yaml "$node":/etc/kubernetes/manifests/kube-controller-manager.yaml
 
-          kcm=kube-controller-manager-service-serving-oom-control-plane
+          # Wait for kubelet to replace the stock static-Pod container, not just
+          # for its still-Ready mirror Pod.
+          new_container_id=""
+          for i in $(seq 1 90); do
+            new_container_id=$(kubectl get pod -n kube-system "$kcm" -o jsonpath='{.status.containerStatuses[0].containerID}' 2>/dev/null | sed 's#^[^:]*://##' || true)
+            if [ -n "$new_container_id" ] && [ "$new_container_id" != "$old_container_id" ]; then
+              break
+            fi
+            sleep 2
+          done
+          if [ -z "$new_container_id" ] || [ "$new_container_id" = "$old_container_id" ]; then
+            echo "KCM container ID did not change after its static manifest update" >&2
+            exit 1
+          fi
+          echo "KCM_STATIC_POD_REPLACED old=$old_container_id new=$new_container_id"
           kubectl wait --for=condition=Ready pod/"$kcm" -n kube-system --timeout=300s
 
           # Static Pods are controlled by their on-node manifest. The mirror Pod

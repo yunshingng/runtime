@@ -36,6 +36,7 @@ struct PendingOperation
     uint64_t descriptorBytes = 0;
     uint64_t chunkCount = 0;
     uint64_t expectedPBuffer = 0;
+    uint64_t expectedPBufferBytes = 0;
     bool pBufferSubstitutionApplied = false;
     uint64_t returnMarker = 0;
     uint64_t postGcMarker = 0;
@@ -138,6 +139,7 @@ static std::vector<PendingOperation> LoadPending(std::string const& path)
         }
         op.chunkCount = chunks;
         (void)TryGetHex(line, "expectedPBuffer", op.expectedPBuffer);
+        (void)TryGetDecimal(line, "expectedPBufferBytes", op.expectedPBufferBytes);
         op.pBufferSubstitutionApplied = line.find("pBufferSubstitutionApplied=true") != std::string::npos;
         op.descriptorBytes = chunks * elementSize;
         operations.push_back(op);
@@ -327,6 +329,7 @@ int main(int argc, char** argv)
         if (!cursor) throw std::runtime_error("Failed to create TTD replay cursor.");
 
         std::set<std::pair<uint64_t, uint64_t>> descriptorRanges;
+        std::set<std::pair<uint64_t, uint64_t>> payloadRanges;
         std::set<uint64_t> returnMarkers;
         std::set<uint64_t> postGcMarkers;
         std::set<uint64_t> completionEntryMarkers;
@@ -334,6 +337,11 @@ int main(int argc, char** argv)
         for (auto const& op : operations)
         {
             descriptorRanges.emplace(op.descriptors, op.descriptors + op.descriptorBytes);
+            if (op.expectedPBuffer != 0 && op.pBufferSubstitutionApplied && op.expectedPBufferBytes != 0 &&
+                op.expectedPBuffer <= UINT64_MAX - op.expectedPBufferBytes)
+            {
+                payloadRanges.emplace(op.expectedPBuffer, op.expectedPBuffer + op.expectedPBufferBytes);
+            }
             returnMarkers.insert(op.returnMarker);
             postGcMarkers.insert(op.postGcMarker);
             completionEntryMarkers.insert(op.completionEntryMarker);
@@ -346,6 +354,17 @@ int main(int argc, char** argv)
                 .Address = GuestAddress{range.first},
                 .Size = range.second - range.first,
                 .AccessMask = DataAccessMask::ReadWrite | DataAccessMask::Overwrite
+            });
+        }
+        // Watch each unique, pinned replacement payload directly. This proves
+        // whether any consumer actually dereferences the post-return pBuffer,
+        // without relying on broad stack-slot address windows or MOVUPS heuristics.
+        for (auto const& range : payloadRanges)
+        {
+            cursor->AddMemoryWatchpoint(MemoryWatchpointData{
+                .Address = GuestAddress{range.first},
+                .Size = range.second - range.first,
+                .AccessMask = DataAccessMask::Read
             });
         }
         for (uint64_t address : returnMarkers)
@@ -394,6 +413,7 @@ int main(int argc, char** argv)
 
         std::cout << "TTD_REPLAY_BEGIN operations=" << operations.size()
                   << " watchRanges=" << descriptorRanges.size()
+                  << " payloadWatchRanges=" << payloadRanges.size()
                   << " markers=" << (returnMarkers.size() + postGcMarkers.size() + completionEntryMarkers.size() + completionExitMarkers.size()) << "\n";
 
         auto const replayResult = cursor->ReplayForward();
@@ -554,6 +574,8 @@ int main(int argc, char** argv)
                      narrowModule.find("aspnetcorev2") != std::string::npos ||
                      narrowModule.find("iiscore") != std::string::npos ||
                      narrowModule.find("w3core") != std::string::npos ||
+                     narrowModule.find("coreclr") != std::string::npos ||
+                     narrowModule.find("system.private.corelib") != std::string::npos ||
                      narrowModule == "<unmapped>"))
                 {
                     uint8_t code[16]{};
@@ -587,7 +609,10 @@ int main(int argc, char** argv)
 
                     // Capture raw x64 register context for IISCore accesses so
                     // register-relative write destinations can be reconstructed.
-                    if (narrowModule.find("iiscore") != std::string::npos ||
+                    const bool pBufferFieldRead = event.access == DataAccessType::Read &&
+                        event.address >= op.descriptors && event.address < op.descriptors + op.descriptorBytes &&
+                        ((event.address - op.descriptors) % op.descriptorSize) == 8;
+                    if (narrowModule.find("iiscore") != std::string::npos || pBufferFieldRead ||
                         (narrowModule == "<unmapped>" && instructionBytes.rfind("0f 10 07", 0) == 0))
                     {
                         auto registerContext = pcCursor->GetCrossPlatformContext();
@@ -743,6 +768,87 @@ int main(int argc, char** argv)
             }
         }
         output.close();
+
+        // Direct payload watches are independent of descriptor-copy candidate
+        // detection. A native read from this unique pinned Z-buffer after return
+        // proves that a consumer dereferenced the substituted pBuffer.
+        const auto directPayloadOutputPath =
+            std::filesystem::path(outputPath).parent_path() / "direct-payload-accesses.csv";
+        std::ofstream directPayloadOutput(directPayloadOutputPath, std::ios::out | std::ios::trunc);
+        if (!directPayloadOutput) throw std::runtime_error("Cannot create direct payload access CSV.");
+        directPayloadOutput << "sequence,expected_pBuffer,payload_offset,access_sequence,access_step,address,size,access,phase,pc,module,thread_id,instruction_bytes\\n";
+        size_t directPayloadAccessRows = 0;
+        size_t directPayloadReadRows = 0;
+        for (auto const& op : operations)
+        {
+            if (op.expectedPBuffer == 0 || !op.pBufferSubstitutionApplied ||
+                op.expectedPBufferBytes == 0 || op.expectedPBuffer > UINT64_MAX - op.expectedPBufferBytes ||
+                op.returnPosition == Position::Invalid || op.completionExitPosition == Position::Invalid)
+            {
+                continue;
+            }
+
+            const uint64_t payloadEnd = op.expectedPBuffer + op.expectedPBufferBytes;
+            for (auto const& event : context.events)
+            {
+                if (event.position <= op.returnPosition || event.position >= op.completionExitPosition ||
+                    !InRange(event.address, event.size, op.expectedPBuffer, payloadEnd) ||
+                    (event.access != DataAccessType::Read && !IsWriteAccess(event.access)))
+                {
+                    continue;
+                }
+
+                pcCursor->SetPosition(event.position);
+                const uint64_t pc = static_cast<uint64_t>(pcCursor->GetProgramCounter());
+                const auto module = ModuleForPc(*engine, pc, event.position);
+                std::string narrowModule;
+                for (wchar_t ch : module)
+                {
+                    narrowModule.push_back((ch >= 0 && ch <= 0x7f) ? static_cast<char>(ch) : '?');
+                }
+                std::transform(narrowModule.begin(), narrowModule.end(), narrowModule.begin(),
+                    [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+
+                uint8_t code[16]{};
+                (void)pcCursor->QueryMemoryBuffer(GuestAddress{pc}, BufferView{code, sizeof(code)});
+                std::ostringstream codeStream;
+                codeStream << std::hex << std::setfill('0');
+                for (size_t i = 0; i < sizeof(code); ++i)
+                {
+                    if (i) codeStream << " ";
+                    codeStream << std::setw(2) << static_cast<unsigned>(code[i]);
+                }
+
+                const char* phase = event.position < op.postGcPosition
+                    ? "AFTER_RETURN_BEFORE_POST_GC"
+                    : (event.position < op.completionEntryPosition
+                        ? "AFTER_POST_GC_BEFORE_CALLBACK"
+                        : "IN_CALLBACK_BEFORE_EXIT");
+
+                directPayloadOutput << op.sequence << ","
+                    << "0x" << std::hex << op.expectedPBuffer << std::dec << ","
+                    << "0x" << std::hex << (event.address - op.expectedPBuffer) << std::dec << ","
+                    << static_cast<uint64_t>(event.position.Sequence) << ","
+                    << static_cast<uint64_t>(event.position.Steps) << ","
+                    << "0x" << std::hex << event.address << std::dec << ","
+                    << event.size << ","
+                    << AccessName(event.access) << ","
+                    << phase << ","
+                    << "0x" << std::hex << pc << std::dec << ","
+                    << narrowModule << ","
+                    << event.threadId << ","
+                    << "\\\"" << codeStream.str() << "\\\"\\n";
+                ++directPayloadAccessRows;
+                if (event.access == DataAccessType::Read) ++directPayloadReadRows;
+            }
+        }
+        directPayloadOutput.close();
+
+        std::cout << "TTD_DIRECT_PAYLOAD_ACCESS_REPLAY_COMPLETE"
+                  << " payloadWatchRanges=" << payloadRanges.size()
+                  << " accessRows=" << directPayloadAccessRows
+                  << " reads=" << directPayloadReadRows
+                  << " output=" << directPayloadOutputPath.string() << "\\n";
 
         // Fallback candidate extraction from the CSV just written. This is
         // intentionally independent of the in-callback candidate path above:

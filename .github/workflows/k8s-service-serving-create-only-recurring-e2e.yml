@@ -1,0 +1,314 @@
+name: Kubernetes ServiceServingSigner create-only recurring PCR retention E2E
+
+on:
+  push:
+    branches:
+      - proof/k8s-service-serving-index-leak-e2e
+    paths:
+      - .github/workflows/k8s-service-serving-create-only-recurring-e2e.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  create-only-recurring:
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    steps:
+      - name: Checkout Kubernetes v1.38.0
+        uses: actions/checkout@v4
+        with:
+          repository: kubernetes/kubernetes
+          ref: v1.38.0
+          path: kubernetes
+          fetch-depth: 1
+
+      - name: Set up Kubernetes Go toolchain
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: kubernetes/go.mod
+          cache: true
+          cache-dependency-path: kubernetes/go.sum
+
+      - name: Instrument production mapper for append and Full-GC snapshots
+        working-directory: kubernetes
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("pkg/controller/certificates/podcertssigner/podcertssigner.go")
+          s = p.read_text()
+          import_anchor = '\t"math/big"\n'
+          assert s.count(import_anchor) == 1
+          s = s.replace(import_anchor, import_anchor + '\tdebug "runtime/debug"\n\truntime "runtime"\n', 1)
+
+          append_line = 'm.missingServices[key] = append(m.missingServices[key], types.NamespacedName{Namespace: namespace, Name: pcrName})'
+          assert s.count(append_line) == 1
+          s = s.replace(
+              append_line,
+              append_line + '\n\t\t\tklog.InfoS("CREATE_ONLY_APPEND", "service", key.String(), "pcr", pcrName, "references", len(m.missingServices[key]))',
+              1,
+          )
+          hook_end = '\t})\n}\n\nfunc (m *KubeServiceCATemplateMapper) enqueueForService'
+          assert s.count(hook_end) == 1
+          snapshot = '''\t})\n\n\t// Test-only reverse-index/heap snapshots.\n\tgo func() {\n\t\tticker := time.NewTicker(5 * time.Second)\n\t\tdefer ticker.Stop()\n\t\tfor range ticker.C {\n\t\t\tm.missingServicesLock.RLock()\n\t\t\tkeys := len(m.missingServices)\n\t\t\trefs := 0\n\t\t\tfor _, names := range m.missingServices { refs += len(names) }\n\t\t\tm.missingServicesLock.RUnlock()\n\t\t\truntime.GC()\n\t\t\tdebug.FreeOSMemory()\n\t\t\tvar mem runtime.MemStats\n\t\t\truntime.ReadMemStats(&mem)\n\t\t\tklog.InfoS("CREATE_ONLY_SNAPSHOT", "keys", keys, "references", refs, "heapAlloc", mem.HeapAlloc)\n\t\t}\n\t}()\n}\n\nfunc (m *KubeServiceCATemplateMapper) enqueueForService'''
+          s = s.replace(hook_end, snapshot, 1)
+          p.write_text(s)
+          PY
+          gofmt -w pkg/controller/certificates/podcertssigner/podcertssigner.go
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o /tmp/kube-controller-manager ./cmd/kube-controller-manager
+
+      - name: Build instrumented kube-controller-manager image
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cat > /tmp/Dockerfile.kcm <<'EOF'
+          FROM registry.k8s.io/kube-controller-manager:v1.38.0
+          COPY kube-controller-manager /usr/local/bin/kube-controller-manager
+          EOF
+          docker build -t service-serving-kcm-create-only:v1 -f /tmp/Dockerfile.kcm /tmp
+
+      - name: Create Kubernetes v1.38 Kind cluster with signer and standard RBAC
+        shell: bash
+        run: |
+          set -euxo pipefail
+          sudo curl -fsSL https://kind.sigs.k8s.io/dl/v0.33.0/kind-linux-amd64 -o /usr/local/bin/kind
+          sudo chmod +x /usr/local/bin/kind
+          sudo curl -fsSL https://dl.k8s.io/release/v1.38.0/bin/linux/amd64/kubectl -o /usr/local/bin/kubectl
+          sudo chmod +x /usr/local/bin/kubectl
+          mkdir -p /tmp/service-serving-ca
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
+            -subj "/CN=service-serving-create-only-recurring" \
+            -keyout /tmp/service-serving-ca/ca.key \
+            -out /tmp/service-serving-ca/ca.crt
+
+          cat > /tmp/kind-create-only.yaml <<'EOF'
+          kind: Cluster
+          apiVersion: kind.x-k8s.io/v1alpha4
+          nodes:
+          - role: control-plane
+            image: kindest/node:v1.38.0
+            extraMounts:
+            - hostPath: /tmp/service-serving-ca
+              containerPath: /etc/kubernetes/service-serving-ca
+              readOnly: true
+            kubeadmConfigPatches:
+            - |
+              kind: ClusterConfiguration
+              apiServer:
+                extraArgs:
+                - name: feature-gates
+                  value: KubeServingCertificatesSigner=true
+              controllerManager:
+                extraArgs:
+                - name: feature-gates
+                  value: KubeServingCertificatesSigner=true
+                - name: service-serving-signer-cert
+                  value: /etc/kubernetes/service-serving-ca/ca.crt
+                - name: service-serving-signer-key
+                  value: /etc/kubernetes/service-serving-ca/ca.key
+                - name: service-serving-trust-bundle
+                  value: /etc/kubernetes/service-serving-ca/ca.crt
+                extraVolumes:
+                - name: service-serving-ca
+                  hostPath: /etc/kubernetes/service-serving-ca
+                  mountPath: /etc/kubernetes/service-serving-ca
+                  readOnly: true
+                  pathType: Directory
+          EOF
+
+          kind build node-image --type release --image kindest/node:v1.38.0 v1.38.0
+          kind create cluster --name service-serving-create-only --image kindest/node:v1.38.0 --config /tmp/kind-create-only.yaml --wait 240s
+          kind load docker-image service-serving-kcm-create-only:v1 --name service-serving-create-only
+          docker exec service-serving-create-only-control-plane sh -ec '
+            manifest=/etc/kubernetes/manifests/kube-controller-manager.yaml
+            sed -i "s#image: .*kube-controller-manager.*#image: service-serving-kcm-create-only:v1#" "$manifest"
+          '
+          kubectl wait --for=condition=Ready pod/kube-controller-manager-service-serving-create-only-control-plane -n kube-system --timeout=240s
+
+      - name: Verify the upstream signer RBAC without cluster-admin
+        shell: bash
+        run: |
+          set -euxo pipefail
+          for i in $(seq 1 90); do
+            if kubectl get clusterrole system:controller:kube-service-serving-signer >/dev/null 2>&1 && \
+               kubectl get clusterrolebinding system:controller:kube-service-serving-signer >/dev/null 2>&1; then
+              break
+            fi
+            sleep 2
+          done
+          kubectl get clusterrole system:controller:kube-service-serving-signer -o name
+          kubectl get clusterrolebinding system:controller:kube-service-serving-signer -o name
+          kubectl auth can-i --as=system:serviceaccount:kube-system:kube-service-serving-signer list podcertificaterequests.certificates.k8s.io --all-namespaces | grep -qx yes
+          kubectl auth can-i --as=system:serviceaccount:kube-system:kube-service-serving-signer update podcertificaterequests/status --subresource=status --namespace=tenant | grep -qx yes
+          kubectl auth can-i --as=system:serviceaccount:kube-system:kube-service-serving-signer create clustertrustbundles.certificates.k8s.io | grep -qx yes
+          if kubectl get clusterrolebinding service-serving-signer-proof-admin >/dev/null 2>&1; then
+            echo "unexpected cluster-admin binding exists" >&2
+            exit 1
+          fi
+
+      - name: Create a maximum-annotation Pod with a Pod-create-only identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          ns=tenant
+          pod=create-only-recurring-pod
+          node=service-serving-create-only-control-plane
+          kcm=kube-controller-manager-service-serving-create-only-control-plane
+          key="kubernetes.io/service-names"
+          service=never-created-service
+          annotation_limit=$((256 * 1024))
+          value_len=$((annotation_limit - ${#key}))
+
+          kubectl create namespace "$ns"
+          for i in $(seq 1 60); do
+            if kubectl get serviceaccount default -n "$ns" >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          kubectl create serviceaccount pod-creator -n "$ns"
+          kubectl create role pod-creator --verb=create --resource=pods -n "$ns"
+          kubectl create rolebinding pod-creator --role=pod-creator --serviceaccount="$ns:pod-creator" -n "$ns"
+
+          set +e
+          creator_token=$(kubectl create token pod-creator -n "$ns" --duration=45m 2>/tmp/pod-creator-token.err)
+          token_rc=$?
+          set -e
+          echo "POD_CREATOR_TOKEN_REQUEST_RC=$token_rc"
+          if [ "$token_rc" -ne 0 ] || [ -z "$creator_token" ]; then
+            cat /tmp/pod-creator-token.err >&2 || true
+            exit 1
+          fi
+
+          python3 - "$ns" "$pod" "$node" "$key" "$service" "$value_len" <<'PY'
+          import json, sys
+          from pathlib import Path
+          namespace, pod, node, key, service = sys.argv[1:6]
+          value_len = int(sys.argv[6])
+          value = service + "," + ("x" * (value_len - len(service) - 1))
+          assert len(key) + len(value) == 256 * 1024
+          doc = {
+              "apiVersion": "v1",
+              "kind": "Pod",
+              "metadata": {"name": pod, "namespace": namespace},
+              "spec": {
+                  "nodeName": node,
+                  "restartPolicy": "Never",
+                  "containers": [{
+                      "name": "hold",
+                      "image": "registry.k8s.io/pause:3.10",
+                      "volumeMounts": [{"name": "certs", "mountPath": "/run/certs", "readOnly": True}],
+                  }],
+                  "volumes": [{
+                      "name": "certs",
+                      "projected": {"sources": [{
+                          "podCertificate": {
+                              "signerName": "kubernetes.io/service-serving",
+                              "keyType": "ECDSAP256",
+                              "credentialBundlePath": "credential.pem",
+                              "userAnnotations": {key: value},
+                          }
+                      }]},
+                  }],
+              },
+          }
+          Path("/tmp/create-only-pod.json").write_text(json.dumps(doc))
+          print(f"generated_pod={pod} annotation_total_bytes={len(key)+len(value)}")
+          PY
+
+          # Actual Pod CREATE is authenticated with the limited ServiceAccount token.
+          kubectl --token="$creator_token" create -f /tmp/create-only-pod.json
+
+          # The same token must not be able to create PCRs or Services, or delete
+          # the Pod. Authorization is checked before object validation/lookup.
+          printf '%s\n' '{"apiVersion":"certificates.k8s.io/v1","kind":"PodCertificateRequest","metadata":{"name":"forbidden-direct-pcr","namespace":"tenant"}}' > /tmp/forbidden-pcr.json
+          set +e
+          kubectl --token="$creator_token" create -f /tmp/forbidden-pcr.json > /tmp/deny-pcr.out 2>&1
+          pcr_rc=$?
+          kubectl --token="$creator_token" create service clusterip forbidden-service -n "$ns" --tcp=80:80 > /tmp/deny-service.out 2>&1
+          service_rc=$?
+          kubectl --token="$creator_token" delete pod "$pod" -n "$ns" > /tmp/deny-delete.out 2>&1
+          delete_rc=$?
+          set -e
+          echo "RESTRICTED_IDENTITY_CHECK create_pcr_rc=$pcr_rc create_service_rc=$service_rc delete_pod_rc=$delete_rc"
+          test "$pcr_rc" -ne 0
+          test "$service_rc" -ne 0
+          test "$delete_rc" -ne 0
+          grep -q Forbidden /tmp/deny-pcr.out
+          grep -q Forbidden /tmp/deny-service.out
+          grep -q Forbidden /tmp/deny-delete.out
+
+          first=""
+          for i in $(seq 1 120); do
+            first=$(kubectl get podcertificaterequests -n "$ns" -o json | jq -r --arg pod "$pod" '.items[] | select(.spec.podName == $pod) | .metadata.name' | head -n1)
+            if [ -n "$first" ]; then break; fi
+            sleep 2
+          done
+          test -n "$first"
+          pod_uid=$(kubectl get pod -n "$ns" "$pod" -o jsonpath='{.metadata.uid}')
+          echo "POD_UID=$pod_uid FIRST_PCR=$first"
+
+          for i in $(seq 1 90); do
+            append_count=$(kubectl logs -n kube-system "$kcm" 2>/dev/null | grep -c CREATE_ONLY_APPEND || true)
+            if [ "$append_count" -ge 1 ]; then break; fi
+            sleep 2
+          done
+          test "$append_count" -ge 1
+
+          # No delete permission is held by the workload identity. Wait for the
+          # 15-minute PCR cleaner and kubelet's 10-minute + jitter abandonment
+          # path to recreate the PCR for the same still-existing Pod.
+          echo "WAITING_FOR_PCR_CLEANER_AND_KUBELET_REISSUE"
+          second=""
+          old_pcr_disappeared=false
+          for i in $(seq 1 140); do
+            current=$(kubectl get podcertificaterequests -n "$ns" -o json | jq -r --arg pod "$pod" '[.items[] | select(.spec.podName == $pod) | .metadata.name][0] // empty')
+            if [ -z "$current" ]; then
+              old_pcr_disappeared=true
+            elif [ "$current" != "$first" ]; then
+              second="$current"
+              break
+            fi
+            sleep 15
+          done
+          if [ "$old_pcr_disappeared" != true ] || [ -z "$second" ] || [ "$second" = "$first" ]; then
+            echo "Kubelet did not recreate PCR for persistent create-only Pod"
+            kubectl get pod -n "$ns" "$pod" -o yaml || true
+            kubectl get podcertificaterequests -n "$ns" -o yaml || true
+            kubectl get events -n "$ns" --sort-by=.lastTimestamp || true
+            kubectl logs -n kube-system "$kcm" --tail=300 || true
+            exit 1
+          fi
+
+          final_uid=$(kubectl get pod -n "$ns" "$pod" -o jsonpath='{.metadata.uid}')
+          test "$final_uid" = "$pod_uid"
+          logs=/tmp/kcm-create-only.log
+          kubectl logs -n kube-system "$kcm" > "$logs"
+          grep CREATE_ONLY_APPEND "$logs" | tail -5
+          final_snapshot=$(grep CREATE_ONLY_SNAPSHOT "$logs" | tail -n1)
+          keys=$(printf '%s\n' "$final_snapshot" | sed -nE 's/.*keys=([0-9]+).*/\1/p')
+          refs=$(printf '%s\n' "$final_snapshot" | sed -nE 's/.*references=([0-9]+).*/\1/p')
+          echo "CREATE_ONLY_RECURRING_RESULT pod_uid_unchanged=true first_pcr=$first second_pcr=$second keys=$keys refs=$refs"
+          if [ "$keys" -ne 1 ] || [ "$refs" -lt 2 ]; then
+            echo "Expected one persistent service key and at least two PCR name references" >&2
+            echo "$final_snapshot"
+            exit 1
+          fi
+
+          # Admin positive control: a Service Add event drains the reverse index.
+          kubectl create service clusterip "$service" -n "$ns" --tcp=80:80
+          cleared=false
+          for i in $(seq 1 30); do
+            snap=$(kubectl logs -n kube-system "$kcm" 2>/dev/null | grep CREATE_ONLY_SNAPSHOT | tail -n1 || true)
+            cur_keys=$(printf '%s\n' "$snap" | sed -nE 's/.*keys=([0-9]+).*/\1/p')
+            cur_refs=$(printf '%s\n' "$snap" | sed -nE 's/.*references=([0-9]+).*/\1/p')
+            if [ "$cur_keys" = "0" ] && [ "$cur_refs" = "0" ]; then cleared=true; break; fi
+            sleep 2
+          done
+          test "$cleared" = true
+          kubectl delete pod "$pod" -n "$ns" --grace-period=0 --force --wait=true
+
+      - name: Cleanup Kind cluster
+        if: always()
+        run: kind delete cluster --name service-serving-create-only || true

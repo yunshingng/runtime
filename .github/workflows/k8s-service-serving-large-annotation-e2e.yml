@@ -296,6 +296,21 @@ jobs:
             exit 1
           fi
 
+          # Also ensure the owning Pod objects have left the API and informer
+          # caches before attributing the remaining heap to missingServices.
+          remaining_pods=-1
+          for i in $(seq 1 180); do
+            remaining_pods=$(kubectl get pods -n "$ns" -l proof=large-annotation-retention -o json | jq '.items | length')
+            if [ "$remaining_pods" -eq 0 ]; then break; fi
+            sleep 2
+          done
+          if [ "$remaining_pods" -ne 0 ]; then
+            kubectl get pods -n "$ns" -l proof=large-annotation-retention -o wide || true
+            exit 1
+          fi
+
+          # Allow informer delete delivery and at least two instrumented
+          # full-GC snapshots after both PCRs and owner Pods are absent.
           sleep 12
           logs=/tmp/kcm-large-annotation.log
           kubectl logs -n kube-system "$kcm" > "$logs"
@@ -305,7 +320,7 @@ jobs:
           heap=$(printf '%s\n' "$snapshot" | sed -nE 's/.*heapAlloc=([0-9]+).*/\1/p')
           base=$(grep LARGE_ANNOTATION_SNAPSHOT "$logs" | head -n1 | sed -nE 's/.*heapAlloc=([0-9]+).*/\1/p')
           delta=$((heap-base))
-          echo "REAL_KCM_AFTER_GC live_PCRs=$live_pcrs map_keys=$keys refs=$refs baseline_heap_alloc=$base after_heap_alloc=$heap retained_heap_delta=$delta"
+          echo "REAL_KCM_AFTER_GC live_Pods=$remaining_pods live_PCRs=$live_pcrs map_keys=$keys refs=$refs baseline_heap_alloc=$base after_heap_alloc=$heap retained_heap_delta=$delta"
           echo "$snapshot"
           if [ "$keys" -lt "$expected" ] || [ "$refs" -lt "$expected" ]; then
             echo "KCM did not retain all stale Service keys after PCR GC" >&2

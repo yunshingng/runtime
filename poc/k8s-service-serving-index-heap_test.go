@@ -18,9 +18,6 @@ import (
 	"k8s.io/client-go/tools/cache"
 )
 
-// These wrappers implement only the Service GET path used by
-// liveFallbackGet. Embedding the interfaces keeps unrelated methods
-// satisfied without allocating or recording client-go fake actions.
 type noRecordServiceGetter struct {
 	corev1clients.ServicesGetter
 }
@@ -50,20 +47,25 @@ func newHeapMeasurementMapper() *KubeServiceCATemplateMapper {
 }
 
 // TestMissingServiceIndexHeapRetentionScaling measures the production
-// checkServiceForPod path, rather than estimating from struct sizes.
-// It uses a non-recording Service client so transient fake-client actions
-// cannot pollute the retained-heap measurement. The measured live heap
-// includes mapper map/slice allocations and retained PCR-name strings,
-// after a full GC.
+// checkServiceForPod path with a non-recording Service client. The measured
+// live heap is sampled after full GC and includes retained map/slice data and
+// the PCR-name and missing-Service strings referenced by the index.
 func TestMissingServiceIndexHeapRetentionScaling(t *testing.T) {
-	const (
-		namespace      = "tenant"
-		missingService = "never-created-service"
-	)
-	counts := []int{0, 10000, 50000, 100000}
+	const namespace = "tenant"
+	cases := []struct {
+		name           string
+		count          int
+		uniqueServices bool
+	}{
+		{name: "same_service_10k", count: 10000},
+		{name: "same_service_100k", count: 100000},
+		{name: "same_service_1m", count: 1000000},
+		{name: "unique_services_10k", count: 10000, uniqueServices: true},
+		{name: "unique_services_100k", count: 100000, uniqueServices: true},
+	}
 
-	for _, count := range counts {
-		t.Run(fmt.Sprintf("refs_%d", count), func(t *testing.T) {
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
 			mapper := newHeapMeasurementMapper()
 			goruntime.GC()
 			debug.FreeOSMemory()
@@ -77,10 +79,16 @@ func TestMissingServiceIndexHeapRetentionScaling(t *testing.T) {
 				},
 			}
 			start := time.Now()
-			for i := 0; i < count; i++ {
+			for i := 0; i < tc.count; i++ {
 				pcrName := fmt.Sprintf("pcr-%08d", i)
+				serviceName := "never-created-service"
+				if tc.uniqueServices {
+					// DNS-1123-valid, unique Service names model a tenant creating
+					// Pods that each point at a different absent Service.
+					serviceName = fmt.Sprintf("missing-%08d", i)
+				}
 				event, err := mapper.checkServiceForPod(
-					context.Background(), namespace, missingService, pcrName, pod,
+					context.Background(), namespace, serviceName, pcrName, pod,
 				)
 				if err != nil {
 					t.Fatalf("check missing Service at iteration %d: %v", i, err)
@@ -95,26 +103,26 @@ func TestMissingServiceIndexHeapRetentionScaling(t *testing.T) {
 			var after goruntime.MemStats
 			goruntime.ReadMemStats(&after)
 
-			key := types.NamespacedName{Namespace: namespace, Name: missingService}
-			refs := len(mapper.missingServices[key])
-			if refs != count {
-				t.Fatalf("expected %d retained references, got %d", count, refs)
+			refs := 0
+			for _, pcrKeys := range mapper.missingServices {
+				refs += len(pcrKeys)
+			}
+			if refs != tc.count {
+				t.Fatalf("expected %d retained references, got %d", tc.count, refs)
 			}
 			delta := int64(after.HeapAlloc) - int64(before.HeapAlloc)
 			bytesPerRef := float64(0)
-			if count > 0 {
-				bytesPerRef = float64(delta) / float64(count)
+			if tc.count > 0 {
+				bytesPerRef = float64(delta) / float64(tc.count)
 			}
 			opsPerSecond := float64(0)
-			if elapsed > 0 && count > 0 {
-				opsPerSecond = float64(count) / elapsed.Seconds()
+			if elapsed > 0 && tc.count > 0 {
+				opsPerSecond = float64(tc.count) / elapsed.Seconds()
 			}
 			t.Logf(
-				"HEAP_RETENTION refs=%d heap_before=%d heap_after_gc=%d retained_heap_delta=%d bytes_per_reference=%.2f elapsed_ms=%d mapper_ops_per_second=%.0f",
-				refs, before.HeapAlloc, after.HeapAlloc, delta, bytesPerRef, elapsed.Milliseconds(), opsPerSecond,
+				"HEAP_RETENTION shape=%s refs=%d map_keys=%d heap_before=%d heap_after_gc=%d retained_heap_delta=%d bytes_per_reference=%.2f elapsed_ms=%d mapper_ops_per_second=%.0f",
+				tc.name, refs, len(mapper.missingServices), before.HeapAlloc, after.HeapAlloc, delta, bytesPerRef, elapsed.Milliseconds(), opsPerSecond,
 			)
-
-			// Keep the mapper alive until after the heap measurement.
 			goruntime.KeepAlive(mapper)
 		})
 	}

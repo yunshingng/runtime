@@ -64,6 +64,17 @@ struct DestinationCandidate
     uint32_t threadId = 0;
 };
 
+struct PayloadCandidate
+{
+    LONG sequence = 0;
+    uint64_t descriptor = 0;
+    uint64_t source = 0;
+    uint64_t buffer = 0;
+    uint64_t length = 0;
+    Position sourcePosition = Position::Invalid;
+    Position completionExitPosition = Position::Invalid;
+};
+
 struct ReplayContext
 {
     std::mutex mutex;
@@ -776,6 +787,8 @@ int main(int argc, char** argv)
         // IISCore copied the stale stack bytes into. This records the actual
         // destination stores and all later reads of those copied 32-byte slots.
         std::vector<uint64_t> destinationRanges;
+        std::vector<PayloadCandidate> payloadCandidates;
+        std::set<std::pair<LONG, uint64_t>> payloadKeys;
         for (auto const& candidate : destinationCandidates)
         {
             if (std::find(destinationRanges.begin(), destinationRanges.end(), candidate.destination) == destinationRanges.end())
@@ -900,6 +913,39 @@ int main(int argc, char** argv)
                         destinationStream << std::setw(2) << static_cast<unsigned>(destinationBytes[i]);
                     }
 
+                    // HTTP_DATA_CHUNK_FROM_MEMORY layout on x64:
+                    // DWORD DataChunkType at +0, pBuffer at +8, BufferLength at +16.
+                    // Capture the buffer referenced by the stale descriptor so a
+                    // third replay can determine whether native code reads/writes
+                    // the payload memory named by the copied descriptor.
+                    if (event.access == DataAccessType::Read &&
+                        destinationBytesSize >= 20)
+                    {
+                        uint32_t chunkType = UINT32_MAX;
+                        uint64_t payloadAddress = 0;
+                        uint32_t payloadLength = 0;
+                        std::memcpy(&chunkType, destinationBytes + 0, sizeof(chunkType));
+                        std::memcpy(&payloadAddress, destinationBytes + 8, sizeof(payloadAddress));
+                        std::memcpy(&payloadLength, destinationBytes + 16, sizeof(payloadLength));
+                        if (chunkType == 0 &&
+                            payloadAddress >= 0x10000 &&
+                            payloadLength > 0 &&
+                            payloadLength <= 65536 &&
+                            payloadAddress <= UINT64_MAX - payloadLength &&
+                            payloadKeys.emplace(candidate.sequence, payloadAddress).second)
+                        {
+                            payloadCandidates.push_back(PayloadCandidate{
+                                candidate.sequence,
+                                candidate.destination,
+                                candidate.source,
+                                payloadAddress,
+                                payloadLength,
+                                candidate.sourcePosition,
+                                candidate.completionExitPosition
+                            });
+                        }
+                    }
+
                     destinationOutput << candidate.sequence << ","
                         << candidate.sequence << ","
                         << static_cast<uint64_t>(candidate.sourcePosition.Sequence) << ":"
@@ -934,6 +980,151 @@ int main(int argc, char** argv)
             }
         }
         destinationOutput.close();
+
+        // Third pass: follow pBuffer from each copied HTTP_DATA_CHUNK_FROM_MEMORY.
+        // This verifies whether the native consumer actually touches the payload
+        // memory selected by the stale descriptor and captures the bytes observed.
+        size_t payloadAccessRows = 0;
+        size_t payloadReadRows = 0;
+        size_t payloadWriteRows = 0;
+        const auto payloadOutputPath =
+            std::filesystem::path(outputPath).parent_path() / "payload-accesses.csv";
+        std::ofstream payloadOutput(payloadOutputPath, std::ios::out | std::ios::trunc);
+        if (!payloadOutput) throw std::runtime_error("Cannot create payload access CSV.");
+        payloadOutput << "sequence,descriptor,source_address,pBuffer,BufferLength,access_sequence,access_step,address,size,access,pc,module,thread_id,instruction_bytes,payload_bytes,payload_bytes_size\\n";
+
+        if (!payloadCandidates.empty())
+        {
+            UniqueCursor payloadCursor{ engine->NewCursor() };
+            if (!payloadCursor) throw std::runtime_error("Failed to create TTD cursor for payload watchpoints.");
+
+            std::set<std::pair<uint64_t, uint64_t>> watchedPayloadRanges;
+            for (auto const& candidate : payloadCandidates)
+            {
+                if (watchedPayloadRanges.emplace(candidate.buffer, candidate.length).second)
+                {
+                    payloadCursor->AddMemoryWatchpoint(MemoryWatchpointData{
+                        .Address = GuestAddress{candidate.buffer},
+                        .Size = candidate.length,
+                        .AccessMask = DataAccessMask::ReadWrite | DataAccessMask::Overwrite
+                    });
+                }
+            }
+
+            ReplayContext payloadContext;
+            payloadCursor->SetMemoryWatchpointCallback(
+                MemoryWatchpointCallback, reinterpret_cast<uintptr_t>(&payloadContext));
+            payloadCursor->SetEventMask(EventMask::MemoryWatchpoint);
+            payloadCursor->SetReplayFlags(ReplayFlags::ReplaySegmentsSequentially);
+            payloadCursor->SetPosition(Position::Min);
+            std::cout << "TTD_PAYLOAD_REPLAY_BEGIN candidates=" << payloadCandidates.size()
+                      << " uniqueRanges=" << watchedPayloadRanges.size() << "\\n";
+            auto const payloadReplayResult = payloadCursor->ReplayForward();
+            if (payloadReplayResult.StopReason == EventType::Error)
+            {
+                throw std::runtime_error("TTD Replay API reported an error during payload replay.");
+            }
+
+            std::sort(payloadContext.events.begin(), payloadContext.events.end(),
+                [](MemoryEvent const& a, MemoryEvent const& b)
+                {
+                    return std::tie(a.position.Sequence, a.position.Steps, a.address, a.size, a.access, a.threadId) <
+                           std::tie(b.position.Sequence, b.position.Steps, b.address, b.size, b.access, b.threadId);
+                });
+            payloadContext.events.erase(
+                std::unique(payloadContext.events.begin(), payloadContext.events.end(),
+                    [](MemoryEvent const& a, MemoryEvent const& b)
+                    {
+                        return a.position.Sequence == b.position.Sequence &&
+                               a.position.Steps == b.position.Steps &&
+                               a.address == b.address &&
+                               a.size == b.size &&
+                               a.access == b.access &&
+                               a.threadId == b.threadId;
+                    }),
+                payloadContext.events.end());
+
+            for (auto const& candidate : payloadCandidates)
+            {
+                for (auto const& event : payloadContext.events)
+                {
+                    if (event.position <= candidate.sourcePosition ||
+                        event.position >= candidate.completionExitPosition ||
+                        !InRange(event.address, event.size, candidate.buffer, candidate.buffer + candidate.length))
+                    {
+                        continue;
+                    }
+                    if (event.access != DataAccessType::Read && !IsWriteAccess(event.access)) continue;
+
+                    pcCursor->SetPosition(event.position);
+                    const uint64_t pc = static_cast<uint64_t>(pcCursor->GetProgramCounter());
+                    const auto module = ModuleForPc(*engine, pc, event.position);
+                    std::string narrowModule;
+                    for (wchar_t ch : module)
+                    {
+                        narrowModule.push_back((ch >= 0 && ch <= 0x7f) ? static_cast<char>(ch) : '?');
+                    }
+                    std::transform(narrowModule.begin(), narrowModule.end(), narrowModule.begin(),
+                        [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+
+                    uint8_t code[16]{};
+                    (void)pcCursor->QueryMemoryBuffer(GuestAddress{pc}, BufferView{code, sizeof(code)});
+                    std::ostringstream codeStream;
+                    codeStream << std::hex << std::setfill('0');
+                    for (size_t i = 0; i < sizeof(code); ++i)
+                    {
+                        if (i) codeStream << " ";
+                        codeStream << std::setw(2) << static_cast<unsigned>(code[i]);
+                    }
+
+                    uint8_t payloadBytes[64]{};
+                    const size_t requested = static_cast<size_t>(
+                        std::min<uint64_t>(candidate.length, sizeof(payloadBytes)));
+                    size_t payloadBytesSize = 0;
+                    std::ostringstream payloadStream;
+                    payloadStream << std::hex << std::setfill('0');
+                    if (requested > 0)
+                    {
+                        auto payloadMemory = pcCursor->QueryMemoryBuffer(
+                            GuestAddress{candidate.buffer}, BufferView{payloadBytes, requested});
+                        payloadBytesSize = std::min<size_t>(requested, payloadMemory.Memory.Size);
+                        for (size_t i = 0; i < payloadBytesSize; ++i)
+                        {
+                            if (i) payloadStream << " ";
+                            payloadStream << std::setw(2) << static_cast<unsigned>(payloadBytes[i]);
+                        }
+                    }
+
+                    payloadOutput << candidate.sequence << ","
+                                  << "0x" << std::hex << candidate.descriptor << ","
+                                  << "0x" << candidate.source << ","
+                                  << "0x" << candidate.buffer << std::dec << ","
+                                  << candidate.length << ","
+                                  << static_cast<uint64_t>(event.position.Sequence) << ","
+                                  << static_cast<uint64_t>(event.position.Steps) << ","
+                                  << "0x" << std::hex << event.address << std::dec << ","
+                                  << event.size << ","
+                                  << AccessName(event.access) << ","
+                                  << "0x" << std::hex << pc << std::dec << ","
+                                  << narrowModule << ","
+                                  << event.threadId << ","
+                                  << "\"" << codeStream.str() << "\","
+                                  << "\"" << payloadStream.str() << "\","
+                                  << payloadBytesSize << "\\n";
+                    ++payloadAccessRows;
+                    if (event.access == DataAccessType::Read) ++payloadReadRows;
+                    if (IsWriteAccess(event.access)) ++payloadWriteRows;
+                }
+            }
+        }
+        payloadOutput.close();
+
+        std::cout << "TTD_PAYLOAD_REPLAY_COMPLETE"
+                  << " candidates=" << payloadCandidates.size()
+                  << " accessRows=" << payloadAccessRows
+                  << " reads=" << payloadReadRows
+                  << " writes=" << payloadWriteRows
+                  << " output=" << payloadOutputPath.string() << "\\n";
 
         std::cout << "TTD_SIMD_CANDIDATE_CAPTURE"
                   << " movupsReadEvents=" << simdMovupsReadEvents

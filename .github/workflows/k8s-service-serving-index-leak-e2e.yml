@@ -4,8 +4,6 @@ on:
   push:
     branches:
       - proof/k8s-service-serving-index-leak-e2e
-    paths:
-      - .github/workflows/k8s-service-serving-index-leak-e2e.yml
   workflow_dispatch:
 
 permissions:

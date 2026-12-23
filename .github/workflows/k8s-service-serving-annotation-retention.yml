@@ -51,5 +51,5 @@ jobs:
           set -euxo pipefail
           gofmt -w pkg/controller/certificates/podcertssigner/missing_service_index_heap_test.go
           go test ./pkg/controller/certificates/podcertssigner \
-            -run '^(TestMissingServiceIndexHeapRetentionScaling|TestMissingServiceIndexRetainsWholeAnnotationBackingStrings|TestMissingServiceIndexSameKeyOnlyRetainsOneAnnotationBackingString|TestExistingServiceWithoutMatchingSelectorAlsoPopulatesMissingIndex)$' \
+            -run '^(TestMissingServiceIndexHeapRetentionScaling|TestMissingServiceIndexRetainsWholeAnnotationBackingStrings|TestMissingServiceIndexSameKeyOnlyRetainsOneAnnotationBackingString|TestExistingServiceWithoutMatchingSelectorAlsoPopulatesMissingIndex|TestMissingServiceAPIGETBlocksUnrelatedCachedServiceLookup)$' \
             -count=1 -v

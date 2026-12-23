@@ -728,12 +728,9 @@ int main(int argc, char** argv)
                     auto registers = pcCursor->GetCrossPlatformContext();
                     auto const* registerBytes = reinterpret_cast<uint8_t const*>(&registers);
                     uint64_t rax = 0, r14 = 0, rdi = 0;
-                    if (sizeof(registers) >= 0xf0)
-                    {
-                        std::memcpy(&rax, registerBytes + 0x78, sizeof(rax));
-                        std::memcpy(&r14, registerBytes + 0xe8, sizeof(r14));
-                        std::memcpy(&rdi, registerBytes + 0xb0, sizeof(rdi));
-                    }
+                    std::memcpy(&rax, registerBytes + 0x78, sizeof(rax));
+                    std::memcpy(&r14, registerBytes + 0xe8, sizeof(r14));
+                    std::memcpy(&rdi, registerBytes + 0xb0, sizeof(rdi));
 
                     uint8_t destinationBytes[32]{};
                     auto destinationMemory = pcCursor->QueryMemoryBuffer(

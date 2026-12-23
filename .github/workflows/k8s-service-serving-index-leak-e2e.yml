@@ -254,10 +254,14 @@ jobs:
                   pathType: Directory
           EOF
 
+          # Kind v0.33.0 does not publish a prebuilt 1.38 node image yet.
+          # Build it from the official 1.38.0 release tarball.
+          kind build node-image --type release --image kindest/node:v1.38.0 v1.38.0
+
           kind create cluster --name service-serving-proof \
             --image kindest/node:v1.38.0 \
             --config /tmp/kind-service-serving.yaml \
-            --wait 180s
+            --wait 240s
 
           kind load docker-image service-serving-kcm-proof:v1 --name service-serving-proof
 

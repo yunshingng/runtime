@@ -290,6 +290,9 @@ int main(int argc, char** argv)
 
         ReplayContext context;
         std::vector<DestinationCandidate> destinationCandidates;
+        size_t simdMovupsReadEvents = 0;
+        size_t simdMovupsRegisterMatches = 0;
+        size_t simdDestinationCandidates = 0;
         cursor->SetMemoryWatchpointCallback(MemoryWatchpointCallback, reinterpret_cast<uintptr_t>(&context));
         cursor->SetEventMask(EventMask::MemoryWatchpoint);
         // Keep sequential ordering, but let TTD filter out segments that cannot access the watched descriptor/marker ranges.
@@ -507,17 +510,26 @@ int main(int argc, char** argv)
                         // movups xmm0, [rdi], then writes 32 bytes to
                         // [rax + (r14 << 5)]. Capture that destination so a
                         // second replay can watch the actual copied object.
-                        if (event.access == DataAccessType::Read &&
-                            instructionBytes.rfind("0f 10 07", 0) == 0 &&
-                            sizeof(registerContext) >= 0xf0)
+                        // Match the source load by the decoded instruction bytes.
+                        // Do not gate on sizeof(CROSS_PLATFORM_CONTEXT): the API returns
+                        // the x64 context in a cross-platform wrapper whose native size
+                        // is not the AMD64_CONTEXT size. The register offsets below are
+                        // the documented AMD64_CONTEXT offsets for this x64 worker.
+                        if (instructionBytes.rfind("0f 10 07", 0) == 0)
                         {
+                            ++simdMovupsReadEvents;
                             uint64_t rax = 0;
                             uint64_t rdi = 0;
                             uint64_t r14 = 0;
                             std::memcpy(&rax, contextBytes + 0x78, sizeof(rax));
                             std::memcpy(&rdi, contextBytes + 0xb0, sizeof(rdi));
                             std::memcpy(&r14, contextBytes + 0xe8, sizeof(r14));
-                            if (rax != 0 && rdi == event.address && r14 <= (UINT64_MAX >> 5))
+                            const bool sourceMatches = (rdi == event.address);
+                            if (sourceMatches) ++simdMovupsRegisterMatches;
+                            if (event.access == DataAccessType::Read &&
+                                sourceMatches &&
+                                rax != 0 &&
+                                r14 <= (UINT64_MAX >> 5))
                             {
                                 const uint64_t destination = rax + (r14 << 5);
                                 if (destination <= UINT64_MAX - 32)
@@ -530,6 +542,7 @@ int main(int argc, char** argv)
                                         op.completionExitPosition,
                                         event.threadId
                                     });
+                                    ++simdDestinationCandidates;
                                 }
                             }
                         }
@@ -780,6 +793,11 @@ int main(int argc, char** argv)
             }
         }
         destinationOutput.close();
+
+        std::cout << "TTD_SIMD_CANDIDATE_CAPTURE"
+                  << " movupsReadEvents=" << simdMovupsReadEvents
+                  << " registerMatches=" << simdMovupsRegisterMatches
+                  << " candidates=" << simdDestinationCandidates << "\n";
 
         std::cout << "TTD_DESTINATION_REPLAY_COMPLETE"
                   << " candidates=" << destinationCandidates.size()

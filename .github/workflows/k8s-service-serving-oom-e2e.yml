@@ -220,14 +220,17 @@ jobs:
           }
 
           check_oom() {
+            result=$(docker exec "$node" systemctl show -p Result --value "$kcm_unit" 2>/dev/null || true)
+            active=$(docker exec "$node" systemctl show -p ActiveState --value "$kcm_unit" 2>/dev/null || true)
             cg=$(docker exec "$node" systemctl show -p ControlGroup --value "$kcm_unit" 2>/dev/null || true)
-            if [ -z "$cg" ]; then return 1; fi
-            events=$(docker exec "$node" cat "/sys/fs/cgroup$cg/memory.events" 2>/dev/null || true)
-            oom_kill=$(printf '%s\n' "$events" | awk '$1 == "oom_kill" {print $2}')
-            oom_kill=${oom_kill:-0}
-            if [ "$oom_kill" -ge 1 ]; then
-              result=$(docker exec "$node" systemctl show -p Result --value "$kcm_unit" 2>/dev/null || true)
-              echo "OOM_CONFIRMED systemd_result=$result oom_kill_events=$oom_kill cgroup=$cg"
+            oom_kill=0
+            if [ -n "$cg" ]; then
+              events=$(docker exec "$node" cat "/sys/fs/cgroup$cg/memory.events" 2>/dev/null || true)
+              oom_kill=$(printf '%s\n' "$events" | awk '$1 == "oom_kill" {print $2}')
+              oom_kill=${oom_kill:-0}
+            fi
+            if [ "$oom_kill" -ge 1 ] || [ "$result" = "oom-kill" ]; then
+              echo "OOM_CONFIRMED systemd_result=$result active_state=$active oom_kill_events=$oom_kill cgroup=$cg"
               controller_logs > /tmp/kcm-oom-previous.log
               grep OOM_E2E_SNAPSHOT /tmp/kcm-oom-previous.log | tail -5 || true
               grep OOM_E2E_APPEND /tmp/kcm-oom-previous.log | tail -5 || true
@@ -326,7 +329,8 @@ jobs:
             total=$expected
             echo "BATCH_GC_COMPLETE total_unique_keys=$total live_PCRs=$live"
             snapshot=$(controller_logs | grep OOM_E2E_SNAPSHOT | tail -n1 || true)
-            echo "KCM_SNAPSHOT $snapshot"
+            memory_current=$(docker exec "$node" systemctl show -p MemoryCurrent --value "$kcm_unit" 2>/dev/null || true)
+            echo "KCM_SNAPSHOT $snapshot MEMORY_CURRENT=$memory_current"
             if check_oom; then oom=true; break; fi
           done
 

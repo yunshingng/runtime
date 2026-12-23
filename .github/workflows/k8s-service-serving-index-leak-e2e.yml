@@ -403,8 +403,8 @@ jobs:
           sleep 7
           kubectl logs -n kube-system "$kcm_pod" > /tmp/kcm-proof.log
           snapshot=$(grep E2E_MISSING_SERVICE_INDEX_SNAPSHOT /tmp/kcm-proof.log | tail -n1)
-          refs=$(printf '%s\n' "$snapshot" | sed -nE 's/.*"references"=([0-9]+).*/\1/p')
-          keys=$(printf '%s\n' "$snapshot" | sed -nE 's/.*"keys"=([0-9]+).*/\1/p')
+          refs=$(printf '%s\n' "$snapshot" | sed -nE 's/.*references=([0-9]+).*/\1/p')
+          keys=$(printf '%s\n' "$snapshot" | sed -nE 's/.*keys=([0-9]+).*/\1/p')
           echo "E2E_AFTER_GC live_PCRs=$live_pcrs map_keys=$keys retained_PCR_name_refs=$refs"
           echo "$snapshot"
           if [ -z "$refs" ] || [ "$refs" -lt "$expected" ] || [ "$keys" -lt 1 ]; then
@@ -421,7 +421,7 @@ jobs:
             sleep 2
             kubectl logs -n kube-system "$kcm_pod" > /tmp/kcm-proof.log
             snapshot=$(grep E2E_MISSING_SERVICE_INDEX_SNAPSHOT /tmp/kcm-proof.log | tail -n1)
-            refs=$(printf '%s\n' "$snapshot" | sed -nE 's/.*"references"=([0-9]+).*/\1/p')
+            refs=$(printf '%s\n' "$snapshot" | sed -nE 's/.*references=([0-9]+).*/\1/p')
             if [ "$refs" = "0" ]; then
               cleared=true
               break

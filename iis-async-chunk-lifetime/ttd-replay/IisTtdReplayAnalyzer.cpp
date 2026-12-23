@@ -34,6 +34,7 @@ struct PendingOperation
     uint64_t handler = 0;
     uint64_t descriptors = 0;
     uint64_t descriptorBytes = 0;
+    uint64_t descriptorSize = 0;
     uint64_t chunkCount = 0;
     uint64_t expectedPBuffer = 0;
     uint64_t expectedPBufferBytes = 0;
@@ -138,6 +139,7 @@ static std::vector<PendingOperation> LoadPending(std::string const& path)
             op.operationType = operationTypeMatch[1].str();
         }
         op.chunkCount = chunks;
+        op.descriptorSize = elementSize;
         (void)TryGetHex(line, "expectedPBuffer", op.expectedPBuffer);
         (void)TryGetDecimal(line, "expectedPBufferBytes", op.expectedPBufferBytes);
         op.pBufferSubstitutionApplied = line.find("pBufferSubstitutionApplied=true") != std::string::npos;
@@ -776,7 +778,7 @@ int main(int argc, char** argv)
             std::filesystem::path(outputPath).parent_path() / "direct-payload-accesses.csv";
         std::ofstream directPayloadOutput(directPayloadOutputPath, std::ios::out | std::ios::trunc);
         if (!directPayloadOutput) throw std::runtime_error("Cannot create direct payload access CSV.");
-        directPayloadOutput << "sequence,expected_pBuffer,payload_offset,access_sequence,access_step,address,size,access,phase,pc,module,thread_id,instruction_bytes\\n";
+        directPayloadOutput << "sequence,expected_pBuffer,payload_offset,access_sequence,access_step,address,size,access,phase,pc,module,thread_id,instruction_bytes\n";
         size_t directPayloadAccessRows = 0;
         size_t directPayloadReadRows = 0;
         for (auto const& op : operations)
@@ -837,7 +839,7 @@ int main(int argc, char** argv)
                     << "0x" << std::hex << pc << std::dec << ","
                     << narrowModule << ","
                     << event.threadId << ","
-                    << "\\\"" << codeStream.str() << "\\\"\\n";
+                    << codeStream.str() << "\n";
                 ++directPayloadAccessRows;
                 if (event.access == DataAccessType::Read) ++directPayloadReadRows;
             }
@@ -848,7 +850,7 @@ int main(int argc, char** argv)
                   << " payloadWatchRanges=" << payloadRanges.size()
                   << " accessRows=" << directPayloadAccessRows
                   << " reads=" << directPayloadReadRows
-                  << " output=" << directPayloadOutputPath.string() << "\\n";
+                  << " output=" << directPayloadOutputPath.string() << "\n";
 
         // Fallback candidate extraction from the CSV just written. This is
         // intentionally independent of the in-callback candidate path above:

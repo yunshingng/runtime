@@ -400,8 +400,7 @@ jobs:
             grep -qF "\"required_bytes\":$expected" <<<"$expand_log" && break
             sleep 2
           done
-          printf '%s
-' "$expand_log"
+          printf '%s\n' "$expand_log"
           if ! grep -qF "\"required_bytes\":$expected" <<<"$expand_log"; then
             kubectl -n kube-system logs deployment/mock-csi -c csi-resizer --tail=400 || true
             echo "FAIL: fake CSI did not receive required_bytes=$expected"

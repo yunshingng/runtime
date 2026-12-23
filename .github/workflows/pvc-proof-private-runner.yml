@@ -41,7 +41,7 @@ jobs:
           token: ${{ secrets.PVC_E2E_PRIVATE_TOKEN }}
           path: private-e2e
           persist-credentials: true
-          fetch-depth: 1
+          fetch-depth: 0
 
       - name: Install pinned cluster tools
         if: env.HAS_PRIVATE_TOKEN == 'true'

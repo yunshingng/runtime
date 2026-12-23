@@ -349,7 +349,7 @@ int main(int argc, char** argv)
 
         std::ofstream output(outputPath, std::ios::out | std::ios::trunc);
         if (!output) throw std::runtime_error("Cannot create output CSV: " + outputPath);
-        output << "sequence,operation_type,branch,chunks,return_sequence,return_step,post_gc_sequence,post_gc_step,completion_entry_sequence,completion_entry_step,completion_exit_sequence,completion_exit_step,access_sequence,access_step,address,size,access,phase,pc,instruction_bytes,stack_pointer,frame_pointer,stack_snapshot,thread_id,module\n";
+        output << "sequence,operation_type,branch,chunks,return_sequence,return_step,post_gc_sequence,post_gc_step,completion_entry_sequence,completion_entry_step,completion_exit_sequence,completion_exit_step,access_sequence,access_step,address,size,access,phase,pc,instruction_bytes,stack_pointer,frame_pointer,stack_snapshot,thread_id,module,register_context_hex,memory_bytes_at_event,memory_bytes_size\n";
         UniqueCursor pcCursor{ engine->NewCursor() };
         if (!pcCursor) throw std::runtime_error("Failed to create TTD cursor for instruction attribution.");
 
@@ -434,9 +434,12 @@ int main(int argc, char** argv)
 
                 std::string instructionBytes;
                 std::string stackSnapshot;
+                std::string registerContextHex;
+                std::string memoryBytesAtEvent;
+                size_t memoryBytesSize = 0;
                 uint64_t stackPointer = 0;
                 uint64_t framePointer = 0;
-                if (event.access == DataAccessType::Read &&
+                if ((event.access == DataAccessType::Read || IsWriteAccess(event.access)) &&
                     (narrowModule.find("ntdll") != std::string::npos ||
                      narrowModule.find("kernelbase") != std::string::npos ||
                      narrowModule.find("kernel32") != std::string::npos ||
@@ -472,6 +475,43 @@ int main(int argc, char** argv)
                         }
                         stackSnapshot = stackStream.str();
                     }
+
+                    // Capture raw x64 register context for IISCore accesses so
+                    // register-relative write destinations can be reconstructed.
+                    if (narrowModule.find("iiscore") != std::string::npos)
+                    {
+                        auto registerContext = pcCursor->GetCrossPlatformContext();
+                        auto const* contextBytes = reinterpret_cast<uint8_t const*>(&registerContext);
+                        std::ostringstream contextStream;
+                        contextStream << std::hex << std::setfill('0');
+                        for (size_t i = 0; i < sizeof(registerContext); ++i)
+                        {
+                            if (i) contextStream << " ";
+                            contextStream << std::setw(2) << static_cast<unsigned>(contextBytes[i]);
+                        }
+                        registerContextHex = contextStream.str();
+
+                        // Overwrite events are recorded before the instruction;
+                        // Write events provide the corresponding write observation.
+                        // Query the target bytes at the event position for both.
+                        uint8_t memoryBytes[64]{};
+                        const size_t requested = static_cast<size_t>(
+                            std::min<uint64_t>(event.size, sizeof(memoryBytes)));
+                        if (requested > 0)
+                        {
+                            auto memoryResult = pcCursor->QueryMemoryBuffer(
+                                GuestAddress{event.address}, BufferView{memoryBytes, requested});
+                            memoryBytesSize = std::min<size_t>(requested, memoryResult.Size);
+                            std::ostringstream memoryStream;
+                            memoryStream << std::hex << std::setfill('0');
+                            for (size_t i = 0; i < memoryBytesSize; ++i)
+                            {
+                                if (i) memoryStream << " ";
+                                memoryStream << std::setw(2) << static_cast<unsigned>(memoryBytes[i]);
+                            }
+                            memoryBytesAtEvent = memoryStream.str();
+                        }
+                    }
                 }
 
                 const char* phase = event.position < op.postGcPosition
@@ -495,7 +535,10 @@ int main(int argc, char** argv)
                        << "0x" << std::hex << stackPointer << std::dec << ","
                        << "0x" << std::hex << framePointer << std::dec << ","
                        << "\"" << stackSnapshot << "\","
-                       << event.threadId << "," << narrowModule << "\n";
+                       << event.threadId << "," << narrowModule << ","
+                       << "\"" << registerContextHex << "\","
+                       << "\"" << memoryBytesAtEvent << "\","
+                       << memoryBytesSize << "\n";
 
                 ++totalDescriptorAccesses;
                 const bool isRead = event.access == DataAccessType::Read;

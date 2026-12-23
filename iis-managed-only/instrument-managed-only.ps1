@@ -31,6 +31,9 @@ $fieldBlock = @'
     internal bool DiagnosticHeapArray { get; private set; }
     internal bool DiagnosticPoisonApplied { get; set; }
     internal bool DiagnosticPoisonMarkerExists { get; set; }
+    internal bool DiagnosticPBufferSubstitutionMarkerExists { get; set; }
+    internal bool DiagnosticPBufferSubstitutionApplied { get; set; }
+    internal object DiagnosticPostReturnGate { get; } = new();
     internal byte[]? DiagnosticDescriptorSnapshot { get; private set; }
     internal WeakReference? DiagnosticDescriptorArray { get; private set; }
     internal int DiagnosticSequence { get; set; }
@@ -48,6 +51,8 @@ $base = $base.Replace($initAnchor, $initAnchor + $lf +
 '        DiagnosticHeapArray = false;' + $lf +
 '        DiagnosticPoisonApplied = false;' + $lf +
 '        DiagnosticPoisonMarkerExists = false;' + $lf +
+'        DiagnosticPBufferSubstitutionMarkerExists = false;' + $lf +
+'        DiagnosticPBufferSubstitutionApplied = false;' + $lf +
 '        DiagnosticDescriptorSnapshot = null;' + $lf +
 '        DiagnosticDescriptorArray = null;' + $lf +
 '        DiagnosticSequence = 0;')
@@ -99,7 +104,10 @@ $stackReplacement = @'
                     DiagnosticChunkCount = chunkCount;
                     DiagnosticDescriptorSize = sizeof(HTTP_DATA_CHUNK);
                     DiagnosticHeapArray = false;
-                    if (System.IO.File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors"))
+                    DiagnosticPBufferSubstitutionMarkerExists =
+                        System.IO.File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-same-thread-pbuffer-substitution");
+                    if (System.IO.File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors") ||
+                        DiagnosticPBufferSubstitutionMarkerExists)
                     {
                         var descriptorByteCount = checked(chunkCount * sizeof(HTTP_DATA_CHUNK));
                         DiagnosticDescriptorSnapshot = new ReadOnlySpan<byte>((void*)chunks, descriptorByteCount).ToArray();
@@ -174,6 +182,8 @@ $base = $base.Replace($resetAnchor,$resetAnchor + $lf +
 '        DiagnosticHeapArray = false;' + $lf +
 '        DiagnosticPoisonApplied = false;' + $lf +
 '        DiagnosticPoisonMarkerExists = false;' + $lf +
+'        DiagnosticPBufferSubstitutionMarkerExists = false;' + $lf +
+'        DiagnosticPBufferSubstitutionApplied = false;' + $lf +
 '        DiagnosticDescriptorSnapshot = null;' + $lf +
 '        DiagnosticDescriptorArray = null;' + $lf +
 '        DiagnosticSequence = 0;')
@@ -232,8 +242,11 @@ if (([regex]::Matches($engine,[regex]::Escape($assertAnchor))).Count -ne 1) { th
 $engine = $engine.Replace($assertAnchor,$assertAnchor + $lf +
 '            if (_runningOperation is AsyncWriteOperationBase writeOperation)' + $lf +
 '            {' + $lf +
-'                diagnosticSequence = writeOperation.DiagnosticSequence;' + $lf +
-'                IisManagedTtdMarkers.MarkCompletionEntry(diagnosticSequence);' + $lf +
+'                lock (writeOperation.DiagnosticPostReturnGate)' + $lf +
+'                {' + $lf +
+'                    diagnosticSequence = writeOperation.DiagnosticSequence;' + $lf +
+'                    IisManagedTtdMarkers.MarkCompletionEntry(diagnosticSequence);' + $lf +
+'                }' + $lf +
 '            }')
 $tailAnchor = '        continuation.Invoke();' + $lf + '        nextContinuation?.Invoke();'
 if (([regex]::Matches($engine,[regex]::Escape($tailAnchor))).Count -ne 1) { throw 'Expected one NotifyCompletion tail.' }
@@ -427,15 +440,26 @@ internal static class IisManagedTtdMarkers
     private static readonly GCHandle CompletionExitPin = GCHandle.Alloc(CompletionExitMarkers, GCHandleType.Pinned);
 
     private static int _sequence;
+    private const int ControlledPBufferLength = 1024 * 1024;
+    private static byte[]? ControlledPBuffer;
+    private static GCHandle ControlledPBufferPin;
+    private static nint ControlledPBufferAddress;
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<int, StackPoisonRequest> PendingPoisonRequests = new();
 
 #pragma warning disable CA2255 // Test-only module initializer for diagnostic marker initialization.
     [ModuleInitializer]
     internal static void InitializeForTtd()
     {
-        // Pin marker storage before the first request so static initialization
-        // cannot delay the post-InvokeOperation return marker.
-        Console.Error.WriteLine($"IIS-MANAGED-TTD markerArrays return=0x{unchecked((ulong)ReturnPin.AddrOfPinnedObject().ToInt64()):X} postGc=0x{unchecked((ulong)PostGcPin.AddrOfPinnedObject().ToInt64()):X} completionEntry=0x{unchecked((ulong)CompletionEntryPin.AddrOfPinnedObject().ToInt64()):X} completionExit=0x{unchecked((ulong)CompletionExitPin.AddrOfPinnedObject().ToInt64()):X}");
+        // Pin marker storage and the replacement payload before the first request.
+        // This keeps the same-thread post-return mutation free of allocation/GC.
+        ControlledPBuffer ??= new byte[ControlledPBufferLength];
+        Array.Fill(ControlledPBuffer, (byte)'Z');
+        if (!ControlledPBufferPin.IsAllocated)
+        {
+            ControlledPBufferPin = GCHandle.Alloc(ControlledPBuffer, GCHandleType.Pinned);
+            ControlledPBufferAddress = ControlledPBufferPin.AddrOfPinnedObject();
+        }
+        Console.Error.WriteLine($"IIS-MANAGED-TTD markerArrays return=0x{unchecked((ulong)ReturnPin.AddrOfPinnedObject().ToInt64()):X} postGc=0x{unchecked((ulong)PostGcPin.AddrOfPinnedObject().ToInt64()):X} completionEntry=0x{unchecked((ulong)CompletionEntryPin.AddrOfPinnedObject().ToInt64()):X} completionExit=0x{unchecked((ulong)CompletionExitPin.AddrOfPinnedObject().ToInt64()):X} pBufferReplacement=0x{unchecked((ulong)ControlledPBufferAddress):X} bytes={ControlledPBufferLength}");
     }
 #pragma warning restore CA2255
 
@@ -590,6 +614,66 @@ internal static class IisManagedTtdMarkers
         }
     }
 
+    internal static unsafe void ApplySameThreadPBufferSubstitution(AsyncWriteOperationBase operation, int sequence)
+    {
+        var address = operation.DiagnosticDescriptorAddress;
+        var chunks = operation.DiagnosticChunkCount;
+        var elementSize = operation.DiagnosticDescriptorSize;
+        var snapshot = operation.DiagnosticDescriptorSnapshot;
+        if (address == 0 || chunks <= 0 || elementSize < 20 || snapshot is null ||
+            ControlledPBufferAddress == 0 || ControlledPBuffer is null)
+        {
+            Log($"IIS-POST-RETURN-PBUFFER-SUBSTITUTION sequence={sequence} applied=false reason=metadata-unavailable");
+            return;
+        }
+
+        var byteCount = checked(chunks * elementSize);
+        if (snapshot.Length != byteCount)
+        {
+            Log($"IIS-POST-RETURN-PBUFFER-SUBSTITUTION sequence={sequence} applied=false reason=snapshot-size-mismatch expected={byteCount} actual={snapshot.Length}");
+            return;
+        }
+
+        var descriptors = new ReadOnlySpan<byte>((void*)address, byteCount);
+        if (!descriptors.SequenceEqual(snapshot))
+        {
+            Log($"IIS-POST-RETURN-PBUFFER-SUBSTITUTION sequence={sequence} applied=false reason=stack-range-reused snapshotMatches=false descriptors={Hex(address)} bytes={byteCount}");
+            return;
+        }
+
+        nint firstOriginal = 0;
+        uint firstLength = 0;
+        for (var i = 0; i < chunks; i++)
+        {
+            var item = (byte*)address + (i * elementSize);
+            var chunkType = *(uint*)item;
+            var originalPointer = *(nint*)(item + 8);
+            var length = *(uint*)(item + 16);
+            if (chunkType != 0 || originalPointer == 0 || length == 0 || length > ControlledPBufferLength)
+            {
+                Log($"IIS-POST-RETURN-PBUFFER-SUBSTITUTION sequence={sequence} applied=false reason=unsupported-descriptor index={i} type={chunkType} original=0x{unchecked((ulong)originalPointer):X} length={length}");
+                return;
+            }
+            if (i == 0)
+            {
+                firstOriginal = originalPointer;
+                firstLength = length;
+            }
+        }
+
+        for (var i = 0; i < chunks; i++)
+        {
+            var item = (byte*)address + (i * elementSize);
+            *(nint*)(item + 8) = ControlledPBufferAddress;
+        }
+
+        operation.DiagnosticPBufferSubstitutionApplied = true;
+        Log($"IIS-POST-RETURN-PBUFFER-SUBSTITUTION sequence={sequence} applied=true stage=after-managed-return-before-completion-entry descriptors={Hex(address)} chunks={chunks} descriptorBytes={byteCount} originalFirst=0x{unchecked((ulong)firstOriginal):X} replacement=0x{unchecked((ulong)ControlledPBufferAddress):X} firstLength={firstLength} payloadLength={ControlledPBufferLength} snapshotMatches=true nativeThreadId={GetCurrentThreadId()}");
+    }
+
+    [DllImport("kernel32.dll")]
+    private static extern uint GetCurrentThreadId();
+
     internal static void SchedulePostReturnStackPoison(AsyncWriteOperationBase operation)
     {
         if (operation.DiagnosticHeapArray || !operation.DiagnosticPoisonMarkerExists ||
@@ -712,14 +796,21 @@ internal static class IisManagedTtdMarkers
             return;
         }
 
-        // Protect independent descriptor pages and, when explicitly requested,
-        // schedule a one-shot overwrite of the original expired stack descriptors.
-        ProtectGuardPageAfterReturn(sequence);
-        if (!operation.DiagnosticHeapArray && operation.DiagnosticPoisonMarkerExists)
+        // Serialize the immediate post-return mutation against the first completion
+        // callback action. The replacement itself runs synchronously on this thread.
+        lock (operation.DiagnosticPostReturnGate)
         {
-            SchedulePostReturnStackPoison(operation);
+            ProtectGuardPageAfterReturn(sequence);
+            if (!operation.DiagnosticHeapArray && operation.DiagnosticPoisonMarkerExists)
+            {
+                SchedulePostReturnStackPoison(operation);
+            }
+            PublishReturnBoundary(sequence);
+            if (!operation.DiagnosticHeapArray && operation.DiagnosticPBufferSubstitutionMarkerExists)
+            {
+                ApplySameThreadPBufferSubstitution(operation, sequence);
+            }
         }
-        PublishReturnBoundary(sequence);
         MarkPendingReturnDiagnostics(operation, sequence);
     }
 

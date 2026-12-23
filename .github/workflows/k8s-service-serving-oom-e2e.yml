@@ -196,7 +196,7 @@ jobs:
           set -euo pipefail
           ns=tenant
           node=service-serving-oom-control-plane
-          kcm=kube-controller-manager-service-serving-oom-control-plane
+          kcm_unit=service-serving-signer-oom.service
           batch_size=100
           max_total=1200
           annotation_key="kubernetes.io/service-names"
@@ -208,13 +208,23 @@ jobs:
           done
           kubectl get serviceaccount default -n "$ns"
 
+          controller_logs() {
+            docker exec "$node" journalctl -u "$kcm_unit" --no-pager -o cat 2>/dev/null || true
+          }
+
           check_oom() {
-            status=$(kubectl get pod -n kube-system "$kcm" -o json 2>/dev/null || true)
-            reason=$(printf '%s' "$status" | jq -r '.status.containerStatuses[0].lastState.terminated.reason // empty' 2>/dev/null || true)
-            restarts=$(printf '%s' "$status" | jq -r '.status.containerStatuses[0].restartCount // 0' 2>/dev/null || echo 0)
-            if [ "$reason" = "OOMKilled" ] && [ "$restarts" -ge 1 ]; then
-              echo "OOM_CONFIRMED reason=$reason restartCount=$restarts"
-              kubectl logs -n kube-system "$kcm" --previous > /tmp/kcm-oom-previous.log 2>&1 || true
+            cg=$(docker exec "$node" systemctl show -p ControlGroup --value "$kcm_unit" 2>/dev/null || true)
+            if [ -z "$cg" ]; then return 1; fi
+            events=$(docker exec "$node" cat "/sys/fs/cgroup$c g/memory.events" 2>/dev/null || true)
+            if [ -z "$events" ]; then
+              events=$(docker exec "$node" cat "/sys/fs/cgroup$cg/memory.events" 2>/dev/null || true)
+            fi
+            oom_kill=$(printf '%s\n' "$events" | awk '$1 == "oom_kill" {print $2}')
+            oom_kill=${oom_kill:-0}
+            if [ "$oom_kill" -ge 1 ]; then
+              result=$(docker exec "$node" systemctl show -p Result --value "$kcm_unit" 2>/dev/null || true)
+              echo "OOM_CONFIRMED systemd_result=$result oom_kill_events=$oom_kill cgroup=$cg"
+              controller_logs > /tmp/kcm-oom-previous.log
               grep OOM_E2E_SNAPSHOT /tmp/kcm-oom-previous.log | tail -5 || true
               grep OOM_E2E_APPEND /tmp/kcm-oom-previous.log | tail -5 || true
               return 0
@@ -277,7 +287,7 @@ jobs:
             processed=0
             for poll in $(seq 1 180); do
               if check_oom; then oom=true; break; fi
-              processed=$(kubectl logs -n kube-system "$kcm" 2>/dev/null | grep -c OOM_E2E_APPEND || true)
+              processed=$(controller_logs | grep -c OOM_E2E_APPEND || true)
               pcrs=$(kubectl get podcertificaterequests -n "$ns" -o json 2>/dev/null | jq '[.items[] | select(.spec.signerName == "kubernetes.io/service-serving")] | length' || echo 0)
               if [ "$processed" -ge "$expected" ] && [ "$pcrs" -ge "$count" ]; then break; fi
               sleep 2
@@ -287,7 +297,7 @@ jobs:
               echo "KCM failed to process batch: processed=$processed expected=$expected"
               kubectl get pods -n "$ns" -o wide || true
               kubectl get podcertificaterequests -n "$ns" -o name || true
-              kubectl logs -n kube-system "$kcm" --tail=200 || true
+              controller_logs | tail -n 200 || true
               exit 1
             fi
 
@@ -295,29 +305,31 @@ jobs:
             # batch's retained bytes come from the mapper, not live API objects.
             kubectl delete pods -n "$ns" -l oom-proof-batch="$((start / batch_size))" --grace-period=0 --force --wait=false >/dev/null
             live=1
+            live_pods=1
             for poll in $(seq 1 120); do
               if check_oom; then oom=true; break; fi
               live=$(kubectl get podcertificaterequests -n "$ns" -o json 2>/dev/null | jq '[.items[] | select(.spec.signerName == "kubernetes.io/service-serving")] | length' || echo 0)
-              if [ "$live" -eq 0 ]; then break; fi
+              live_pods=$(kubectl get pods -n "$ns" -l oom-proof-batch="$((start / batch_size))" -o json 2>/dev/null | jq '.items | length' || echo 0)
+              if [ "$live" -eq 0 ] && [ "$live_pods" -eq 0 ]; then break; fi
               sleep 2
             done
             if [ "$oom" = true ]; then break; fi
-            if [ "$live" -ne 0 ]; then
-              echo "PCR GC did not finish before next batch: live=$live"
+            if [ "$live" -ne 0 ] || [ "$live_pods" -ne 0 ]; then
+              echo "API garbage collection did not finish before next batch: live_PCRs=$live live_Pods=$live_pods"
               exit 1
             fi
 
             total=$expected
             echo "BATCH_GC_COMPLETE total_unique_keys=$total live_PCRs=$live"
-            snapshot=$(kubectl logs -n kube-system "$kcm" 2>/dev/null | grep OOM_E2E_SNAPSHOT | tail -n1 || true)
+            snapshot=$(controller_logs | grep OOM_E2E_SNAPSHOT | tail -n1 || true)
             echo "KCM_SNAPSHOT $snapshot"
             if check_oom; then oom=true; break; fi
           done
 
           if [ "$oom" != true ]; then
             echo "NO_OOM observed after $max_total unique stale keys; constrained-memory proof did not trigger" >&2
-            kubectl get pod -n kube-system "$kcm" -o json | jq '.status.containerStatuses'
-            kubectl logs -n kube-system "$kcm" --tail=100 || true
+            docker exec "$node" systemctl show "$kcm_unit" -p ActiveState -p Result -p ExecMainStatus
+            controller_logs | tail -n 100 || true
             exit 1
           fi
 

@@ -107,6 +107,13 @@ jobs:
           kind build node-image --type release --image kindest/node:v1.38.0 v1.38.0
           kind create cluster --name service-serving-oom --image kindest/node:v1.38.0 --config /tmp/kind-oom.yaml --wait 240s
 
+          # The isolated KCM uses its normal system:kube-controller-manager
+          # kubeconfig with service-account credentials disabled. Grant that
+          # identity only the official ServiceServingSigner controller role.
+          kubectl create clusterrolebinding service-serving-oom-kcm-signer \
+            --clusterrole=system:controller:kube-service-serving-signer \
+            --user=system:kube-controller-manager
+
           node=service-serving-oom-control-plane
           # Keep the stock static KCM for the PCR cleaner, but disable its
           # ServiceServingSigner. The isolated test signer below owns that mapper.
@@ -215,10 +222,7 @@ jobs:
           check_oom() {
             cg=$(docker exec "$node" systemctl show -p ControlGroup --value "$kcm_unit" 2>/dev/null || true)
             if [ -z "$cg" ]; then return 1; fi
-            events=$(docker exec "$node" cat "/sys/fs/cgroup$c g/memory.events" 2>/dev/null || true)
-            if [ -z "$events" ]; then
-              events=$(docker exec "$node" cat "/sys/fs/cgroup$cg/memory.events" 2>/dev/null || true)
-            fi
+            events=$(docker exec "$node" cat "/sys/fs/cgroup$cg/memory.events" 2>/dev/null || true)
             oom_kill=$(printf '%s\n' "$events" | awk '$1 == "oom_kill" {print $2}')
             oom_kill=${oom_kill:-0}
             if [ "$oom_kill" -ge 1 ]; then

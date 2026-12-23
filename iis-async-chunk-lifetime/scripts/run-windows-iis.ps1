@@ -522,6 +522,18 @@ try {
             Remove-Item $postReturnStackPoisonMarkerPath -Force -ErrorAction SilentlyContinue
         }
 
+        # Replace pBuffer fields synchronously on the same thread immediately after
+        # InvokeOperation returns. Every replacement points to a pinned Z-filled buffer.
+        $pBufferSubstitutionMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-same-thread-pbuffer-substitution'
+        try {
+            'Substitute each expired stack HTTP_DATA_CHUNK pBuffer with a pinned Z-filled test buffer.' | Set-Content -Encoding UTF8 $pBufferSubstitutionMarkerPath
+            $stage = 'same-thread-post-return-pbuffer-substitution'
+            Say "STAGE=$stage"
+            Run-IntegrityCase 'same-thread-post-return-pbuffer-substitution' '/stream-segments?segments=21&segmentSize=458752&batchSegments=7' 'structure-poison-segments' 1 65536 128 21 458752
+        } finally {
+            Remove-Item $pBufferSubstitutionMarkerPath -Force -ErrorAction SilentlyContinue
+        }
+
         $stage = 'post-return-heap-natural-control'
         Say "STAGE=$stage"
         Run-IntegrityCase 'post-return-heap-natural-control' '/stream-segments?segments=243&segmentSize=65536' 'segments' 1 65536 128 243 65536
@@ -882,6 +894,8 @@ finally {
     if (Test-Path $forceGcMarkerPath) { Remove-Item $forceGcMarkerPath -Force -ErrorAction SilentlyContinue }
     $postReturnStackPoisonMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-poison-stack-descriptors'
     if (Test-Path $postReturnStackPoisonMarkerPath) { Remove-Item $postReturnStackPoisonMarkerPath -Force -ErrorAction SilentlyContinue }
+    $pBufferSubstitutionMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-same-thread-pbuffer-substitution'
+    if (Test-Path $pBufferSubstitutionMarkerPath) { Remove-Item $pBufferSubstitutionMarkerPath -Force -ErrorAction SilentlyContinue }
     if ($siteCreated) { Stop-Website -Name $siteName -ErrorAction SilentlyContinue; Remove-Website -Name $siteName -ErrorAction SilentlyContinue }
     if ($poolCreated) { Stop-WebAppPool -Name $poolName -ErrorAction SilentlyContinue }
 

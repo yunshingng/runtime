@@ -165,10 +165,20 @@ jobs:
           kubectl create role pod-creator --verb=create --resource=pods -n "$ns"
           kubectl create rolebinding pod-creator --role=pod-creator --serviceaccount="$ns:pod-creator" -n "$ns"
           user="system:serviceaccount:$ns:pod-creator"
-          kubectl auth can-i --as="$user" create pods -n "$ns" | grep -qx yes
-          kubectl auth can-i --as="$user" create podcertificaterequests.certificates.k8s.io -n "$ns" | grep -qx no
-          kubectl auth can-i --as="$user" create services -n "$ns" | grep -qx no
-          kubectl auth can-i --as="$user" delete pods -n "$ns" | grep -qx no
+          # Obtain a short-lived real token for the restricted identity so the
+          # actual Pod create is authenticated as the tenant principal rather
+          # than relying on kubectl impersonation.
+          creator_token=$(kubectl create token pod-creator -n "$ns" --duration=10m)
+          test -n "$creator_token"
+          can_create_pods=$(kubectl auth can-i --as="$user" create pods -n "$ns")
+          can_create_pcrs=$(kubectl auth can-i --as="$user" create podcertificaterequests.certificates.k8s.io -n "$ns")
+          can_create_services=$(kubectl auth can-i --as="$user" create services -n "$ns")
+          can_delete_pods=$(kubectl auth can-i --as="$user" delete pods -n "$ns")
+          echo "POD_CREATOR_RBAC create_pods=$can_create_pods create_pcrs=$can_create_pcrs create_services=$can_create_services delete_pods=$can_delete_pods"
+          test "$can_create_pods" = "yes"
+          test "$can_create_pcrs" = "no"
+          test "$can_create_services" = "no"
+          test "$can_delete_pods" = "no"
 
           python3 - <<'PY'
           import json
@@ -211,7 +221,7 @@ jobs:
           PY
 
           # This request is impersonated as a principal that can only create Pods.
-          kubectl create --as="$user" -f /tmp/four-source-pod.json
+          kubectl --token="$creator_token" create -f /tmp/four-source-pod.json
           pcr_count=0
           for i in $(seq 1 180); do
             pcr_count=$(kubectl get podcertificaterequests -n "$ns" -o json | jq '[.items[] | select(.spec.signerName == "kubernetes.io/service-serving")] | length')

@@ -535,6 +535,21 @@ try {
         } finally {
             Remove-Item $heapPoisonMarkerPath -Force -ErrorAction SilentlyContinue
         }
+
+        # Hit exactly the 128-entry heap threshold using a one-page, isolated descriptor backing.
+        # StreamPipeWriter contributes one fewer sequence segment than the logical count:
+        # 129 x 4096-byte segments should produce 128 descriptors (4096 bytes total).
+        $heapGuardMarkerPath = Join-Path $env:ProgramData 'IisAsyncChunkLifetimeLab\enable-guard-page-descriptors'
+        'Use an isolated VirtualAlloc descriptor page for the >=128 heap allocation branch.' |
+            Set-Content -Encoding UTF8 $heapGuardMarkerPath
+        try {
+            $stage = 'post-return-heap-guard-page-request'
+            Say "STAGE=$stage"
+            Run-IntegrityCase 'guard-page-heap-descriptor-probe' '/stream-segments?segments=129&segmentSize=4096&batchSegments=129' 'segments' 1 65536 128 129 4096
+        } finally {
+            Remove-Item $heapGuardMarkerPath -Force -ErrorAction SilentlyContinue
+        }
+
         # Exercise the distinct WebSocketsAsyncIOEngine -> HttpWebsocketsWriteBytes
         # -> IHttpResponse2::WriteEntityChunks callback path with the same isolated
         # PAGE_GUARD descriptor backing used by the HTTP write test above.

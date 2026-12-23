@@ -205,6 +205,9 @@ $base = $base.Replace($returnAnchor,$returnReplacement.TrimEnd())
 
 $operation = [IO.File]::ReadAllText($operationPath).Replace($crlf,$lf)
 if ($operation.Contains('IIS-MANAGED-ONLY-TTD')) { throw 'AsyncIOOperation already instrumented.' }
+$invokeSignature = '    public AsyncContinuation? Invoke()'
+if (([regex]::Matches($operation,[regex]::Escape($invokeSignature))).Count -ne 1) { throw 'Expected one AsyncIOOperation.Invoke signature.' }
+$operation = $operation.Replace($invokeSignature,'    public unsafe AsyncContinuation? Invoke()')
 $invokeAnchor = @'
         if (InvokeOperation(out var hr, out var bytes))
         {
@@ -219,10 +222,65 @@ $invokeReplacement = @'
         {
             return Complete(hr, bytes);
         }
-        // IIS-MANAGED-ONLY-TTD: InvokeOperation has returned; its stackalloc/fixed
-        // descriptor scope has ended. The production ANCM DLL remains unmodified.
+        // IIS-MANAGED-ONLY-TTD: this inline block runs in the caller frame immediately
+        // after InvokeOperation returns. Do not call a helper before examining the
+        // expired stackalloc descriptors: a helper call would reuse their stack slots.
         if (this is AsyncWriteOperationBase writeOperation)
         {
+            if (!writeOperation.DiagnosticHeapArray &&
+                writeOperation.DiagnosticPBufferSubstitutionMarkerExists &&
+                writeOperation.DiagnosticDescriptorAddress != 0 &&
+                IisManagedTtdMarkers.ControlledPBufferAddress != 0)
+            {
+                var snapshot = writeOperation.DiagnosticDescriptorSnapshot;
+                var descriptorBase = (byte*)writeOperation.DiagnosticDescriptorAddress;
+                var descriptorCount = writeOperation.DiagnosticChunkCount;
+                var descriptorSize = writeOperation.DiagnosticDescriptorSize;
+                var descriptorBytes = checked(descriptorCount * descriptorSize);
+                var snapshotMatches = snapshot != null && snapshot.Length == descriptorBytes;
+                if (snapshotMatches)
+                {
+                    fixed (byte* snapshotBase = snapshot)
+                    {
+                        for (var i = 0; i < descriptorBytes; i++)
+                        {
+                            if (descriptorBase[i] != snapshotBase[i])
+                            {
+                                snapshotMatches = false;
+                                break;
+                            }
+                        }
+
+                        if (snapshotMatches)
+                        {
+                            for (var i = 0; i < descriptorCount; i++)
+                            {
+                                var item = descriptorBase + (i * descriptorSize);
+                                var chunkType = *(uint*)item;
+                                var originalPointer = *(nint*)(item + 8);
+                                var bufferLength = *(uint*)(item + 16);
+                                if (chunkType != 0 || originalPointer == 0 ||
+                                    bufferLength == 0 || bufferLength > 1024 * 1024)
+                                {
+                                    snapshotMatches = false;
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (snapshotMatches)
+                        {
+                            for (var i = 0; i < descriptorCount; i++)
+                            {
+                                var item = descriptorBase + (i * descriptorSize);
+                                *(nint*)(item + 8) = IisManagedTtdMarkers.ControlledPBufferAddress;
+                            }
+                            writeOperation.DiagnosticPBufferSubstitutionApplied = true;
+                        }
+                    }
+                }
+            }
+
             IisManagedTtdMarkers.MarkPendingReturn(writeOperation);
         }
         return null;
@@ -443,7 +501,7 @@ internal static class IisManagedTtdMarkers
     private const int ControlledPBufferLength = 1024 * 1024;
     private static byte[]? ControlledPBuffer;
     private static GCHandle ControlledPBufferPin;
-    private static nint ControlledPBufferAddress;
+    internal static nint ControlledPBufferAddress;
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<int, StackPoisonRequest> PendingPoisonRequests = new();
 
 #pragma warning disable CA2255 // Test-only module initializer for diagnostic marker initialization.
@@ -806,10 +864,6 @@ internal static class IisManagedTtdMarkers
                 SchedulePostReturnStackPoison(operation);
             }
             PublishReturnBoundary(sequence);
-            if (!operation.DiagnosticHeapArray && operation.DiagnosticPBufferSubstitutionMarkerExists)
-            {
-                ApplySameThreadPBufferSubstitution(operation, sequence);
-            }
         }
         MarkPendingReturnDiagnostics(operation, sequence);
     }
@@ -833,7 +887,7 @@ internal static class IisManagedTtdMarkers
         if (!operation.DiagnosticHeapArray)
         {
             Console.Error.WriteLine(
-                $"IIS-PENDING-STACK-PROBE sequence={sequence} chunks={chunks} bufferBytes={operation.DiagnosticBufferLength} markerExists={operation.DiagnosticPoisonMarkerExists.ToString().ToLowerInvariant()} poisonApplied={operation.DiagnosticPoisonApplied.ToString().ToLowerInvariant()} descriptors={Hex(address)}");
+                $"IIS-PENDING-STACK-PROBE sequence={sequence} chunks={chunks} bufferBytes={operation.DiagnosticBufferLength} markerExists={operation.DiagnosticPoisonMarkerExists.ToString().ToLowerInvariant()} poisonApplied={operation.DiagnosticPoisonApplied.ToString().ToLowerInvariant()} pBufferSubstitutionEnabled={operation.DiagnosticPBufferSubstitutionMarkerExists.ToString().ToLowerInvariant()} pBufferSubstitutionApplied={operation.DiagnosticPBufferSubstitutionApplied.ToString().ToLowerInvariant()} descriptors={Hex(address)}");
         }
         Console.Error.WriteLine(
             $"IIS-NATIVE-PENDING-TRACE event=PENDING sequence={sequence} operationType={operation.GetType().FullName} handler=0x0 descriptors={Hex(address)} chunks={chunks} descriptorSize={elementSize} returnMarker={Hex(returnMarker)} postGcMarker={Hex(postGcMarker)} completionEntryMarker={Hex(completionEntryMarker)} completionExitMarker={Hex(completionExitMarker)} tick={Environment.TickCount64} hr=0x00000000");

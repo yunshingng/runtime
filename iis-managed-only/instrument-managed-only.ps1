@@ -29,6 +29,7 @@ $fieldBlock = @'
     internal int DiagnosticDescriptorSize { get; private set; }
     internal int DiagnosticBufferLength { get; set; }
     internal bool DiagnosticHeapArray { get; private set; }
+    internal bool DiagnosticGuardPage { get; set; }
     internal bool DiagnosticPoisonApplied { get; set; }
     internal bool DiagnosticPoisonMarkerExists { get; set; }
     internal byte[]? DiagnosticDescriptorSnapshot { get; private set; }
@@ -46,6 +47,7 @@ $base = $base.Replace($initAnchor, $initAnchor + $lf +
 '        DiagnosticDescriptorSize = 0;' + $lf +
 '        DiagnosticBufferLength = 0;' + $lf +
 '        DiagnosticHeapArray = false;' + $lf +
+'        DiagnosticGuardPage = false;' + $lf +
 '        DiagnosticPoisonApplied = false;' + $lf +
 '        DiagnosticPoisonMarkerExists = false;' + $lf +
 '        DiagnosticDescriptorSnapshot = null;' + $lf +
@@ -64,6 +66,7 @@ $stackReplacement = @'
             {
                 var descriptorByteCount = checked(chunkCount * sizeof(HTTP_DATA_CHUNK));
                 DiagnosticSequence = IisManagedTtdMarkers.AllocateSequence();
+                DiagnosticGuardPage = true;
                 var guardedChunks = (HTTP_DATA_CHUNK*)IisManagedTtdMarkers.AllocateGuardPage(DiagnosticSequence, descriptorByteCount);
                 try
                 {
@@ -81,11 +84,13 @@ $stackReplacement = @'
                     else
                     {
                         IisManagedTtdMarkers.ReleaseGuardPage(DiagnosticSequence, "synchronous-completion");
+                        DiagnosticGuardPage = false;
                     }
                 }
                 catch
                 {
                     IisManagedTtdMarkers.ReleaseGuardPage(DiagnosticSequence, "invoke-threw");
+                    DiagnosticGuardPage = false;
                     throw;
                 }
             }
@@ -120,33 +125,69 @@ $heapAnchor = @'
 $heapAnchor = & $normalize $heapAnchor
 if (([regex]::Matches($base,[regex]::Escape($heapAnchor.TrimEnd()))).Count -ne 1) { throw 'Expected one heap descriptor allocation.' }
 $heapReplacement = @'
-            var poisonHeapDescriptors = System.IO.File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-poison-heap-descriptors");
-            var chunks = new HTTP_DATA_CHUNK[chunkCount];
-            DiagnosticDescriptorArray = new WeakReference(chunks);
-            fixed (HTTP_DATA_CHUNK* pDataChunks = chunks)
-            {
-                hr = WriteSequence(_requestHandler, chunkCount, _buffer, pDataChunks, out completionExpected);
-                if (completionExpected)
-                {
-                    DiagnosticDescriptorAddress = (nint)pDataChunks;
-                    DiagnosticChunkCount = chunkCount;
-                    DiagnosticDescriptorSize = sizeof(HTTP_DATA_CHUNK);
-                    DiagnosticHeapArray = true;
-                }
-            }
-            // Poison immediately after fixed() has ended. The array remains strongly
-            // rooted by this local until KeepAlive, but the original address is no
-            // longer pinned, matching the lifetime boundary under investigation.
-            if (completionExpected && poisonHeapDescriptors)
+            var guardPageMode = System.IO.File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-guard-page-descriptors");
+            if (guardPageMode)
             {
                 var descriptorByteCount = checked(chunkCount * sizeof(HTTP_DATA_CHUNK));
                 DiagnosticSequence = IisManagedTtdMarkers.AllocateSequence();
-                new Span<byte>((void*)DiagnosticDescriptorAddress, descriptorByteCount).Fill(0xA5);
-                DiagnosticPoisonApplied = true;
-                Console.Error.WriteLine(
-                    $"IIS-POST-RETURN-HEAP-DESCRIPTOR-OVERWRITE sequence={DiagnosticSequence} descriptors=0x{unchecked((ulong)DiagnosticDescriptorAddress):X} bytes={descriptorByteCount} stage=after-fixed-scope-exit-before-InvokeOperation-return pattern=0xA5");
+                DiagnosticGuardPage = true;
+                var guardedChunks = (HTTP_DATA_CHUNK*)IisManagedTtdMarkers.AllocateGuardPage(DiagnosticSequence, descriptorByteCount);
+                try
+                {
+                    hr = WriteSequence(_requestHandler, chunkCount, _buffer, guardedChunks, out completionExpected);
+                    if (completionExpected)
+                    {
+                        DiagnosticDescriptorAddress = (nint)guardedChunks;
+                        DiagnosticChunkCount = chunkCount;
+                        DiagnosticDescriptorSize = sizeof(HTTP_DATA_CHUNK);
+                        DiagnosticHeapArray = true;
+                        DiagnosticPoisonMarkerExists = true;
+                        Console.Error.WriteLine(
+                            $"IIS-GUARD-DESCRIPTOR-PAGE-PENDING sequence={DiagnosticSequence} branch=heap descriptors=0x{unchecked((ulong)DiagnosticDescriptorAddress):X} bytes={descriptorByteCount} chunks={chunkCount}");
+                    }
+                    else
+                    {
+                        IisManagedTtdMarkers.ReleaseGuardPage(DiagnosticSequence, "synchronous-completion");
+                        DiagnosticGuardPage = false;
+                    }
+                }
+                catch
+                {
+                    IisManagedTtdMarkers.ReleaseGuardPage(DiagnosticSequence, "invoke-threw");
+                    DiagnosticGuardPage = false;
+                    throw;
+                }
             }
-            GC.KeepAlive(chunks);
+            else
+            {
+                var poisonHeapDescriptors = System.IO.File.Exists(@"C:\ProgramData\IisAsyncChunkLifetimeLab\enable-poison-heap-descriptors");
+                var chunks = new HTTP_DATA_CHUNK[chunkCount];
+                DiagnosticDescriptorArray = new WeakReference(chunks);
+                fixed (HTTP_DATA_CHUNK* pDataChunks = chunks)
+                {
+                    hr = WriteSequence(_requestHandler, chunkCount, _buffer, pDataChunks, out completionExpected);
+                    if (completionExpected)
+                    {
+                        DiagnosticDescriptorAddress = (nint)pDataChunks;
+                        DiagnosticChunkCount = chunkCount;
+                        DiagnosticDescriptorSize = sizeof(HTTP_DATA_CHUNK);
+                        DiagnosticHeapArray = true;
+                    }
+                }
+                // Poison immediately after fixed() has ended. The array remains strongly
+                // rooted by this local until KeepAlive, but the original address is no
+                // longer pinned, matching the lifetime boundary under investigation.
+                if (completionExpected && poisonHeapDescriptors)
+                {
+                    var descriptorByteCount = checked(chunkCount * sizeof(HTTP_DATA_CHUNK));
+                    DiagnosticSequence = IisManagedTtdMarkers.AllocateSequence();
+                    new Span<byte>((void*)DiagnosticDescriptorAddress, descriptorByteCount).Fill(0xA5);
+                    DiagnosticPoisonApplied = true;
+                    Console.Error.WriteLine(
+                        $"IIS-POST-RETURN-HEAP-DESCRIPTOR-OVERWRITE sequence={DiagnosticSequence} descriptors=0x{unchecked((ulong)DiagnosticDescriptorAddress):X} bytes={descriptorByteCount} stage=after-fixed-scope-exit-before-InvokeOperation-return pattern=0xA5");
+                }
+                GC.KeepAlive(chunks);
+            }
 '@
 $heapReplacement = & $normalize $heapReplacement
 $base = $base.Replace($heapAnchor.TrimEnd(),$heapReplacement.TrimEnd())
@@ -155,7 +196,7 @@ $writeChunksAnchor = '        return WriteChunks(requestHandler, nChunks, pDataC
 if (([regex]::Matches($base,[regex]::Escape($writeChunksAnchor))).Count -ne 1) { throw 'Expected one WriteChunks return in WriteSequence.' }
 $writeChunksReplacement = @'
         var hr = WriteChunks(requestHandler, nChunks, pDataChunks, out fCompletionExpected);
-        if (fCompletionExpected && DiagnosticSequence > 0 && !DiagnosticHeapArray)
+        if (fCompletionExpected && DiagnosticSequence > 0 && DiagnosticGuardPage)
         {
             IisManagedTtdMarkers.ArmGuardPageAfterNativeReturn(DiagnosticSequence);
         }
@@ -172,6 +213,7 @@ $base = $base.Replace($resetAnchor,$resetAnchor + $lf +
 '        DiagnosticDescriptorSize = 0;' + $lf +
 '        DiagnosticBufferLength = 0;' + $lf +
 '        DiagnosticHeapArray = false;' + $lf +
+'        DiagnosticGuardPage = false;' + $lf +
 '        DiagnosticPoisonApplied = false;' + $lf +
 '        DiagnosticPoisonMarkerExists = false;' + $lf +
 '        DiagnosticDescriptorSnapshot = null;' + $lf +
@@ -778,8 +820,10 @@ internal static class IisManagedTtdMarkers
         var descriptorMoved = currentAddress != 0 && currentAddress != address;
         Store(PostGcPin, sequence);
 
+        var weakAliveText = operation.DiagnosticDescriptorArray is null ? "not-applicable" : weakAlive.ToString().ToLowerInvariant();
+        var backing = operation.DiagnosticGuardPage ? "guard-page" : operation.DiagnosticHeapArray ? "managed-heap-array" : "stack-or-stack-probe";
         Console.Error.WriteLine(
-            $"[IIS-CHUNK-LIFETIME-OBSERVER] sequence={sequence} pending=true operationType={operation.GetType().FullName} branch={(operation.DiagnosticHeapArray ? "heap" : "stack")} chunks={chunks} bufferBytes={operation.DiagnosticBufferLength} descriptorSize={elementSize} descriptorAddress={Hex(address)} methodReturned=True forcedGcExecuted={forcedGcExecuted.ToString().ToLowerInvariant()} weakAliveAfterGC={weakAlive.ToString().ToLowerInvariant()} currentDescriptorAddressAfterGC={Hex(currentAddress)} descriptorMovedAfterGC={descriptorMoved.ToString().ToLowerInvariant()} pointerReadAfterReturn=False");
+            $"[IIS-CHUNK-LIFETIME-OBSERVER] sequence={sequence} pending=true operationType={operation.GetType().FullName} branch={(operation.DiagnosticHeapArray ? "heap" : "stack")} backing={backing} chunks={chunks} bufferBytes={operation.DiagnosticBufferLength} descriptorSize={elementSize} descriptorAddress={Hex(address)} methodReturned=True forcedGcExecuted={forcedGcExecuted.ToString().ToLowerInvariant()} weakAliveAfterGC={weakAliveText} currentDescriptorAddressAfterGC={Hex(currentAddress)} descriptorMovedAfterGC={descriptorMoved.ToString().ToLowerInvariant()} pointerReadAfterReturn=False");
     }
 
     internal static void MarkCompletionEntry(int sequence)

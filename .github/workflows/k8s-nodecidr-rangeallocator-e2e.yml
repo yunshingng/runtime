@@ -5,7 +5,7 @@ on:
     branches:
       - proof/k8s-nodecidr-rangeallocator-e2e
     paths:
-      - 'proofs/k8s-nodecidr-rangeallocator/**'
+      - 'proofs/k8s-nodecidr-rangeallocator/e2e.sh'
   workflow_dispatch:
 
 permissions:

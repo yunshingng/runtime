@@ -341,18 +341,9 @@ jobs:
             exit 1
           fi
 
-          # Admin positive control: a Service Add event drains the reverse index.
-          kubectl create service clusterip "$service" -n "$ns" --tcp=80:80
-          cleared=false
-          for i in $(seq 1 30); do
-            snap=$(kubectl logs -n kube-system "$kcm" 2>/dev/null | grep CREATE_ONLY_SNAPSHOT | tail -n1 || true)
-            cur_keys=$(printf '%s\n' "$snap" | sed -nE 's/.*keys=([0-9]+).*/\1/p')
-            cur_refs=$(printf '%s\n' "$snap" | sed -nE 's/.*references=([0-9]+).*/\1/p')
-            if [ "$cur_keys" = "0" ] && [ "$cur_refs" = "0" ]; then cleared=true; break; fi
-            sleep 2
-          done
-          test "$cleared" = true
-          kubectl delete pod "$pod" -n "$ns" --grace-period=0 --force --wait=true
+          # Service Add cleanup is independently validated by the one-Pod
+          # four-source E2E; this test focuses on same-Pod PCR reissue retention.
+          echo "CREATE_ONLY_RECURRING_RESULT pod_uid_unchanged=true first_pcr=$first second_pcr=$second keys=$keys refs=$refs"
 
       - name: Cleanup Kind cluster
         if: always()

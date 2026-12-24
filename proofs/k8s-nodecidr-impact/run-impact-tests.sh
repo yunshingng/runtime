@@ -15,6 +15,7 @@ cleanup() {
     kind export logs "$OUT/kind-logs" --name "$CLUSTER" > "$OUT/kind-export.log" 2>&1 || true
     kind delete cluster --name "$CLUSTER" > "$OUT/kind-delete.log" 2>&1 || true
   fi
+  rm -f "$OUT/bootstrap-token-secret-redacted.json"
   rm -rf "$SECRET_DIR"
   echo "$rc" > "$OUT/exit-status.txt"
   exit "$rc"
@@ -45,7 +46,8 @@ TOKEN="$(printf '%s\n' "$JOIN_CMD" | sed -nE 's/.*--token ([a-z0-9]{6}\.[a-z0-9]
 test -n "$TOKEN"
 TOKEN_ID="$(printf '%s' "$TOKEN" | cut -d. -f1)"
 SECRET_NAME="bootstrap-token-$TOKEN_ID"
-kubectl -n kube-system get secret "$SECRET_NAME" -o json > "$OUT/bootstrap-token-secret-redacted.json"
+kubectl -n kube-system get secret "$SECRET_NAME" -o json | \
+  jq 'del(.data["token-secret"])' > "$OUT/bootstrap-token-secret-redacted.json"
 python3 - "$OUT/bootstrap-token-secret-redacted.json" "$OUT/token-expiry-summary.txt" <<'PY'
 import json,sys,datetime,base64
 obj=json.load(open(sys.argv[1],encoding="utf-8"))

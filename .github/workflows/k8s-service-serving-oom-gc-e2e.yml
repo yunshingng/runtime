@@ -280,8 +280,8 @@ jobs:
             python3 - "$start" "$count" "$batch_size" "$ns" "$node" "$annotation_key" "$dir" <<'PY'
           import json, sys
           from pathlib import Path
-          start, count = int(sys.argv[1]), int(sys.argv[2])
-          namespace, node, key, out = sys.argv[3], sys.argv[4], sys.argv[5], Path(sys.argv[6])
+          start, count, batch_size = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+          namespace, node, key, out = sys.argv[4], sys.argv[5], sys.argv[6], Path(sys.argv[7])
           total_limit = 256 * 1024
           value_len = total_limit - len(key)
           for j in range(count):

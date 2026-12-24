@@ -298,19 +298,18 @@ jobs:
           # 15-minute PCR cleaner and kubelet's 10-minute + jitter abandonment
           # path to recreate the PCR for the same still-existing Pod.
           echo "WAITING_FOR_PCR_CLEANER_AND_KUBELET_REISSUE"
+          # Kubelet can recreate the PCR between two polling iterations, so
+          # do not require observing an empty API list as an intermediate state.
           second=""
-          old_pcr_disappeared=false
           for i in $(seq 1 140); do
-            current=$(kubectl get podcertificaterequests -n "$ns" -o json | jq -r --arg pod "$pod" '[.items[] | select(.spec.podName == $pod) | .metadata.name][0] // empty')
-            if [ -z "$current" ]; then
-              old_pcr_disappeared=true
-            elif [ "$current" != "$first" ]; then
+            current=$(kubectl get podcertificaterequests -n "$ns" -o json | jq -r --arg pod "$pod" '[.items[] | select(.spec.podName == $pod) | .metadata.name] | .[]' | grep -v -F "$first" | head -n1 || true)
+            if [ -n "$current" ] && [ "$current" != "$first" ]; then
               second="$current"
               break
             fi
             sleep 15
           done
-          if [ "$old_pcr_disappeared" != true ] || [ -z "$second" ] || [ "$second" = "$first" ]; then
+          if [ -z "$second" ] || [ "$second" = "$first" ]; then
             echo "Kubelet did not recreate PCR for persistent create-only Pod"
             kubectl get pod -n "$ns" "$pod" -o yaml || true
             kubectl get podcertificaterequests -n "$ns" -o yaml || true
@@ -318,6 +317,14 @@ jobs:
             kubectl logs -n kube-system "$kcm" --tail=300 || true
             exit 1
           fi
+          # Confirm that the cleaner removed the previous PCR and the new PCR
+          # belongs to the same still-existing Pod UID.
+          if kubectl get podcertificaterequests -n "$ns" "$first" >/dev/null 2>&1; then
+            echo "Old PCR still exists after kubelet reissue: $first"
+            exit 1
+          fi
+          second_uid=$(kubectl get podcertificaterequests -n "$ns" "$second" -o jsonpath='{.spec.podUID}')
+          test "$second_uid" = "$pod_uid"
 
           final_uid=$(kubectl get pod -n "$ns" "$pod" -o jsonpath='{.metadata.uid}')
           test "$final_uid" = "$pod_uid"

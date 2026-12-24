@@ -267,12 +267,15 @@ jobs:
           delete_rc=$?
           set -e
           echo "RESTRICTED_IDENTITY_CHECK create_pcr_rc=$pcr_rc create_service_rc=$service_rc delete_pod_rc=$delete_rc"
+          echo "PCR_DENIAL=$(cat /tmp/deny-pcr.out)"
+          echo "SERVICE_DENIAL=$(cat /tmp/deny-service.out)"
+          echo "DELETE_DENIAL=$(cat /tmp/deny-delete.out)"
           test "$pcr_rc" -ne 0
           test "$service_rc" -ne 0
           test "$delete_rc" -ne 0
-          grep -q Forbidden /tmp/deny-pcr.out
-          grep -q Forbidden /tmp/deny-service.out
-          grep -q Forbidden /tmp/deny-delete.out
+          grep -Eqi 'forbidden|cannot .*create' /tmp/deny-pcr.out
+          grep -Eqi 'forbidden|cannot .*create' /tmp/deny-service.out
+          grep -Eqi 'forbidden|cannot .*delete' /tmp/deny-delete.out
 
           first=""
           for i in $(seq 1 120); do

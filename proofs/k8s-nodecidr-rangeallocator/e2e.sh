@@ -94,10 +94,30 @@ jq -n --arg name "$CSR_NAME" --arg request "$CSR_B64" '{
   }
 }' > "$OUT_DIR/node-client-csr.json"
 
-# Submit as the bootstrap-token identity, not cluster-admin.
-kubectl --server="$API_SERVER" --certificate-authority="$CA_CERT" --token="$TOKEN" \
-  create -f "$OUT_DIR/node-client-csr.json" > "$OUT_DIR/csr-create-result.txt"
+# Build a fresh kubeconfig containing ONLY the bootstrap bearer token.
+# Do not inherit the runner's default admin client certificate from kind.
+BOOTSTRAP_KUBECONFIG="$SECRET_DIR/bootstrap.kubeconfig"
+kubectl config --kubeconfig="$BOOTSTRAP_KUBECONFIG" set-cluster nodecidr-e2e \
+  --server="$API_SERVER" --certificate-authority="$CA_CERT" --embed-certs=true >/dev/null
+kubectl config --kubeconfig="$BOOTSTRAP_KUBECONFIG" set-credentials bootstrap --token="$TOKEN" >/dev/null
+kubectl config --kubeconfig="$BOOTSTRAP_KUBECONFIG" set-context bootstrap \
+  --cluster=nodecidr-e2e --user=bootstrap >/dev/null
+kubectl config --kubeconfig="$BOOTSTRAP_KUBECONFIG" use-context bootstrap >/dev/null
+
+# Submit CSR as the bootstrap-token identity, not cluster-admin.
+kubectl --kubeconfig="$BOOTSTRAP_KUBECONFIG" create -f "$OUT_DIR/node-client-csr.json" \
+  > "$OUT_DIR/csr-create-result.txt"
 echo "BOOTSTRAP_CSR_SUBMITTED=yes" > "$OUT_DIR/bootstrap-csr-summary.txt"
+
+# Require Kubernetes to authenticate the request as a bootstrap token.
+kubectl get csr "$CSR_NAME" -o json > "$OUT_DIR/csr-status.json"
+CSR_USER="$(jq -r '.spec.username // empty' "$OUT_DIR/csr-status.json")"
+CSR_GROUPS="$(jq -c '.spec.groups // []' "$OUT_DIR/csr-status.json")"
+echo "$CSR_USER" > "$OUT_DIR/csr-authenticated-username.txt"
+echo "$CSR_GROUPS" > "$OUT_DIR/csr-authenticated-groups.json"
+[[ "$CSR_USER" == system:bootstrap:* ]]
+jq -e '.spec.groups | index("system:bootstrappers") != null and index("system:bootstrappers:kubeadm:default-node-token") != null' \
+  "$OUT_DIR/csr-status.json" >/dev/null
 
 # Require the cluster's actual auto-approver and signer; no manual approval.
 WAITED=0
@@ -114,8 +134,9 @@ while (( WAITED < 120 )); do
 done
 test -n "$CERT_B64"
 printf '%s' "$CERT_B64" | base64 -d > "$SECRET_DIR/node-client.crt"
-openssl x509 -in "$SECRET_DIR/node-client.crt" -noout -subject -issuer -dates > "$OUT_DIR/node-client-certificate-summary.txt"
-grep -F "CN = system:node:attacker-node" "$OUT_DIR/node-client-certificate-summary.txt" >/dev/null
+openssl x509 -in "$SECRET_DIR/node-client.crt" -noout -subject -issuer -dates -nameopt RFC2253 \
+  > "$OUT_DIR/node-client-certificate-summary.txt"
+grep -F "CN=system:node:attacker-node" "$OUT_DIR/node-client-certificate-summary.txt" >/dev/null
 
 cat > "$OUT_DIR/forbidden-node.json" <<'EOF'
 {"apiVersion":"v1","kind":"Node","metadata":{"name":"forbidden-node"},"spec":{"podCIDR":"0.0.0.0/1","podCIDRs":["0.0.0.0/1"],"providerID":"e2e://attacker-controlled-provider-id"}}

@@ -246,7 +246,7 @@ jobs:
           kcm=kube-controller-manager-service-serving-oom-control-plane
           annotation_key="kubernetes.io/service-names"
           sources_per_pod=5
-          pod_count=200
+          pod_count=206
           expected=$((sources_per_pod * pod_count))
           dir=/tmp/oom-bulk
           rm -rf "$dir"

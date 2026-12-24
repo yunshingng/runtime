@@ -333,7 +333,7 @@ jobs:
               exit 1
             fi
             processed=$(kubectl logs -n kube-system "$kcm" 2>/dev/null | grep -c OOM_E2E_APPEND || true)
-            live_pcrs=$(kubectl get podcertificaterequests -n "$ns" -o json 2>/dev/null | jq '[.items[] | select(.spec.signerName == "kubernetes.io/service-serving")] | length' || echo 0)
+            live_pcrs=$(kubectl get podcertificaterequests -n "$ns" -o name 2>/dev/null | awk 'END {print NR+0}')
             if [ "$processed" -ge "$expected" ] && [ "$live_pcrs" -ge "$expected" ]; then break; fi
             sleep 2
           done
@@ -350,8 +350,8 @@ jobs:
           kubectl delete pods -n "$ns" -l oom-proof-bulk=true --grace-period=0 --force --wait=false >/dev/null
           live_pods=1
           for poll in $(seq 1 900); do
-            live_pods=$(kubectl get pods -n "$ns" -l oom-proof-bulk=true -o json 2>/dev/null | jq '.items | length' || echo 0)
-            live_pcrs=$(kubectl get podcertificaterequests -n "$ns" -o json 2>/dev/null | jq '[.items[] | select(.spec.signerName == "kubernetes.io/service-serving")] | length' || echo 0)
+            live_pods=$(kubectl get pods -n "$ns" -l oom-proof-bulk=true -o name 2>/dev/null | awk 'END {print NR+0}')
+            live_pcrs=$(kubectl get podcertificaterequests -n "$ns" -o name 2>/dev/null | awk 'END {print NR+0}')
             if [ "$live_pods" -eq 0 ] && [ "$live_pcrs" -eq 0 ]; then break; fi
             sleep 2
           done

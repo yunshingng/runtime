@@ -89,9 +89,12 @@ for NODE in node-a node-b; do
 {
   "cniVersion": "1.0.0",
   "name": "podnet",
-  "type": "host-local",
-  "dataDir": "$SECRET_DIR/$NODE/state",
-  "ranges": [[{"subnet": "10.244.0.0/24"}]]
+  "type": "bridge",
+  "ipam": {
+    "type": "host-local",
+    "dataDir": "$SECRET_DIR/$NODE/state",
+    "ranges": [[{"subnet": "10.244.0.0/24"}]]
+  }
 }
 EOF
 done

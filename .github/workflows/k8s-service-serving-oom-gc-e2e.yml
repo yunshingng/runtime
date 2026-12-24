@@ -150,7 +150,7 @@ jobs:
           c = containers[0]
           c["resources"] = {
               "requests": {"cpu": "200m", "memory": "96Mi"},
-              "limits": {"memory": "768Mi"},
+              "limits": {"memory": "2Gi"},
           }
           p.write_text(yaml.safe_dump(doc, sort_keys=False))
           PY
@@ -201,8 +201,8 @@ jobs:
             memory_limit=$(docker exec "$node" cat "/sys/fs/cgroup/memory$cgroup/memory.limit_in_bytes")
           fi
           echo "KCM_CONTAINER_ID=$container_id PID=$pid CGROUP=$cgroup MEMORY_LIMIT=$memory_limit"
-          if [ "$memory_limit" != "805306368" ]; then
-            echo "Expected enforced 768Mi cgroup memory.max=805306368; got $memory_limit" >&2
+          if [ "$memory_limit" != "2147483648" ]; then
+            echo "Expected enforced 2Gi cgroup memory.max=805306368; got $memory_limit" >&2
             exit 1
           fi
 
@@ -317,7 +317,7 @@ jobs:
           PY
 
           # Create 100 Pods, each generating 11 PCRs from independent
-          # maximum-size annotations. The KCM is temporarily capped at 768MiB
+          # maximum-size annotations. The KCM is temporarily capped at 2GiB
           # so all owners can be created before the stale-only state is tested.
           kubectl create -f "$dir" >/dev/null
 

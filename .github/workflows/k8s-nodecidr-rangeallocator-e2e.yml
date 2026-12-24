@@ -1,0 +1,67 @@
+name: Kubernetes NodeCIDR RangeAllocator live E2E
+
+on:
+  push:
+    branches:
+      - proof/k8s-nodecidr-rangeallocator-e2e
+    paths:
+      - 'proofs/k8s-nodecidr-rangeallocator/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  nodecidr-e2e:
+    name: Kubernetes v1.38.0 API server + bootstrap CSR + NodeIPAM
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout only the E2E harness
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            proofs/k8s-nodecidr-rangeallocator
+          sparse-checkout-cone-mode: true
+          fetch-depth: 1
+
+      - name: Verify hosted Docker runner
+        shell: bash
+        run: |
+          set -euxo pipefail
+          docker info
+          command -v openssl
+          command -v jq
+          command -v python3
+
+      - name: Install Kind v0.33.0 and kubectl v1.38.0
+        shell: bash
+        run: |
+          set -euxo pipefail
+          sudo curl -fsSLo /usr/local/bin/kind https://kind.sigs.k8s.io/dl/v0.33.0/kind-linux-amd64
+          sudo chmod +x /usr/local/bin/kind
+          sudo curl -fsSLo /usr/local/bin/kubectl https://dl.k8s.io/release/v1.38.0/bin/linux/amd64/kubectl
+          sudo chmod +x /usr/local/bin/kubectl
+          kind version
+          kubectl version --client
+
+      - name: Build Kubernetes v1.38.0 Kind node image
+        shell: bash
+        run: |
+          set -euxo pipefail
+          kind build node-image --type release --image kindest/node:v1.38.0 v1.38.0
+
+      - name: Run live bootstrap CSR, NodeRestriction, and NodeIPAM proof
+        shell: bash
+        run: |
+          set -euxo pipefail
+          bash proofs/k8s-nodecidr-rangeallocator/e2e.sh
+
+      - name: Upload API, CSR, Node, and controller evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: k8s-nodecidr-rangeallocator-e2e
+          path: proofs/k8s-nodecidr-rangeallocator/e2e-artifacts/
+          if-no-files-found: warn
+          retention-days: 14

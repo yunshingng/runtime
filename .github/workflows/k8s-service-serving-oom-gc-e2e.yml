@@ -258,6 +258,55 @@ jobs:
             sleep 1
           done
 
+          # The workload identity has only namespaced Pod CREATE permission.
+          # The administrator credentials are used for setup, observation,
+          # deletion, and cleanup, never for the attacker-controlled Pod CREATEs.
+          kubectl create serviceaccount pod-creator -n "$ns"
+          kubectl create role pod-creator --verb=create --resource=pods -n "$ns"
+          kubectl create rolebinding pod-creator --role=pod-creator --serviceaccount="$ns:pod-creator" -n "$ns"
+          set +e
+          creator_token=$(kubectl create token pod-creator -n "$ns" --duration=45m 2>/tmp/pod-creator-token.err)
+          token_rc=$?
+          set -e
+          echo "POD_CREATOR_TOKEN_REQUEST_RC=$token_rc"
+          if [ "$token_rc" -ne 0 ] || [ -z "$creator_token" ]; then
+            cat /tmp/pod-creator-token.err >&2 || true
+            exit 1
+          fi
+          token_subject=$(python3 - "$creator_token" <<'PY'
+          import base64, json, sys
+          part = sys.argv[1].split(".")[1]
+          payload = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+          print(payload.get("sub", ""))
+          PY
+          )
+          expected_identity="system:serviceaccount:$ns:pod-creator"
+          echo "TOKEN_SUBJECT=$token_subject"
+          test "$token_subject" = "$expected_identity"
+
+          server=$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')
+          ca_data=$(kubectl config view --raw --flatten --minify -o jsonpath='{.clusters[0].cluster.certificate-authority-data}')
+          cat > /tmp/pod-creator.kubeconfig <<EOF
+          apiVersion: v1
+          kind: Config
+          clusters:
+          - name: kind
+            cluster:
+              server: $server
+              certificate-authority-data: $ca_data
+          users:
+          - name: pod-creator
+            user:
+              token: $creator_token
+          contexts:
+          - name: pod-creator
+            context:
+              cluster: kind
+              user: pod-creator
+              namespace: $ns
+          current-context: pod-creator
+          EOF
+
           worker1=service-serving-oom-worker
           worker2=service-serving-oom-worker2
           kubectl wait --for=condition=Ready "node/$worker1" --timeout=240s
@@ -316,10 +365,30 @@ jobs:
           print(f"generated_pods={pod_count} sources_per_pod={sources_per_pod} expected_pcrs={pod_count*sources_per_pod}")
           PY
 
-          # Create 100 Pods, each generating 11 PCRs from independent
-          # maximum-size annotations. The KCM is temporarily capped at 2GiB
-          # so all owners can be created before the stale-only state is tested.
-          kubectl create -f "$dir" >/dev/null
+          # Create 206 Pods through the token-only Pod-create principal.
+          # Each Pod produces five independent maximum-size PCR annotations.
+          kubectl --kubeconfig=/tmp/pod-creator.kubeconfig create -f "$dir" >/dev/null
+
+          # Prove this principal cannot create PCRs or Services, or delete Pods.
+          printf '%s\n' '{"apiVersion":"certificates.k8s.io/v1","kind":"PodCertificateRequest","metadata":{"name":"forbidden-direct-pcr","namespace":"tenant"}}' > /tmp/forbidden-pcr.json
+          set +e
+          kubectl --kubeconfig=/tmp/pod-creator.kubeconfig create -f /tmp/forbidden-pcr.json > /tmp/deny-pcr.out 2>&1
+          pcr_rc=$?
+          kubectl --kubeconfig=/tmp/pod-creator.kubeconfig create service clusterip forbidden-service -n "$ns" --tcp=80:80 > /tmp/deny-service.out 2>&1
+          service_rc=$?
+          kubectl --kubeconfig=/tmp/pod-creator.kubeconfig delete pod oom-bulk-000 -n "$ns" > /tmp/deny-delete.out 2>&1
+          delete_rc=$?
+          set -e
+          echo "RESTRICTED_IDENTITY_CHECK create_pcr_rc=$pcr_rc create_service_rc=$service_rc delete_pod_rc=$delete_rc"
+          echo "PCR_DENIAL=$(cat /tmp/deny-pcr.out)"
+          echo "SERVICE_DENIAL=$(cat /tmp/deny-service.out)"
+          echo "DELETE_DENIAL=$(cat /tmp/deny-delete.out)"
+          test "$pcr_rc" -ne 0
+          test "$service_rc" -ne 0
+          test "$delete_rc" -ne 0
+          grep -Eqi 'forbidden|cannot .*create' /tmp/deny-pcr.out
+          grep -Eqi 'forbidden|cannot .*create' /tmp/deny-service.out
+          grep -Eqi 'forbidden|cannot .*delete' /tmp/deny-delete.out
 
           processed=0
           live_pcrs=0

@@ -125,3 +125,5 @@ kubectl -n kube-system get pods -o wide > "$OUT/kube-system-pods.txt"
   cat "$OUT/host-local-duplicate-ip-summary.txt"
 } | tee "$OUT/RESULT.txt"
 echo "PASS: kubeadm default token TTL/provisioning and two-host host-local duplicate IP allocation."
+
+# Reproducibility marker: this script performs only disposable-cluster and local-plugin tests.

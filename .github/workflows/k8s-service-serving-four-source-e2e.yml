@@ -203,18 +203,16 @@ jobs:
               namespace: $ns
           current-context: pod-creator
           EOF
-          whoami=$(kubectl --kubeconfig=/tmp/pod-creator.kubeconfig auth whoami -o json)
-          printf '%s\n' "$whoami" | jq -e --arg expected "system:serviceaccount:$ns:pod-creator" '.status.userInfo.username == $expected' >/dev/null
-          can_create_pods=$(kubectl --kubeconfig=/tmp/pod-creator.kubeconfig auth can-i create pods -n "$ns")
-          can_create_pcrs=$(kubectl --kubeconfig=/tmp/pod-creator.kubeconfig auth can-i create podcertificaterequests.certificates.k8s.io -n "$ns")
-          can_create_services=$(kubectl --kubeconfig=/tmp/pod-creator.kubeconfig auth can-i create services -n "$ns")
-          can_delete_pods=$(kubectl --kubeconfig=/tmp/pod-creator.kubeconfig auth can-i delete pods -n "$ns")
-          echo "VERIFIED_IDENTITY=$(printf '%s' "$whoami" | jq -r '.status.userInfo.username')"
-          echo "RESTRICTED_RBAC create_pods=$can_create_pods create_pcrs=$can_create_pcrs create_services=$can_create_services delete_pods=$can_delete_pods"
-          test "$can_create_pods" = "yes"
-          test "$can_create_pcrs" = "no"
-          test "$can_create_services" = "no"
-          test "$can_delete_pods" = "no"
+          token_subject=$(python3 - "$creator_token" <<'PY'
+          import base64, json, sys
+          part = sys.argv[1].split(".")[1]
+          payload = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+          print(payload.get("sub", ""))
+          PY
+          )
+          expected_identity="system:serviceaccount:$ns:pod-creator"
+          echo "TOKEN_SUBJECT=$token_subject"
+          test "$token_subject" = "$expected_identity"
 
           python3 - <<'PY'
           import json

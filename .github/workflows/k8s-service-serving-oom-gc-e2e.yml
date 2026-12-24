@@ -118,6 +118,10 @@ jobs:
                   mountPath: /etc/kubernetes/service-serving-ca
                   readOnly: true
                   pathType: Directory
+          - role: worker
+            image: kindest/node:v1.38.0
+          - role: worker
+            image: kindest/node:v1.38.0
           EOF
 
           kind build node-image --type release --image kindest/node:v1.38.0 v1.38.0
@@ -241,8 +245,8 @@ jobs:
           node=service-serving-oom-control-plane
           kcm=kube-controller-manager-service-serving-oom-control-plane
           annotation_key="kubernetes.io/service-names"
-          sources_per_pod=11
-          pod_count=100
+          sources_per_pod=5
+          pod_count=200
           expected=$((sources_per_pod * pod_count))
           dir=/tmp/oom-bulk
           rm -rf "$dir"
@@ -254,11 +258,15 @@ jobs:
             sleep 1
           done
 
-          python3 - "$pod_count" "$sources_per_pod" "$ns" "$node" "$annotation_key" "$dir" <<'PY'
+          worker1=service-serving-oom-worker
+          worker2=service-serving-oom-worker2
+          kubectl wait --for=condition=Ready "node/$worker1" --timeout=240s
+          kubectl wait --for=condition=Ready "node/$worker2" --timeout=240s
+          python3 - "$pod_count" "$sources_per_pod" "$ns" "$worker1" "$worker2" "$annotation_key" "$dir" <<'PY'
           import json, sys
           from pathlib import Path
           pod_count, sources_per_pod = int(sys.argv[1]), int(sys.argv[2])
-          namespace, node, key, out = sys.argv[3], sys.argv[4], sys.argv[5], Path(sys.argv[6])
+          namespace, node1, node2, key, out = sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6], Path(sys.argv[7])
           total_limit = 256 * 1024
           value_len = total_limit - len(key)
           for pod_index in range(pod_count):
@@ -285,7 +293,7 @@ jobs:
                       "labels": {"oom-proof-bulk": "true"},
                   },
                   "spec": {
-                      "nodeName": node,
+                      "nodeName": node1 if pod_index < (pod_count // 2) else node2,
                       "restartPolicy": "Never",
                       "containers": [{
                           "name": "hold",

@@ -5,8 +5,7 @@ on:
     branches:
       - proof/k8s-nodecidr-rangeallocator-e2e
     paths:
-      - 'proofs/k8s-nodecidr-impact/**'
-      - '.github/workflows/k8s-nodecidr-impact-evidence.yml'
+      - 'proofs/k8s-nodecidr-impact/run-impact-tests.sh'
   workflow_dispatch:
 
 permissions:
@@ -29,7 +28,7 @@ jobs:
           set -euxo pipefail
           sudo curl -fsSLo /usr/local/bin/kind https://kind.sigs.k8s.io/dl/v0.33.0/kind-linux-amd64
           sudo chmod +x /usr/local/bin/kind
-          sudo curl -fsSLo /usr/local/bin/kubectl https://dl.k8s.io/release/v1.38.0/bin/linux/amd64
+          sudo curl -fsSLo /usr/local/bin/kubectl https://dl.k8s.io/release/v1.38.0/bin/linux/amd64/kubectl
           sudo chmod +x /usr/local/bin/kubectl
 
       - name: Build Kubernetes v1.38.0 node image

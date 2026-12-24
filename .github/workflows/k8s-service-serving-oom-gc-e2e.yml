@@ -146,7 +146,7 @@ jobs:
           c = containers[0]
           c["resources"] = {
               "requests": {"cpu": "200m", "memory": "96Mi"},
-              "limits": {"memory": "256Mi"},
+              "limits": {"memory": "768Mi"},
           }
           p.write_text(yaml.safe_dump(doc, sort_keys=False))
           PY
@@ -197,8 +197,8 @@ jobs:
             memory_limit=$(docker exec "$node" cat "/sys/fs/cgroup/memory$cgroup/memory.limit_in_bytes")
           fi
           echo "KCM_CONTAINER_ID=$container_id PID=$pid CGROUP=$cgroup MEMORY_LIMIT=$memory_limit"
-          if [ "$memory_limit" != "268435456" ]; then
-            echo "Expected enforced 256Mi cgroup memory.max=268435456; got $memory_limit" >&2
+          if [ "$memory_limit" != "805306368" ]; then
+            echo "Expected enforced 768Mi cgroup memory.max=805306368; got $memory_limit" >&2
             exit 1
           fi
 
@@ -233,69 +233,56 @@ jobs:
             exit 1
           fi
 
-      - name: Accumulate stale keys only after Pods and PCRs are garbage-collected
+      - name: Build a large stale-only index, then enforce the 256MiB KCM limit
         shell: bash
         run: |
           set -euo pipefail
           ns=tenant
           node=service-serving-oom-control-plane
           kcm=kube-controller-manager-service-serving-oom-control-plane
-          batch_size=5
-          max_total=1200
           annotation_key="kubernetes.io/service-names"
+          sources_per_pod=11
+          pod_count=100
+          expected=$((sources_per_pod * pod_count))
+          dir=/tmp/oom-bulk
+          rm -rf "$dir"
+          mkdir -p "$dir"
 
           kubectl create namespace "$ns"
           for i in $(seq 1 60); do
             if kubectl get serviceaccount default -n "$ns" >/dev/null 2>&1; then break; fi
             sleep 1
           done
-          kubectl get serviceaccount default -n "$ns"
 
-          check_oom() {
-            status=$(kubectl get pod -n kube-system "$kcm" -o json 2>/dev/null || true)
-            reason=$(printf '%s' "$status" | jq -r '.status.containerStatuses[0].lastState.terminated.reason // empty' 2>/dev/null || true)
-            restarts=$(printf '%s' "$status" | jq -r '.status.containerStatuses[0].restartCount // 0' 2>/dev/null || echo 0)
-            if [ "$reason" = "OOMKilled" ] && [ "$restarts" -ge 1 ]; then
-              echo "OOM_CONFIRMED reason=$reason restartCount=$restarts"
-              kubectl logs -n kube-system "$kcm" --previous > /tmp/kcm-oom-previous.log 2>&1 || true
-              grep OOM_E2E_SNAPSHOT /tmp/kcm-oom-previous.log | tail -8 || true
-              grep OOM_E2E_APPEND /tmp/kcm-oom-previous.log | tail -8 || true
-              return 0
-            fi
-            return 1
-          }
-
-          completed_unique_keys=0
-          oom=false
-          while [ "$completed_unique_keys" -lt "$max_total" ]; do
-            start=$completed_unique_keys
-            count=$batch_size
-            if [ $((start + count)) -gt "$max_total" ]; then count=$((max_total - start)); fi
-            batch="batch-$((start / batch_size))"
-            dir="/tmp/$batch"
-            rm -rf "$dir"
-            mkdir -p "$dir"
-            expected=$((start + count))
-
-            python3 - "$start" "$count" "$batch_size" "$ns" "$node" "$annotation_key" "$dir" <<'PY'
+          python3 - "$pod_count" "$sources_per_pod" "$ns" "$node" "$annotation_key" "$dir" <<'PY'
           import json, sys
           from pathlib import Path
-          start, count, batch_size = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
-          namespace, node, key, out = sys.argv[4], sys.argv[5], sys.argv[6], Path(sys.argv[7])
+          pod_count, sources_per_pod = int(sys.argv[1]), int(sys.argv[2])
+          namespace, node, key, out = sys.argv[3], sys.argv[4], sys.argv[5], Path(sys.argv[6])
           total_limit = 256 * 1024
           value_len = total_limit - len(key)
-          for j in range(count):
-              i = start + j
-              pod = f"oom-ret-{i:05d}"
-              service = f"missing-oom-{i:05d}"
-              value = service + "," + ("x" * (value_len - len(service) - 1))
-              assert len(key) + len(value) == total_limit
+          for pod_index in range(pod_count):
+              sources = []
+              for source_index in range(sources_per_pod):
+                  index = pod_index * sources_per_pod + source_index
+                  service = f"missing-oom-{index:05d}"
+                  value = service + "," + ("x" * (value_len - len(service) - 1))
+                  assert len(key) + len(value) == total_limit
+                  sources.append({
+                      "podCertificate": {
+                          "signerName": "kubernetes.io/service-serving",
+                          "keyType": "ECDSAP256",
+                          "credentialBundlePath": f"credential-{source_index}.pem",
+                          "userAnnotations": {key: value},
+                      }
+                  })
               obj = {
-                  "apiVersion": "v1", "kind": "Pod",
+                  "apiVersion": "v1",
+                  "kind": "Pod",
                   "metadata": {
-                      "name": pod,
+                      "name": f"oom-bulk-{pod_index:03d}",
                       "namespace": namespace,
-                      "labels": {"oom-proof-batch": str(start // batch_size)},
+                      "labels": {"oom-proof-bulk": "true"},
                   },
                   "spec": {
                       "nodeName": node,
@@ -311,87 +298,123 @@ jobs:
                       }],
                       "volumes": [{
                           "name": "certs",
-                          "projected": {"sources": [{
-                              "podCertificate": {
-                                  "signerName": "kubernetes.io/service-serving",
-                                  "keyType": "ECDSAP256",
-                                  "credentialBundlePath": "credential.pem",
-                                  "userAnnotations": {key: value},
-                              }
-                          }]},
+                          "projected": {"sources": sources},
                       }],
                   },
               }
-              (out / f"{pod}.json").write_text(json.dumps(obj))
-          print(f"generated={count} start={start} annotation_bytes={total_limit}")
+              payload = json.dumps(obj)
+              assert len(payload.encode()) < 3 * 1024 * 1024, len(payload)
+              (out / f"{pod_index:03d}.json").write_text(payload)
+          print(f"generated_pods={pod_count} sources_per_pod={sources_per_pod} expected_pcrs={pod_count*sources_per_pod}")
           PY
 
-            kubectl create -f "$dir" >/dev/null
-            processed=0
-            for poll in $(seq 1 180); do
-              if check_oom; then oom=true; break; fi
-              processed=$(kubectl logs -n kube-system "$kcm" 2>/dev/null | grep -c OOM_E2E_APPEND || true)
-              pcrs=$(kubectl get podcertificaterequests -n "$ns" -o json 2>/dev/null | jq '[.items[] | select(.spec.signerName == "kubernetes.io/service-serving")] | length' || echo 0)
-              if [ "$processed" -ge "$expected" ] && [ "$pcrs" -ge "$count" ]; then break; fi
-              sleep 2
-            done
-            if [ "$oom" = true ]; then break; fi
-            if [ "$processed" -lt "$expected" ]; then
-              echo "KCM failed to process batch: processed=$processed expected=$expected"
-              kubectl get pods -n "$ns" -o wide || true
-              kubectl get podcertificaterequests -n "$ns" -o name || true
-              kubectl logs -n kube-system "$kcm" --tail=200 || true
+          # Create 100 Pods, each generating 11 PCRs from independent
+          # maximum-size annotations. The KCM is temporarily capped at 768MiB
+          # so all owners can be created before the stale-only state is tested.
+          kubectl create -f "$dir" >/dev/null
+
+          processed=0
+          live_pcrs=0
+          for poll in $(seq 1 900); do
+            status=$(kubectl get pod -n kube-system "$kcm" -o json 2>/dev/null || true)
+            reason=$(printf '%s' "$status" | jq -r '.status.containerStatuses[0].lastState.terminated.reason // empty' 2>/dev/null || true)
+            restarts=$(printf '%s' "$status" | jq -r '.status.containerStatuses[0].restartCount // 0' 2>/dev/null || echo 0)
+            if [ "$reason" = "OOMKilled" ] && [ "$restarts" -ge 1 ]; then
+              echo "KCM OOM-killed before owners could be deleted"
+              kubectl logs -n kube-system "$kcm" --previous --tail=80 || true
               exit 1
             fi
-
-            # Delete Pods, then require both owner Pods and owner-referenced PCRs
-            # to disappear from the API before counting the next stale batch.
-            kubectl delete pods -n "$ns" -l oom-proof-batch="$((start / batch_size))" --grace-period=0 --force --wait=false >/dev/null
-            live_pcrs=1
-            live_pods=1
-            for poll in $(seq 1 180); do
-              if check_oom; then oom=true; break; fi
-              live_pcrs=$(kubectl get podcertificaterequests -n "$ns" -o json 2>/dev/null | jq '[.items[] | select(.spec.signerName == "kubernetes.io/service-serving")] | length' || echo 0)
-              live_pods=$(kubectl get pods -n "$ns" -l oom-proof-batch="$((start / batch_size))" -o json 2>/dev/null | jq '.items | length' || echo 0)
-              if [ "$live_pcrs" -eq 0 ] && [ "$live_pods" -eq 0 ]; then break; fi
-              sleep 2
-            done
-            if [ "$oom" = true ]; then break; fi
-            if [ "$live_pcrs" -ne 0 ] || [ "$live_pods" -ne 0 ]; then
-              echo "Owner garbage collection did not finish: live_PCRs=$live_pcrs live_Pods=$live_pods"
-              exit 1
-            fi
-
-            # Wait through two KCM snapshot intervals so informer delete events
-            # are delivered and a post-GC Full GC measurement is captured.
-            sleep 12
-            snapshot=$(kubectl logs -n kube-system "$kcm" 2>/dev/null | grep OOM_E2E_SNAPSHOT | tail -n1 || true)
-            keys=$(printf '%s\n' "$snapshot" | sed -nE 's/.*keys=([0-9]+).*/\1/p')
-            refs=$(printf '%s\n' "$snapshot" | sed -nE 's/.*references=([0-9]+).*/\1/p')
-            heap=$(printf '%s\n' "$snapshot" | sed -nE 's/.*heapAlloc=([0-9]+).*/\1/p')
-            if [ -z "$keys" ] || [ "$keys" -lt "$expected" ] || [ "$refs" -lt "$expected" ]; then
-              echo "Index did not retain batch after API owner objects disappeared: keys=$keys refs=$refs expected=$expected"
-              echo "$snapshot"
-              exit 1
-            fi
-
-            completed_unique_keys=$expected
-            echo "STALE_ONLY_BATCH_COMPLETE deleted_Pods=$live_pods deleted_PCRs=$live_pcrs unique_keys=$keys refs=$refs heapAlloc=$heap"
-            if check_oom; then oom=true; break; fi
+            processed=$(kubectl logs -n kube-system "$kcm" 2>/dev/null | grep -c OOM_E2E_APPEND || true)
+            live_pcrs=$(kubectl get podcertificaterequests -n "$ns" -o json 2>/dev/null | jq '[.items[] | select(.spec.signerName == "kubernetes.io/service-serving")] | length' || echo 0)
+            if [ "$processed" -ge "$expected" ] && [ "$live_pcrs" -ge "$expected" ]; then break; fi
+            sleep 2
           done
-
-          if [ "$oom" != true ]; then
-            echo "NO_OOM observed after $max_total fully garbage-collected unique stale keys" >&2
-            kubectl get pod -n kube-system "$kcm" -o json | jq '.status.containerStatuses'
+          if [ "$processed" -lt "$expected" ] || [ "$live_pcrs" -lt "$expected" ]; then
+            echo "KCM did not process all PCRs: processed=$processed live_PCRs=$live_pcrs expected=$expected"
+            kubectl get pods -n "$ns" -o wide || true
+            kubectl get podcertificaterequests -n "$ns" -o name | tail -30 || true
             kubectl logs -n kube-system "$kcm" --tail=100 || true
             exit 1
           fi
 
-          echo "STALE_ONLY_OOM_PROOF_PASS completed_fully_gc_batches=$completed_unique_keys"
-          echo "OOM_TRIGGER_SNAPSHOT"
-          grep OOM_E2E_SNAPSHOT /tmp/kcm-oom-previous.log | tail -8 || true
-          echo "OOM_TRIGGER_APPEND_LOGS"
-          grep OOM_E2E_APPEND /tmp/kcm-oom-previous.log | tail -8 || true
+          # Remove every owner Pod and wait for owner-referenced PCRs to
+          # disappear from the API before measuring the mapper's retained state.
+          kubectl delete pods -n "$ns" -l oom-proof-bulk=true --grace-period=0 --force --wait=false >/dev/null
+          live_pods=1
+          for poll in $(seq 1 900); do
+            live_pods=$(kubectl get pods -n "$ns" -l oom-proof-bulk=true -o json 2>/dev/null | jq '.items | length' || echo 0)
+            live_pcrs=$(kubectl get podcertificaterequests -n "$ns" -o json 2>/dev/null | jq '[.items[] | select(.spec.signerName == "kubernetes.io/service-serving")] | length' || echo 0)
+            if [ "$live_pods" -eq 0 ] && [ "$live_pcrs" -eq 0 ]; then break; fi
+            sleep 2
+          done
+          if [ "$live_pods" -ne 0 ] || [ "$live_pcrs" -ne 0 ]; then
+            echo "Owner garbage collection did not finish: live_Pods=$live_pods live_PCRs=$live_pcrs"
+            exit 1
+          fi
+
+          # Wait for a post-GC Full GC snapshot from the instrumented production mapper.
+          snapshot=""
+          for poll in $(seq 1 30); do
+            snapshot=$(kubectl logs -n kube-system "$kcm" 2>/dev/null | grep OOM_E2E_SNAPSHOT | tail -n1 || true)
+            keys=$(printf '%s\n' "$snapshot" | sed -nE 's/.*keys=([0-9]+).*/\1/p')
+            refs=$(printf '%s\n' "$snapshot" | sed -nE 's/.*references=([0-9]+).*/\1/p')
+            heap=$(printf '%s\n' "$snapshot" | sed -nE 's/.*heapAlloc=([0-9]+).*/\1/p')
+            if [ -n "$keys" ] && [ "$keys" -ge "$expected" ] && [ "$refs" -ge "$expected" ] && [ -n "$heap" ]; then break; fi
+            sleep 2
+          done
+          if [ "$keys" -lt "$expected" ] || [ "$refs" -lt "$expected" ] || [ "$heap" -lt 268435456 ]; then
+            echo "Post-GC retention did not exceed 256MiB: keys=$keys refs=$refs heapAlloc=$heap expected=$expected"
+            echo "$snapshot"
+            exit 1
+          fi
+
+          # Re-resolve the current KCM container's cgroup after all owner
+          # objects have disappeared. Lower the cgroup cap to 256MiB; no live
+          # workload Pods or PCRs remain at this point.
+          container_id=$(kubectl get pod -n kube-system "$kcm" -o jsonpath='{.status.containerStatuses[0].containerID}' | sed 's#^[^:]*://##')
+          inspect=$(docker exec "$node" crictl inspect "$container_id")
+          pid=$(printf '%s' "$inspect" | jq -r '.info.pid // .status.pid // empty')
+          test -n "$pid"
+          cgroup_v2=$(docker exec "$node" awk -F: '$1 == "0" {print $3}' "/proc/$pid/cgroup")
+          if [ -n "$cgroup_v2" ] && docker exec "$node" test -f "/sys/fs/cgroup$cgroup_v2/memory.max"; then
+            cgroup_path="$cgroup_v2"
+            memory_current=$(docker exec "$node" cat "/sys/fs/cgroup$cgroup_path/memory.current")
+            memory_before=$(docker exec "$node" cat "/sys/fs/cgroup$cgroup_path/memory.max")
+            echo "STALE_ONLY_PROOF pods=$live_pods pcrs=$live_pcrs keys=$keys refs=$refs heapAlloc=$heap memoryCurrent=$memory_current memoryMaxBefore=$memory_before"
+            echo 268435456 | docker exec -i "$node" sh -ec "cat > /sys/fs/cgroup$cgroup_path/memory.max"
+            echo "APPLIED_KCM_MEMORY_MAX=268435456"
+          else
+            cgroup_v1=$(docker exec "$node" awk -F: '$2 ~ /(^|,)memory(,|$)/ {print $3}' "/proc/$pid/cgroup")
+            test -n "$cgroup_v1"
+            memory_current=$(docker exec "$node" cat "/sys/fs/cgroup/memory$cgroup_v1/memory.usage_in_bytes")
+            memory_before=$(docker exec "$node" cat "/sys/fs/cgroup/memory$cgroup_v1/memory.limit_in_bytes")
+            echo "STALE_ONLY_PROOF pods=$live_pods pcrs=$live_pcrs keys=$keys refs=$refs heapAlloc=$heap memoryCurrent=$memory_current memoryMaxBefore=$memory_before"
+            echo 268435456 | docker exec -i "$node" sh -ec "cat > /sys/fs/cgroup/memory$cgroup_v1/memory.limit_in_bytes"
+            echo "APPLIED_KCM_MEMORY_LIMIT=268435456"
+          fi
+
+          oom=false
+          for poll in $(seq 1 90); do
+            status=$(kubectl get pod -n kube-system "$kcm" -o json 2>/dev/null || true)
+            reason=$(printf '%s' "$status" | jq -r '.status.containerStatuses[0].lastState.terminated.reason // empty' 2>/dev/null || true)
+            restarts=$(printf '%s' "$status" | jq -r '.status.containerStatuses[0].restartCount // 0' 2>/dev/null || echo 0)
+            if [ "$reason" = "OOMKilled" ] && [ "$restarts" -ge 1 ]; then
+              echo "OOM_CONFIRMED_AFTER_OWNER_GC reason=$reason restartCount=$restarts"
+              kubectl logs -n kube-system "$kcm" --previous > /tmp/kcm-oom-previous.log 2>&1 || true
+              grep OOM_E2E_SNAPSHOT /tmp/kcm-oom-previous.log | tail -8 || true
+              grep OOM_E2E_APPEND /tmp/kcm-oom-previous.log | tail -8 || true
+              oom=true
+              break
+            fi
+            sleep 2
+          done
+          if [ "$oom" != true ]; then
+            echo "KCM was not OOM-killed after applying the 256MiB cap to the stale-only retained state"
+            kubectl get pod -n kube-system "$kcm" -o json | jq '.status.containerStatuses'
+            docker exec "$node" cat "/sys/fs/cgroup$cgroup_path/memory.current" 2>/dev/null || true
+            exit 1
+          fi
+          echo "STALE_ONLY_OOM_PROOF_PASS keys=$keys refs=$refs heapAlloc=$heap owners_remaining=0"
 
       - name: Cleanup Kind cluster
         if: always()

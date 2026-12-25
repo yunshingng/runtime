@@ -71,6 +71,25 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "dotnet build failed: $LASTEXITCODE" }
           } finally { Pop-Location }
 
+      - name: Install exact .NET 10.0.15 runtimes for report-version reproduction
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dotnetRoot = Join-Path $env:RUNNER_TEMP 'dotnet-10.0.15'
+          $installer = Join-Path $env:RUNNER_TEMP 'dotnet-install.ps1'
+          Invoke-WebRequest -Uri 'https://dot.net/v1/dotnet-install.ps1' -OutFile $installer
+          & $installer -Runtime dotnet -Version 10.0.15 -InstallDir $dotnetRoot -NoPath
+          if ($LASTEXITCODE -ne 0) { throw "Installing .NET runtime 10.0.15 failed: $LASTEXITCODE" }
+          & $installer -Runtime windowsdesktop -Version 10.0.15 -InstallDir $dotnetRoot -NoPath
+          if ($LASTEXITCODE -ne 0) { throw "Installing Windows Desktop runtime 10.0.15 failed: $LASTEXITCODE" }
+          Add-Content -Path $env:GITHUB_ENV -Value "DOTNET_ROOT=$dotnetRoot"
+          Add-Content -Path $env:GITHUB_PATH -Value $dotnetRoot
+          & (Join-Path $dotnetRoot 'dotnet.exe') --list-runtimes
+          $runtimes = & (Join-Path $dotnetRoot 'dotnet.exe') --list-runtimes | Out-String
+          if ($runtimes -notmatch 'Microsoft.NETCore.App 10\.0\.15' -or $runtimes -notmatch 'Microsoft.WindowsDesktop.App 10\.0\.15') {
+            throw 'The exact .NETCore.App and WindowsDesktop.App 10.0.15 runtimes were not installed.'
+          }
+
       - name: Validate generated XPS navigation targets
         shell: pwsh
         run: |

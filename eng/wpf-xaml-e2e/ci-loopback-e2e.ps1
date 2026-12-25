@@ -138,76 +138,10 @@ try {
   $name=$fileByGuid[$guid]
   if(-not $name -or -not $etwCounts.ContainsKey($name)){continue}
   $status=1
-  if($d.Status -match '^0x'){$status=[Convert]::ToUInt32($d.Status.Substring(2),16)}elseif($d.Status -match '^\d+ & (Join-Path $PSScriptRoot 'collect-smb-evidence.ps1') -ClientIp 127.0.0.1 -ShareName $share -TestUser $env:USERNAME -Since $start -OutputPath $evidence | Out-Null
- $httpText=Get-Content -LiteralPath $httpLog -Raw
- foreach($case in 'allowed-control','disallowed-control','uri-control','cursor','font','color'){
-  if($httpText -notmatch "case=$case run="){throw "Missing HTTP request for XPS route $case"}
- }
- $evidenceText=Get-Content -LiteralPath $evidence -Raw
- $readCounts=@{}
- foreach($asset in 'probe.cur','arial.ttf','profile.icm'){
-  $line=($evidenceText -split "\r?\n" | Where-Object {$_ -match "FILE=$([regex]::Escape($asset));"})
-  $count=0
-  if($line -match 'READ_GRANTED=(\d+)'){$count=[int]$Matches[1]}
-  $readCounts[$asset]=$count
- }
- $uriLine=($evidenceText -split "\r?\n" | Where-Object {$_ -match 'FILE=uri-control\.png;'})
- $uriRead=0
- if($uriLine -match 'READ_GRANTED=(\d+)'){$uriRead=[int]$Matches[1]}
- "CI_LOOPBACK_HTTP_ROUTES=PASS (6/6)"
- "CI_LOOPBACK_TARGET_READDATA_GRANTS=$($readCounts | ConvertTo-Json -Compress)"
- "CI_LOOPBACK_URI_CONTROL_READS=$uriRead"
- "CLIENT_REPORT=$clientReport"
- "HTTP_LOG=$httpLog"
- "SMB_EVIDENCE=$evidence"
- if(-not $calibrationPassed){Write-Warning '4663 file-system audit calibration unavailable on this hosted runner; do not interpret 5145 as proof that file bytes were read.'}
- if(($readCounts.Values | Where-Object {$_ -gt 0}).Count -ne 3){throw 'Not all three suspected TypeConverter resources had 5145 ReadData-granted access checks.'}
- if($uriRead -gt 0){throw 'ImageSource URI negative control unexpectedly received a ReadData-granted access check.'}
- if($evidenceText -match 'NTLM_AUTHENTICATION=SUCCESS'){Write-Host 'CI_LOOPBACK_NTLM=SUCCESS'}elseif($evidenceText -match 'NTLM_AUTHENTICATION=ATTEMPT_ONLY'){Write-Host 'CI_LOOPBACK_NTLM=ATTEMPT_ONLY'}else{Write-Host 'CI_LOOPBACK_NTLM=NOT_CONFIRMED'}
- Write-Host 'CI_LOOPBACK_E2E=PASS (XPS external-XAML navigation plus SMB ReadData-granted access checks; not proof of file-byte reads or NTLM authentication)'
-} finally {
- if($smbEtwStarted){& logman.exe stop $smbEtwSession -ets | Out-Null}
- if($server -and -not $server.HasExited){Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue}
- if($shareCreated){Remove-SmbShare -Name $share -Force -ErrorAction SilentlyContinue}
- if($auditChanged -and (Test-Path $backup)){& auditpol.exe /restore /file:$backup | Out-Null}
- if(Test-Path $root){Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue}
-}
-){$status=[uint32]$d.Status}
-  $length=0
-  if($d.LengthRead -match '^\d+ & (Join-Path $PSScriptRoot 'collect-smb-evidence.ps1') -ClientIp 127.0.0.1 -ShareName $share -TestUser $env:USERNAME -Since $start -OutputPath $evidence | Out-Null
- $httpText=Get-Content -LiteralPath $httpLog -Raw
- foreach($case in 'allowed-control','disallowed-control','uri-control','cursor','font','color'){
-  if($httpText -notmatch "case=$case run="){throw "Missing HTTP request for XPS route $case"}
- }
- $evidenceText=Get-Content -LiteralPath $evidence -Raw
- $readCounts=@{}
- foreach($asset in 'probe.cur','arial.ttf','profile.icm'){
-  $line=($evidenceText -split "\r?\n" | Where-Object {$_ -match "FILE=$([regex]::Escape($asset));"})
-  $count=0
-  if($line -match 'READ_GRANTED=(\d+)'){$count=[int]$Matches[1]}
-  $readCounts[$asset]=$count
- }
- $uriLine=($evidenceText -split "\r?\n" | Where-Object {$_ -match 'FILE=uri-control\.png;'})
- $uriRead=0
- if($uriLine -match 'READ_GRANTED=(\d+)'){$uriRead=[int]$Matches[1]}
- "CI_LOOPBACK_HTTP_ROUTES=PASS (6/6)"
- "CI_LOOPBACK_TARGET_READDATA_GRANTS=$($readCounts | ConvertTo-Json -Compress)"
- "CI_LOOPBACK_URI_CONTROL_READS=$uriRead"
- "CLIENT_REPORT=$clientReport"
- "HTTP_LOG=$httpLog"
- "SMB_EVIDENCE=$evidence"
- if(-not $calibrationPassed){Write-Warning '4663 file-system audit calibration unavailable on this hosted runner; do not interpret 5145 as proof that file bytes were read.'}
- if(($readCounts.Values | Where-Object {$_ -gt 0}).Count -ne 3){throw 'Not all three suspected TypeConverter resources had 5145 ReadData-granted access checks.'}
- if($uriRead -gt 0){throw 'ImageSource URI negative control unexpectedly received a ReadData-granted access check.'}
- if($evidenceText -match 'NTLM_AUTHENTICATION=SUCCESS'){Write-Host 'CI_LOOPBACK_NTLM=SUCCESS'}elseif($evidenceText -match 'NTLM_AUTHENTICATION=ATTEMPT_ONLY'){Write-Host 'CI_LOOPBACK_NTLM=ATTEMPT_ONLY'}else{Write-Host 'CI_LOOPBACK_NTLM=NOT_CONFIRMED'}
- Write-Host 'CI_LOOPBACK_E2E=PASS (XPS external-XAML navigation plus SMB ReadData-granted access checks; not proof of file-byte reads or NTLM authentication)'
-} finally {
- if($server -and -not $server.HasExited){Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue}
- if($shareCreated){Remove-SmbShare -Name $share -Force -ErrorAction SilentlyContinue}
- if($auditChanged -and (Test-Path $backup)){& auditpol.exe /restore /file:$backup | Out-Null}
- if(Test-Path $root){Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue}
-}
-){$length=[int64]$d.LengthRead}
+  if($d.Status -match '^0x'){ $status=[Convert]::ToUInt32($d.Status.Substring(2),16) }
+  else { $parsedStatus=[uint32]0; if([uint32]::TryParse([string]$d.Status,[ref]$parsedStatus)){$status=$parsedStatus} }
+  $length=[int64]0
+  [void][int64]::TryParse([string]$d.LengthRead,[ref]$length)
   if($status -eq 0 -and $length -gt 0){
    $etwCounts[$name].Responses++
    $etwCounts[$name].Bytes+=$length
@@ -254,6 +188,7 @@ try {
  if($evidenceText -match 'NTLM_AUTHENTICATION=SUCCESS'){Write-Host 'CI_LOOPBACK_NTLM=SUCCESS'}elseif($evidenceText -match 'NTLM_AUTHENTICATION=ATTEMPT_ONLY'){Write-Host 'CI_LOOPBACK_NTLM=ATTEMPT_ONLY'}else{Write-Host 'CI_LOOPBACK_NTLM=NOT_CONFIRMED'}
  Write-Host 'CI_LOOPBACK_E2E=PASS (XPS external-XAML navigation plus SMB ReadData-granted access checks; not proof of file-byte reads or NTLM authentication)'
 } finally {
+ if($smbEtwStarted){& logman.exe stop $smbEtwSession -ets | Out-Null}
  if($server -and -not $server.HasExited){Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue}
  if($shareCreated){Remove-SmbShare -Name $share -Force -ErrorAction SilentlyContinue}
  if($auditChanged -and (Test-Path $backup)){& auditpol.exe /restore /file:$backup | Out-Null}

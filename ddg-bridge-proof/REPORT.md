@@ -1,114 +1,136 @@
 # Security Report — DuckDuckGo Android Native Bridge subdomain authorization
 
-## Current finding status
+## Finding status
 
-**The production Android bridge configuration and subdomain authorization chain are confirmed. A current attacker-controlled production origin and remote token-impact path are not confirmed.**
+**Production authorization path confirmed. Complete remote exploitability is NOT proven.**
 
-This report contains a reproducible source audit, Android unit-test evidence, a direct read of the production Android remote configuration, and limited benign origin probes. It is not a claim that a production user's token has been extracted.
+The current evidence establishes that the production Android configuration makes the Subscriptions native bridge available to child hosts under duckduckgo.com, and that the native dispatcher accepts those child hosts. The native handler can return a PrivacyPro-scoped access token through its callback.
+
+What is still missing is a currently working attacker-controlled production origin under that domain. No present-day remote XSS, content-hosting primitive, or subdomain takeover has been demonstrated. Do not describe this as observed remote token theft.
 
 ## Affected components
 
 - Android Content Scope Scripts native message dispatcher.
 - Android Subscriptions content-scope message handler and JS helper.
 - Content Scope Scripts navigator interface and page-world message bridge.
-- Android remote privacy configuration for the messageBridge and navigatorInterface features.
+- Android production remote configuration for messageBridge and navigatorInterface.
+- PrivacyPro remote feature flag duckAISubscriptionMessaging.
 
-## Technical details
+## Confirmed authorization and data-flow chain
 
-### 1. Native message dispatcher broadens a host allowlist to eTLD+1
+1. **JavaScript privileged-domain gate.** The navigator interface exposes navigator.duckduckgo.createMessageBridge(featureName) when the top-level hostname matches a privilegedDomains entry. The current matcher accepts either an exact host or a child hostname ending in .<configured-domain>.
 
-The Android dispatcher obtains the sending page's host and applies the handler allowlist against both the full host and the host's registrable eTLD+1. If the handler allows duckduckgo.com, a subdomain such as sub.duckduckgo.com can satisfy the eTLD+1 check.
+2. **Content-world bridge gate.** MessageBridge accepts the page-world INSTALL_BRIDGE event, but calls getFeatureSettingEnabled(featureName) before installing that feature proxy. For featureName subscriptions, the live Android config currently resolves the setting to enabled for hosts under duckduckgo.com.
 
-### 2. JavaScript-side privileged-domain matching also treats subdomains as matches
+3. **Native dispatcher gate.** Android ContentScopeScriptsJsMessaging checks both the exact sender host and its registrable eTLD+1 against the handler allowlist. The Subscriptions handler allowlist contains duckduckgo.com (and duck.ai). Therefore a sender such as start.duckduckgo.com passes the eTLD+1 check.
 
-The Content Scope Scripts hostname matcher accepts an exact hostname or a hostname ending with .<allowed-domain>. The navigator interface only exposes the page-world bridge when its privilegedDomains condition matches, and provides navigator.duckduckgo.createMessageBridge(featureName).
+4. **Credential-returning method.** The Subscriptions handler supports getAuthAccessToken. The JS helper calls subscriptionsManager.getAccessToken() and places a successful result in callback data.
 
-### 3. The live production Android configuration enables the relevant bridge
+5. **Native feature kill-switch.** The helper additionally checks duckAISubscriptionMessaging. RealSubscriptions.kt defines this toggle with DefaultFeatureValue.TRUE and documents it as controlling Duck.ai/subscription JS messaging. The current production remote config contains the parent privacyPro feature in the enabled state but does not contain a duckAISubscriptionMessaging subfeature entry. Thus the current public config does not publish an explicit disabling override; the source default is TRUE. A particular pre-existing installation may retain an earlier persisted local toggle state, which has not been inspected.
+
+6. **Token scope.** The Android Auth JWT validator checks issuer https://quack.duckduckgo.com, audience PrivacyPro, and scope privacypro. This establishes a PrivacyPro-scoped credential, not an unrestricted DuckDuckGo account master token. The full server-side authorization surface, expiry, and revocation behavior have not been independently measured.
+
+## Live production configuration evidence
 
 The Android source defines the production remote-config URL as:
 
 https://staticcdn.duckduckgo.com/trackerblocking/config/v6/android-config.json
 
-The Android app schedules remote-config downloads and persists the downloaded feature JSON through its PrivacyFeaturePlugin implementations. A read-only fetch of that production URL from a hosted GitHub runner on **2026-12-25 18:47:51 UTC** returned HTTP 200 with:
+A read-only fetch from a hosted GitHub runner returned HTTP 200. The most recent saved run-9 snapshot records:
 
 - Config version: 1798187931001
 - messageBridge.state = enabled
 - messageBridge.minSupportedVersion = 52250000
 - messageBridge.exceptions = []
-- messageBridge.settings.subscriptions = disabled as the default
+- messageBridge.settings.subscriptions defaults to disabled
 - A domain rule for duckduckgo.com, duck.co, and duck.ai patches /subscriptions to enabled
 - navigatorInterface.state = enabled
 - navigatorInterface.minSupportedVersion = 52250000
-- navigatorInterface.settings.privilegedDomains includes duckduckgo.com and duck.co
+- navigatorInterface.settings.privilegedDomains contains duckduckgo.com and duck.co
+- No exception was found for start.duckduckgo.com, external-content.duckduckgo.com, or internalapps.duckduckgo.com in the relevant feature gates
+- privacyPro.state = enabled
+- privacyPro.features does not currently list duckAISubscriptionMessaging; the source-defined default is TRUE
 
-Combined with the JavaScript suffix matcher and native eTLD+1 check, this confirms that the production configuration is not limited to the exact root host. It applies to subdomains under those configured domains for app versions meeting the configured minimum version.
+The harness mirrors the current repository implementations for:
+- exact-or-suffix hostname matching;
+- the exception walk from the full host to parent domains;
+- matching every applicable messageBridge domain rule;
+- applying matching JSON patches in order.
 
-The raw bundled privacy_config.json does not contain messageBridge; that alone is not evidence that the feature is inactive because the Android app downloads and persists the live remote configuration. The live endpoint fetch above resolves that ambiguity.
+The computed current policy is:
 
-### 4. The native subscriptions handler exposes a credential-returning method
+| Test host | subscriptions setting | navigatorInterface privileged bridge | Native eTLD+1 allowlist |
+|---|---|---|---|
+| duckduckgo.com | enabled | available | pass |
+| sub.duckduckgo.com | enabled | available | pass |
+| start.duckduckgo.com | enabled | available | pass |
+| external-content.duckduckgo.com | enabled | available | pass |
+| internalapps.duckduckgo.com | enabled | available | pass |
+| nested.internalapps.duckduckgo.com | enabled | available | pass |
+| example.com | disabled | unavailable | reject |
 
-The Android Subscriptions handler allows AppUrl.Url.HOST and duck.ai, and includes getAuthAccessToken in its supported methods. The JS helper calls subscriptionsManager.getAccessToken() and places a successful token into callback data.
+This is a deterministic evaluation of the current production configuration against the current source matching rules. It proves that the configuration gates are broad; it does not prove that an attacker controls any of these hosts.
 
-The Android access-token validator checks the token for issuer https://quack.duckduckgo.com, audience PrivacyPro, and scope privacypro. This is evidence of a PrivacyPro-scoped credential, not evidence that the token grants general access to all DuckDuckGo account services. Its exact server-side permissions, validity, and revocation behavior have not been independently established here.
+The app-version minimum in the remote config is 52250000. The public F-Droid build observed during this investigation was 5.307.0 / versionCode 53070000, above that minimum. This version comparison does not imply that every distribution channel has the same rollout or build.
 
-### 5. Existing Android tests
+## Android test evidence
 
-The Android source tree contains:
-- a dispatcher test that verifies a message from a subdomain of an allowed domain is processed;
-- a subscriptions helper test that verifies a successful getAuthAccessToken call places a token in the callback response.
+The public validation workflow disables Develocity Predictive Test Selection and requires non-zero JUnit XML results from both target modules.
 
-The hosted workflow ran both real unit-test suites with Predictive Test Selection disabled. JUnit reports recorded 178 tests for Content Scope Scripts and 1,666 for Subscriptions, with 0 failures and 0 errors (33 skipped in the Subscriptions suite). These tests establish implementation behavior; they do not prove a remote attacker can control a production subdomain.
+A completed run recorded:
+- Content Scope Scripts: 178 tests
+- Subscriptions: 1,666 tests
+- Failures: 0
+- Errors: 0
+- Skipped: 33 (Subscriptions)
 
-## Remote-origin probes performed
+These tests establish implementation behavior; they do not prove a remote attacker can control a production subdomain or obtain a production token.
 
-### Historical start-page audio endpoint
+## Remote-origin probes
 
-A previous public DuckDuckGo report documented attacker-controlled content being fetched by start.duckduckgo.com/audio/ and returned under the DuckDuckGo origin. The public disclosure describes a logged-in browser session and user interaction as prerequisites, and lists the issue as fixed. It is a historical lead, not a current exploit.
+### Historical start.duckduckgo.com/audio/
 
-A benign request from a clean hosted browser, without a DuckDuckGo account session, returned HTTP 400 and did not return the canary HTML. A second request included the HackerOne test-identification header and had the same result. Because the historical route required a logged-in session, these unauthenticated probes do not independently verify the post-fix behavior in an authenticated session.
+A public historical disclosure described a content-fetching issue at start.duckduckgo.com/audio/ that could return externally hosted content under a DuckDuckGo origin. The public disclosure marks it fixed. A benign unauthenticated canary request from a clean hosted browser returned HTTP 400 and did not return the canary HTML. A second request included the HackerOne test-identification header and also did not return the content. These requests do not establish whether an authenticated-only path remains, and they did not reproduce a current origin primitive.
 
-### External-content image proxy
+### external-content.duckduckgo.com/iu/
 
-A benign SVG with an inert DOM marker was hosted in the researcher's public repository and requested once through external-content.duckduckgo.com/iu/. The response was HTTP 400 with X-Content-Type-Options: nosniff; the canary body and SVG execution marker were absent. This did not establish an attacker-controlled HTML/script origin.
+A benign SVG canary was hosted in the researcher's public repository and requested once through the image proxy. The response was HTTP 400, content-type image/svg+xml, with X-Content-Type-Options: nosniff and X-Frame-Options: SAMEORIGIN. The SVG body was not returned and its onload marker did not execute. This did not establish an attacker-controlled HTML/script origin.
 
-### Current result
+### Historical search norw parameter
 
-Neither probe produced a currently reproducible attacker-controlled origin. Passive subdomain inventories were not treated as authorization to scan or test every listed hostname.
+A single harmless regression check replayed a historical norw reflected-XSS parameter using only a local DOM marker. The response was HTTP 200 but redirected to /static-pages/home-error/418.html. The payload element and marker were absent, and no script executed. Because the request reached the home-error page, the result is classified as NOT_REPRODUCED / inconclusive for the normal search page; it is not evidence that the historical issue is currently exploitable or conclusively fixed.
 
-## Security impact (conditional)
+### Other observed host
 
-If an attacker can execute JavaScript on a production DuckDuckGo subdomain for which the active bridge configuration applies, the suffix-based configuration and native eTLD+1 authorization may allow that page to request the Subscriptions bridge's getAuthAccessToken method. A successful callback would expose a PrivacyPro-scoped access token to that page.
+A read-only browser check of internalapps.duckduckgo.com reached a Microsoft SSO sign-in page rather than an anonymous content-hosting surface. No sign-in attempt or further testing was performed.
 
-That attack precondition has not been demonstrated. No live user token was requested, read, logged, saved, or transmitted. No end-to-end remote token disclosure has been observed.
+### Probe conclusion
 
-## Reproduction / validation
+None of the tested candidates yielded a current attacker-controlled production origin. No broad hostname scan or intrusive endpoint testing was performed.
 
-Run the GitHub Actions workflow **DuckDuckGo Android Native Bridge Validation** on the ddg-android-bridge-proof branch. It:
-1. checks out the public harness and current DuckDuckGo Android, Content Scope Scripts, and privacy-configuration sources;
-2. records the source revisions;
-3. runs a read-only source-chain audit;
-4. runs the Android unit tests for the dispatcher and subscriptions modules with a non-zero JUnit-result guard;
-5. uploads the audit report and test logs.
+## Conditional security impact
 
-The **DuckDuckGo Remote Origin Canary** workflow:
-1. reads the public production Android remote-config endpoint and records only relevant feature settings;
-2. performs a single benign SVG request through the external-content image proxy;
-3. records the DOM and response evidence without reading cookies, storage, account data, or tokens.
+If an attacker can execute JavaScript on a production DuckDuckGo subdomain for which the active configuration applies, the suffix-based configuration and native eTLD+1 authorization may permit that page to create the subscriptions bridge and request getAuthAccessToken. If the callback succeeds for a signed-in PrivacyPro user, the page would receive a PrivacyPro-scoped access token.
 
-Evidence:
+The prerequisite attacker-controlled origin has not been demonstrated. No real user token was requested, read, logged, saved, or transmitted. No end-to-end remote token disclosure has been observed.
+
+## Reproduction / evidence links
+
 - Android source audit and real unit tests: [run #6](https://github.com/yunshingng/runtime/actions/runs/51828887876)
-- Live production remote-config read and external-content canary: [run #6](https://github.com/yunshingng/runtime/actions/runs/51831624998)
-- Remote-config and canary artifact: [artifact 17866318446](https://github.com/yunshingng/runtime/actions/runs/51831624998/artifacts/17866318446)
-- Start-page unauthenticated canary: [run #5](https://github.com/yunshingng/runtime/actions/runs/51830746800)
+- Latest Android source/unit validation: [run #22](https://github.com/yunshingng/runtime/actions/runs/51833859993)
+- Latest production-config and benign-origin probes: [run #9](https://github.com/yunshingng/runtime/actions/runs/51833859979)
+- Latest live-config and canary artifact: [artifact 17866823462](https://github.com/yunshingng/runtime/actions/runs/51833859979/artifacts/17866823462)
+- Report source: [REPORT.md](https://github.com/yunshingng/runtime/blob/ddg-android-bridge-proof/ddg-bridge-proof/REPORT.md)
+- Branch: [ddg-android-bridge-proof](https://github.com/yunshingng/runtime/tree/ddg-android-bridge-proof)
 
-## Missing evidence required for a full remote exploit claim
+## Missing evidence required for a complete remote exploit claim
 
-1. A concrete attacker-controlled production *.duckduckgo.com origin (for example, a reproducible current XSS, content-hosting primitive, or subdomain takeover) must be established.
-2. That origin must be confirmed in the applicable current DuckDuckGo HackerOne program scope.
-3. A browser session and test account authorized for the historically session-gated route are needed to validate any authenticated-only origin behavior. Do not use a real user's production token.
-4. Only after an in-scope controlled origin exists, perform a live end-to-end test that confirms the callback receives a synthetic/canary credential or equivalent non-secret proof.
+1. A concrete attacker-controlled production *.duckduckgo.com origin, such as a reproducible current XSS, content-hosting primitive, or subdomain takeover.
+2. Confirmation that the exact attack host and Android app are in the current official HackerOne scope and that the planned test is permitted.
+3. If the origin primitive depends on login state, an authorized test account/session for that exact path. Do not use another person's credentials or a real user's production token.
+4. Only after an in-scope controlled origin exists, a live end-to-end test on an authorized test account, proving that the callback receives a synthetic/canary credential or equivalent non-secret evidence. Never publish or exfiltrate a real token.
 
-Until those points are addressed, do not call this FULLY_PROVEN and do not claim remote token theft as an observed fact.
+Until those points are addressed, do not classify this as FULLY_PROVEN or claim remote token theft as an observed fact.
 
 ## Recommended remediation
 
@@ -120,4 +142,4 @@ Until those points are addressed, do not call this FULLY_PROVEN and do not claim
 
 ## Severity
 
-A final CVSS score is not assigned. Severity depends on demonstrating an attacker-controlled in-scope origin and determining the actual permissions and lifetime of the PrivacyPro token.
+A final CVSS score is not assigned. Severity depends on demonstrating an attacker-controlled origin and verifying the actual permissions and lifetime of the PrivacyPro token.

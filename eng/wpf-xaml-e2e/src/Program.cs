@@ -1,0 +1,186 @@
+using System;
+using System.IO;
+using System.IO.Compression;
+using System.IO.Packaging;
+using System.Linq;
+using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using System.Text;
+using System.Xml.Linq;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Documents;
+using System.Windows.Markup;
+using System.Windows.Media;
+using System.Windows.Navigation;
+using System.Windows.Xps;
+using System.Windows.Xps.Packaging;
+
+internal static class Program
+{
+    private static readonly string[] Cases = ["cursor", "font", "color"];
+    private static string report = "wpf-xps-e2e-report.txt";
+
+    [STAThread]
+    private static int Main(string[] args)
+    {
+        try
+        {
+            var options = ParseArgs(args);
+            string baseValue = Required(options, "--xaml-base-url");
+            string baseUri = new Uri(baseValue, UriKind.Absolute).AbsoluteUri.TrimEnd('/') + "/";
+            string work = options.GetValueOrDefault("--work-dir", Path.Combine(Path.GetTempPath(), "WpfXpsUncE2E"));
+            report = options.GetValueOrDefault("--report", Path.Combine(work, "wpf-xps-e2e-report.txt"));
+            Directory.CreateDirectory(work);
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(report))!);
+            File.WriteAllText(report, "");
+            Log("OS=" + RuntimeInformation.OSDescription);
+            Log("Framework=" + RuntimeInformation.FrameworkDescription);
+            Log("TargetFramework=" + (AppContext.TargetFrameworkName ?? "(unknown)"));
+            PrintAssembly("PresentationFramework", typeof(XamlReader).Assembly);
+            PrintAssembly("PresentationCore", typeof(System.Windows.Media.Color).Assembly);
+            PrintAssembly("ReachFramework", typeof(XpsDocument).Assembly);
+
+            string runId = Guid.NewGuid().ToString("N");
+            string xpsPath = Path.Combine(work, "wpf-restrictive-xaml-e2e.xps");
+            CreateXps(xpsPath, baseUri, runId);
+            ValidateXpsLinks(xpsPath, baseUri, runId);
+            if (options.ContainsKey("--validate-xps-only"))
+            {
+                Log("RESULT=XPS_PACKAGE_AND_NAVIGATEURI_VALIDATION_PASS");
+                return 0;
+            }
+
+            string smbHost = Required(options, "--smb-host");
+            string share = options.GetValueOrDefault("--share", "WpfAudit");
+            string expectedUser = options.GetValueOrDefault("--test-user", "WpfAuditTest");
+            VerifyTestIdentity(expectedUser);
+            Log("SMB_TARGET=" + smbHost + "/" + share);
+            Log("EXTERNAL_XAML_BASE=" + baseUri);
+            Log("MANUAL_ACTION_REQUIRED=Click Cursor, FontFamily, ContextColor links in order; press Back after each external page.");
+            var app = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };
+            var xps = new XpsDocument(xpsPath, FileAccess.Read);
+            var viewer = new DocumentViewer { Document = xps.GetFixedDocumentSequence(), IsToolBarVisible = true };
+            var instructions = new TextBlock {
+                Text = "Click each blue XPS link: Cursor, FontFamily, ContextColor. Press Back after each external XAML page.",
+                TextWrapping = TextWrapping.Wrap, Margin = new Thickness(12), FontSize = 14
+            };
+            var dock = new DockPanel();
+            DockPanel.SetDock(instructions, Dock.Top);
+            dock.Children.Add(instructions);
+            dock.Children.Add(viewer);
+            var window = new NavigationWindow {
+                Title = "WPF restrictive XAML external resource validation",
+                Width = 1120, Height = 920, ShowsNavigationUI = true
+            };
+            window.Navigating += (_, e) => Log("NAVIGATING=" + (e.Uri?.ToString() ?? "(object)"));
+            window.Navigated += (_, e) => Log("NAVIGATED=" + (e.Uri?.ToString() ?? "(object)"));
+            window.LoadCompleted += (_, e) => Log("LOAD_COMPLETED=" + (e.Uri?.ToString() ?? "(object)"));
+            window.NavigationFailed += (_, e) => { Log("NAVIGATION_FAILED=" + e.Uri + " EXCEPTION=" + e.Exception); e.Handled = true; };
+            window.Closed += (_, _) => { Log("WINDOW_CLOSED"); xps.Close(); };
+            window.Navigate(new Page { Content = dock, Title = "WPF XPS E2E validation" });
+            app.Run(window);
+            Log("RESULT=INTERACTIVE_RUN_FINISHED; correlate this log with HTTP and SMB server evidence.");
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            Log("FATAL=" + ex);
+            return 1;
+        }
+    }
+
+    private static System.Collections.Generic.Dictionary<string,string> ParseArgs(string[] args)
+    {
+        var result = new System.Collections.Generic.Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+        for (int i=0;i<args.Length;i++) {
+            if (!args[i].StartsWith("--", StringComparison.Ordinal) || i+1>=args.Length) throw new ArgumentException("Invalid option near " + args[i]);
+            result[args[i]] = args[++i];
+        }
+        return result;
+    }
+    private static string Required(System.Collections.Generic.Dictionary<string,string> o,string k) =>
+        o.TryGetValue(k,out var v) && !string.IsNullOrWhiteSpace(v) ? v : throw new ArgumentException("Required option " + k);
+    private static void VerifyTestIdentity(string user)
+    {
+        using var id = WindowsIdentity.GetCurrent();
+        Log("CLIENT_IDENTITY=" + id.Name);
+        if (!id.Name!.EndsWith("\\" + user, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("Use a dedicated standard test account named " + user + "; current identity is " + id.Name);
+        if (new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator))
+            throw new InvalidOperationException("The WPF client must not run elevated.");
+    }
+    private static void PrintAssembly(string name, Assembly a)
+    {
+        string version = string.IsNullOrEmpty(a.Location) ? "(no path)" : FileVersionInfoCompat(a.Location);
+        Log(name + ".FullName=" + a.FullName);
+        Log(name + ".Location=" + a.Location);
+        Log(name + ".FileVersion=" + version);
+    }
+    private static string FileVersionInfoCompat(string path) => System.Diagnostics.FileVersionInfo.GetVersionInfo(path).FileVersion ?? "(unknown)";
+    private static void CreateXps(string path,string baseUri,string runId)
+    {
+        if (File.Exists(path)) File.Delete(path);
+        var doc = new FixedDocument();
+        doc.DocumentPaginator.PageSize = new Size(816,1056);
+        foreach (var test in Cases) {
+            var page = new FixedPage { Width=816, Height=1056 };
+            var shape = new System.Windows.Shapes.Path {
+                Data=Geometry.Parse("M 0,0 L 700,0 L 700,150 L 0,150 Z"),
+                Fill=new SolidColorBrush(Color.FromRgb(75,135,205)),
+                Stroke=Brushes.Navy, StrokeThickness=2
+            };
+            FixedPage.SetLeft(shape,58); FixedPage.SetTop(shape,60);
+            FixedPage.SetNavigateUri(shape,new Uri(baseUri + test + ".xaml?run=" + runId,UriKind.Absolute));
+            page.Children.Add(shape);
+            var label = new TextBlock {
+                Text="CLICK HERE: " + test.ToUpperInvariant() + " TypeConverter path",
+                Foreground=Brushes.White, FontSize=25, FontWeight=FontWeights.Bold,
+                Width=640, TextWrapping=TextWrapping.Wrap, IsHitTestVisible=false
+            };
+            FixedPage.SetLeft(label,88); FixedPage.SetTop(label,112); page.Children.Add(label);
+            var detail = new TextBlock {
+                Text=test switch { "cursor"=>"CursorConverter: remote .cur URI", "font"=>"FontFamilyConverter: remote font URI", _=>"ContextColor: remote ICC/ICM URI" },
+                FontSize=22
+            };
+            FixedPage.SetLeft(detail,60); FixedPage.SetTop(detail,255); page.Children.Add(detail);
+            page.Measure(new Size(816,1056)); page.Arrange(new Rect(0,0,816,1056)); page.UpdateLayout();
+            doc.Pages.Add(new PageContent { Child=page });
+        }
+        using Package package=Package.Open(path,FileMode.Create,FileAccess.ReadWrite);
+        using var xps=new XpsDocument(package,CompressionOption.Maximum,path);
+        XpsDocument.CreateXpsDocumentWriter(xps).Write(doc);
+    }
+    private static void ValidateXpsLinks(string path,string baseUri,string runId)
+    {
+        using var archive=ZipFile.OpenRead(path);
+        var pages=archive.Entries.Where(e=>e.FullName.EndsWith(".fpage",StringComparison.OrdinalIgnoreCase)).ToArray();
+        if(pages.Length==0) throw new InvalidDataException("XPS contains no FixedPage parts.");
+        var found=new System.Collections.Generic.List<string>();
+        foreach(var entry in pages) {
+            using var stream=entry.Open();
+            var xml=XDocument.Load(stream);
+            foreach(var el in xml.Descendants()) foreach(var attr in el.Attributes().Where(a=>a.Name.LocalName=="NavigateUri"))
+                found.Add(el.Name.LocalName+"|"+attr.Value);
+        }
+        foreach(var test in Cases) {
+            var expected=new Uri(baseUri+test+".xaml?run="+runId,UriKind.Absolute);
+            bool ok=found.Any(s=>{
+                var split=s.Split('|',2);
+                return split[0]=="Path" && Uri.TryCreate(split[1],UriKind.Absolute,out var actual) &&
+                    Uri.Compare(actual,expected,UriComponents.AbsoluteUri,UriFormat.SafeUnescaped,StringComparison.OrdinalIgnoreCase)==0;
+            });
+            if(!ok) throw new InvalidDataException("Missing exact Path NavigateUri for "+test+". Found: "+string.Join(";",found));
+        }
+        Log("XPS_FIXEDPAGE_COUNT="+pages.Length);
+        foreach(var x in found) Log("XPS_NAVIGATEURI="+x);
+        Log("XPS_VALIDATION=PASS; all three absolute Path NavigateUri targets and run ID verified.");
+    }
+    private static void Log(string message)
+    {
+        string line="["+DateTimeOffset.Now.ToString("O")+"] "+message;
+        Console.WriteLine(line);
+        if(!string.IsNullOrWhiteSpace(report)) File.AppendAllText(report,line+Environment.NewLine,Encoding.UTF8);
+    }
+}

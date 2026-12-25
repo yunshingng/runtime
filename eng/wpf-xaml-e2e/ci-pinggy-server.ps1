@@ -164,6 +164,21 @@ try {
  }
  if(-not (Test-Path $completion)){throw 'Client completion timeout.'}
  & "$PSScriptRoot\collect-smb-evidence.ps1" -ClientIp '*' -ShareName $share -TestUser $user -Since $start -OutputPath "$work\smb-server-evidence.txt" | Out-Null
+ $diag=[System.Collections.Generic.List[string]]::new()
+ $diag.Add("Collected=$((Get-Date).ToString('o')); Server=$env:COMPUTERNAME; Share=$share; User=$user")
+ $diag.Add('--- SMB SERVER CONFIGURATION ---')
+ $diag.Add((Get-SmbServerConfiguration | Select-Object EnableStrictNameChecking,SmbServerNameHardeningLevel,EnableMultiChannel,EncryptData,RejectUnencryptedAccess | Format-List | Out-String))
+ $diag.Add('--- SMB SHARE ---')
+ $diag.Add((Get-SmbShare -Name $share | Format-List * | Out-String))
+ $diag.Add('--- TCP 445 LISTENERS ---')
+ $diag.Add((Get-NetTCPConnection -State Listen -LocalPort 445 -ErrorAction SilentlyContinue | Format-Table -AutoSize | Out-String))
+ foreach($logName in 'Microsoft-Windows-SMBServer/Connectivity','Microsoft-Windows-SMBServer/Operational','Microsoft-Windows-SMBServer/Audit'){
+  try{
+   $events=Get-WinEvent -FilterHashtable @{LogName=$logName;StartTime=$start} -MaxEvents 100 -ErrorAction Stop
+   foreach($event in $events){$diag.Add("EVENTLOG=$logName ID=$($event.Id) TIME=$($event.TimeCreated.ToString('o'))");$diag.Add($event.Message)}
+  }catch{$diag.Add("EVENTLOG=$logName UNAVAILABLE: $($_.Exception.Message)")}
+ }
+ $diag | Set-Content -LiteralPath "$work\smb-server-diagnostics.txt" -Encoding UTF8
  $e=Get-Content "$work\smb-server-evidence.txt" -Raw
  foreach($f in 'probe.cur','arial.ttf','profile.icm'){if($e -notmatch "FILE=$f;.*READ_AUDITED=[1-9]"){throw "Missing 4663 ReadData for $f"}}
  if($e -match 'FILE=uri-control.png;.*READ_AUDITED=[1-9]'){throw 'Negative control unexpectedly read.'}

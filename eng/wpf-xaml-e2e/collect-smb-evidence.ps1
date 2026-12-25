@@ -69,7 +69,7 @@ $sameLogonAssetEvents=@($selected|Where-Object {
  $_.Data.RelativeTargetName -match '(?i)^(probe\\.cur|arial\\.ttf|profile\\.icm)$'
 })
 $sameLogonFiles=@($sameLogonAssetEvents|ForEach-Object {[string]$_.Data.RelativeTargetName}|Sort-Object -Unique)
-$lines.Add("NTLM_SUCCESS_TARGET_LOGON_IDS=$($successLogonIds -join ','); NTLM_ASSET_5145_SAME_LOGON_ID_EVENTS=$($sameLogonAssetEvents.Count); NTLM_ASSET_FILES_SAME_LOGON_ID=$($sameLogonFiles -join ',')
+$lines.Add("NTLM_SUCCESS_TARGET_LOGON_IDS=$($successLogonIds -join ','); NTLM_ASSET_5145_SAME_LOGON_ID_EVENTS=$($sameLogonAssetEvents.Count); NTLM_ASSET_FILES_SAME_LOGON_ID=$($sameLogonFiles -join ',')")
 foreach($file in 'probe.cur','arial.ttf','profile.icm','uri-control.png','audit-calibration.bin','audit-calibration-local.bin'){
  $shareEvents=@($selected|Where-Object {$_.Id -eq 5145 -and $_.Data.ShareName -match [regex]::Escape($ShareName) -and $_.Data.RelativeTargetName -match "(?i)^$([regex]::Escape($file))$"})
  $readGranted=@($shareEvents|Where-Object {$_.Message -match '(?im)ReadData\s*\(or ListDirectory\):\s*Granted' -or $_.Data.AccessReason -match '(?i)ReadData.*Granted'})

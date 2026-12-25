@@ -37,6 +37,14 @@ try {
     serviceWorkers: "block",
   });
   const page = await context.newPage();
+  await page.route("https://start.duckduckgo.com/audio/**", (route) =>
+    route.continue({
+      headers: {
+        ...route.request().headers(),
+        "x-bug-bounty": "HackerOne-vincent0714",
+      },
+    }),
+  );
   const response = await page.goto(target, {
     waitUntil: "domcontentloaded",
     timeout: 45000,

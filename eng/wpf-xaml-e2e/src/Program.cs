@@ -250,15 +250,18 @@ internal static class Program
                 Stroke=Brushes.Navy, StrokeThickness=2
             };
             FixedPage.SetLeft(shape,58); FixedPage.SetTop(shape,60);
-            FixedPage.SetNavigateUri(shape,new Uri(baseUri + test + ".xaml?run=" + runId,UriKind.Absolute));
-            AutomationProperties.SetName(shape, test);
             page.Children.Add(shape);
-            var label = new TextBlock {
-                Text="CLICK HERE: " + test.ToUpperInvariant() + " validation route",
-                Foreground=Brushes.White, FontSize=25, FontWeight=FontWeights.Bold,
-                Width=640, TextWrapping=TextWrapping.Wrap, IsHitTestVisible=false
+            var linkGlyphs = new Glyphs {
+                FontUri = new Uri(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Fonts), "arial.ttf")),
+                FontRenderingEmSize = 25,
+                UnicodeString = "CLICK HERE: " + test.ToUpperInvariant(),
+                Fill = Brushes.White,
+                OriginX = 88,
+                OriginY = 150
             };
-            FixedPage.SetLeft(label,88); FixedPage.SetTop(label,112); page.Children.Add(label);
+            FixedPage.SetNavigateUri(linkGlyphs,new Uri(baseUri + test + ".xaml?run=" + runId,UriKind.Absolute));
+            AutomationProperties.SetName(linkGlyphs, test);
+            page.Children.Add(linkGlyphs);
             var detail = new TextBlock {
                 Text=test switch { "allowed-control"=>"Positive control: ordinary external XAML should load.", "disallowed-control"=>"Negative control: custom sentinel type should be rejected.", "uri-control"=>"Negative control: ImageSource URI should be rejected.", "cursor"=>"CursorConverter: remote .cur URI", "font"=>"FontFamilyConverter: remote font URI", _=>"ContextColor: remote ICC/ICM URI" },
                 FontSize=22
@@ -287,7 +290,7 @@ internal static class Program
             var expected=new Uri(baseUri+test+".xaml?run="+runId,UriKind.Absolute);
             bool ok=found.Any(s=>{
                 var split=s.Split('|',2);
-                return split[0]=="Path" && Uri.TryCreate(split[1],UriKind.Absolute,out var actual) &&
+                return (split[0]=="Path" || split[0]=="Glyphs") && Uri.TryCreate(split[1],UriKind.Absolute,out var actual) &&
                     Uri.Compare(actual,expected,UriComponents.AbsoluteUri,UriFormat.SafeUnescaped,StringComparison.OrdinalIgnoreCase)==0;
             });
             if(!ok) throw new InvalidDataException("Missing exact Path NavigateUri for "+test+". Found: "+string.Join(";",found));

@@ -77,8 +77,23 @@ try {
   Select-Object -First 1
  if($localCalEvent){"CI_LOCAL_4663_CALIBRATION=PASS; EventRecordId=$($localCalEvent.RecordId)"}else{"CI_LOCAL_4663_CALIBRATION=NOT_OBSERVED"}
  $remoteShare="\\127.0.0.1\$share"
- $null=New-SmbMapping -RemotePath $remoteShare -UserName $account -Password $testPassword -Persistent:$false -ErrorAction Stop
- $mappingCreated=$true
+ $localUser=Get-LocalUser -Name $testUser
+ "CI_SMB_TEST_ACCOUNT=$account; Enabled=$($localUser.Enabled); PasswordRequired=$($localUser.PasswordRequired); SID=$($localUser.SID.Value)"
+ try {
+  $null=New-SmbMapping -RemotePath $remoteShare -UserName $account -Password $testPassword -Persistent:$false -ErrorAction Stop
+  $mappingCreated=$true
+ } catch {
+  "CI_SMB_MAPPING_ERROR=$($_.Exception.Message)"
+  $failed=@(Get-WinEvent -FilterHashtable @{LogName='Security';Id=4625;StartTime=(Get-Date).AddMinutes(-2)} -ErrorAction SilentlyContinue | Select-Object -First 10)
+  foreach($ev in $failed){
+   $xml=[xml]$ev.ToXml(); $d=@{}
+   foreach($node in $xml.Event.EventData.Data){$d[[string]$node.Name]=[string]$node.InnerText}
+   if($d.TargetUserName -eq $testUser){
+    "CI_SMB_4625=Target=$($d.TargetDomainName)\\$($d.TargetUserName); Status=$($d.Status); SubStatus=$($d.SubStatus); FailureReason=$($d.FailureReason); LogonType=$($d.LogonType); Ip=$($d.IpAddress); Process=$($d.LogonProcessName); Package=$($d.AuthenticationPackageName)"
+   }
+  }
+  throw
+ }
  "CI_SMB_MAPPING=ESTABLISHED; RemotePath=$remoteShare; Identity=$account"
  $calibrationBytes=[IO.File]::ReadAllBytes("$remoteShare\audit-calibration.bin")
  if($calibrationBytes.Length -eq 0){throw 'SMB calibration read returned an empty file.'}

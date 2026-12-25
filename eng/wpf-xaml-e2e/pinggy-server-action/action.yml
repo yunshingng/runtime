@@ -1,0 +1,16 @@
+name: Run Pinggy SMB server and publish rendezvous artifact
+description: Keeps the SMB server alive while uploading its non-secret endpoint config.
+inputs:
+  script_path:
+    description: PowerShell server script relative to the workspace.
+    required: true
+  config_path:
+    description: File path that the server script writes when the endpoint is ready.
+    required: true
+  timeout_seconds:
+    description: Maximum time to wait for the PowerShell server process.
+    required: false
+    default: "720"
+runs:
+  using: node24
+  main: index.js

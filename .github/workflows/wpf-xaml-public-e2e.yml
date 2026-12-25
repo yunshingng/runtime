@@ -9,6 +9,10 @@ on:
       - 'eng/wpf-xaml-e2e/**'
       - '.github/workflows/wpf-xaml-public-e2e.yml'
 
+concurrency:
+  group: wpf-xaml-public-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -21,6 +25,10 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: wpf-xaml-public-e2e
+          fetch-depth: 1
+          filter: blob:none
+          sparse-checkout: |
+            eng/wpf-xaml-e2e
 
       - name: Install .NET 10 SDK
         uses: actions/setup-dotnet@v4

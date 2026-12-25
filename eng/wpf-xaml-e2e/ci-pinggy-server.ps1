@@ -6,7 +6,7 @@ New-Item -ItemType Directory -Path $work -Force | Out-Null
 $share='WpfRemoteCI'; $user='WpfXamlCI'; $completion=Join-Path $work 'client-complete.signal'
 $httpLog=Join-Path $work 'xaml-http-requests.txt'; $auditBackup=Join-Path $work 'audit-policy-before.csv'
 $start=Get-Date; $sshSmb=$null; $sshHttp=$null; $http=$null; $shareMade=$false; $userMade=$false; $auditSaved=$false
-$seed="$env:GITHUB_REPOSITORY|$env:GITHUB_RUN_ID|$env:GITHUB_RUN_ATTEMPT|wpf-xaml-remote-e2e"
+$seed="$env:GITHUB_REPOSITORY|$env:GITHUB_RUN_ID|$env:GITHUB_RUN_ATTEMPT|wpf-xaml-remote-e2e-password"
 $hash=[Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($seed))
 $password='Wpf!'+[Convert]::ToHexString($hash).Substring(0,24)+'aA1!'
 $secure=ConvertTo-SecureString $password -AsPlainText -Force
@@ -123,11 +123,13 @@ try {
  Stop-Process -Id $http.Id -Force
  $http=Start-Process pwsh -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',$serve,'-SmbHost',$sshSmb.host,'-ShareName',$share,'-Port','8765','-LogPath',$httpLog,'-CompletionToken',$Token,'-CompletionPath',$completion) -PassThru -WindowStyle Hidden
  Start-Sleep 2; if($http.HasExited){throw 'XAML listener restart failed.'}
- $marker="WPF-REMOTE-E2E-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
- $config=@{marker=$marker;token=$Token;smbHost=$sshSmb.host;smbPort=$sshSmb.port;httpHost=$sshHttp.host;httpPort=$sshHttp.port;serverComputer=$env:COMPUTERNAME;share=$share;user=$user}|ConvertTo-Json -Compress
- $configPath=Join-Path $work 'client-config.json'
- Set-Content -LiteralPath $configPath -Value $config -Encoding UTF8
- "PINGGY_ENDPOINTS allocated; client config artifact ready." | Tee-Object "$work\server-ready.txt"
+ $settings=@{smbHost=$sshSmb.host;smbPort=$sshSmb.port;httpHost=$sshHttp.host;httpPort=$sshHttp.port}|ConvertTo-Json -Compress
+ $encoded=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($settings)).TrimEnd('=').Replace('+','-').Replace('/','_')
+ $target="https://github.com/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID#cfg=$encoded"
+ $headers=@{Authorization="Bearer $env:GITHUB_TOKEN";Accept='application/vnd.github+json';'X-GitHub-Api-Version'='2022-11-28'}
+ $body=@{state='pending';description='One-run remote WPF E2E endpoint rendezvous';context='wpf-xaml-pinggy-rendezvous';target_url=$target}|ConvertTo-Json -Compress
+ $null=Invoke-RestMethod -Method Post -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/statuses/$env:GITHUB_SHA" -Headers $headers -ContentType 'application/json' -Body $body
+ "PINGGY_ENDPOINTS allocated; non-secret endpoint status published." | Tee-Object "$work\server-ready.txt"
  $until=(Get-Date).AddSeconds($TimeoutSeconds)
  while((Get-Date)-lt $until -and -not (Test-Path $completion)){
   if($http.HasExited -or (Get-Process -Id $sshSmb.process.Id -ErrorAction SilentlyContinue) -eq $null -or (Get-Process -Id $sshHttp.process.Id -ErrorAction SilentlyContinue) -eq $null){throw 'A server or tunnel process exited.'}

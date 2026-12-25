@@ -3,7 +3,6 @@ const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
 const crypto = require('crypto');
-const { DefaultArtifactClient } = require('@actions/artifact');
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -19,6 +18,10 @@ async function main() {
   }
 
   const token = crypto.randomBytes(16).toString('hex');
+  const artifactModule = await import('@actions/artifact');
+  const DefaultArtifactClient = artifactModule.DefaultArtifactClient;
+  if (!DefaultArtifactClient) throw new Error('Artifact SDK did not export DefaultArtifactClient.');
+
   const child = spawn('pwsh.exe', [
     '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
     '-File', scriptPath, '-Token', token, '-TimeoutSeconds', '600'

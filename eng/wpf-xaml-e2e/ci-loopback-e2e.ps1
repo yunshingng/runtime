@@ -196,7 +196,24 @@ public static class WpfXpsNetOnlyLauncher {
    $childArguments,(Get-Location).ProviderPath,[ref]$wpfClientPid)
  } finally { [Runtime.InteropServices.Marshal]::ZeroFreeGlobalAllocUnicode($passwordPointer) }
  $wpfEnd=Get-Date
- if($wpfExit -ne 0){throw "Automated WPF XPS navigation failed with exit code $wpfExit"}
+ if($wpfExit -ne 0){
+  # Preserve Security events on failure as well; otherwise the early throw would
+  # erase the evidence needed to distinguish NTLM failure from share ACL denial.
+  try {
+   & (Join-Path $PSScriptRoot 'collect-smb-evidence.ps1') -ClientIp 127.0.0.1 -ShareName $share -TestUser $testUser -Since $wpfStart -OutputPath $evidence | Out-Null
+   Write-Host 'CI_FAILURE_SMB_EVIDENCE_BEGIN'
+   Get-Content -LiteralPath $evidence | ForEach-Object { Write-Host $_ }
+   Write-Host 'CI_FAILURE_SMB_EVIDENCE_END'
+  } catch {
+   Write-Warning "Could not collect failure-path SMB evidence: $($_.Exception.Message)"
+  }
+  if(Test-Path -LiteralPath $clientReport){
+   Write-Host 'CI_FAILURE_WPF_CLIENT_REPORT_BEGIN'
+   Get-Content -LiteralPath $clientReport | ForEach-Object { Write-Host $_ }
+   Write-Host 'CI_FAILURE_WPF_CLIENT_REPORT_END'
+  }
+  throw "Automated WPF XPS navigation failed with exit code $wpfExit"
+ }
  "CI_WPF_CHILD_PID=$wpfClientPid; LOGON_NETCREDENTIALS_ONLY=TRUE; START=$($wpfStart.ToUniversalTime().ToString('o')); END=$($wpfEnd.ToUniversalTime().ToString('o'))"
  @(
   "WPF_CHILD_PID=$wpfClientPid"

@@ -6,9 +6,11 @@ New-Item -ItemType Directory -Path $work -Force | Out-Null
 $share='WpfRemoteCI'; $user='WpfXamlCI'; $completion=Join-Path $work 'client-complete.signal'
 $httpLog=Join-Path $work 'xaml-http-requests.txt'; $auditBackup=Join-Path $work 'audit-policy-before.csv'
 $start=Get-Date; $sshSmb=$null; $sshHttp=$null; $http=$null; $shareMade=$false; $userMade=$false; $auditSaved=$false
-$seed="$env:GITHUB_REPOSITORY|$env:GITHUB_RUN_ID|$env:GITHUB_RUN_ATTEMPT|wpf-xaml-remote-e2e-password"
-$hash=[Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($seed))
-$password='Wpf!'+[Convert]::ToHexString($hash).Substring(0,24)+'aA1!'
+$passwordBytes=[byte[]]::new(32)
+[Security.Cryptography.RandomNumberGenerator]::Fill($passwordBytes)
+$password='Wpf!'+[Convert]::ToHexString($passwordBytes)+'aA1!'
+$passwordFingerprint=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($password)))
+"SERVER_PASSWORD_FINGERPRINT=$passwordFingerprint" | Set-Content -LiteralPath (Join-Path $work 'rendezvous-server-secret-fingerprint.txt')
 $secure=ConvertTo-SecureString $password -AsPlainText -Force
 $smbConfigBefore=Get-SmbServerConfiguration
 $strictNameCheckingBefore=[bool]$smbConfigBefore.EnableStrictNameChecking
@@ -175,14 +177,44 @@ try {
  Stop-Process -Id $http.Id -Force
  $http=Start-Process pwsh -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',$serve,'-SmbHost',$sshSmb.host,'-ShareName',$share,'-Port','8765','-LogPath',$httpLog,'-CompletionToken',$Token,'-CompletionPath',$completion) -PassThru -WindowStyle Hidden
  Start-Sleep 2; if($http.HasExited){throw 'XAML listener restart failed.'}
- $settings=@([string]$sshSmb.host,[int]$sshSmb.port,[string]$sshHttp.host,[int]$sshHttp.port,[string]$env:COMPUTERNAME)|ConvertTo-Json -Compress
- $encoded=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($settings)).TrimEnd('=').Replace('+','-').Replace('/','_')
- $target="https://github.com/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID#cfg=$encoded"
- $headers=@{Authorization="Bearer $env:GITHUB_TOKEN";Accept='application/vnd.github+json';'X-GitHub-Api-Version'='2022-11-28'}
- $body=@{state='pending';description='One-run remote WPF E2E endpoint rendezvous';context='wpf-xaml-pinggy-rendezvous';target_url=$target}|ConvertTo-Json -Compress
- $null=Invoke-RestMethod -Method Post -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/statuses/$env:GITHUB_SHA" -Headers $headers -ContentType 'application/json' -Body $body
- "PINGGY_ENDPOINTS allocated; non-secret endpoint status published." | Tee-Object "$work\server-ready.txt"
- $until=(Get-Date).AddSeconds($TimeoutSeconds)
+   $headers=@{Authorization="Bearer $env:GITHUB_TOKEN";Accept='application/vnd.github+json';'X-GitHub-Api-Version'='2022-11-28'}
+  $runMarker="WPF-REMOTE-E2E-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+  $keyStatus=$null; $keyDeadline=(Get-Date).AddMinutes(5); $clientPublicKey=$null
+  while((Get-Date)-lt $keyDeadline -and -not $clientPublicKey){
+   try{
+    $statusList=Invoke-RestMethod -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/commits/$env:GITHUB_SHA/statuses?per_page=100" -Headers $headers -TimeoutSec 5
+    $keyStatus=$statusList|Where-Object {$_.context -eq 'wpf-xaml-pinggy-client-key'}|Select-Object -First 1
+    if($keyStatus -and $keyStatus.target_url){
+     $keyFragment=([Uri]$keyStatus.target_url).Fragment.TrimStart('#')
+     if($keyFragment.StartsWith('pub=')){
+      $keyEncoded=$keyFragment.Substring(4).Replace('-','+').Replace('_','/')
+      $keyEncoded+='='*((4-($keyEncoded.Length % 4))%4)
+      $clientPublicKey=[Convert]::FromBase64String($keyEncoded)
+     }
+    }
+   }catch{}
+   if(-not $clientPublicKey){Start-Sleep 2}
+  }
+  if(-not $clientPublicKey){throw 'Timed out waiting for the client ephemeral RSA public key.'}
+  $serverRsa=[Security.Cryptography.RSA]::Create()
+  try{
+   $read=0
+   $serverRsa.ImportSubjectPublicKeyInfo($clientPublicKey,[ref]$read)
+   $payload=@{marker=$runMarker;token=$Token;smbHost=$sshSmb.host;smbPort=$sshSmb.port;httpHost=$sshHttp.host;httpPort=$sshHttp.port;serverComputer=$env:COMPUTERNAME;share=$share;user=$user;password=$password}|ConvertTo-Json -Compress
+   $aesKey=[byte[]]::new(32); [Security.Cryptography.RandomNumberGenerator]::Fill($aesKey)
+   $nonce=[byte[]]::new(12); [Security.Cryptography.RandomNumberGenerator]::Fill($nonce)
+   $plain=[Text.Encoding]::UTF8.GetBytes($payload); $cipher=[byte[]]::new($plain.Length); $tag=[byte[]]::new(16)
+   $aes=[Security.Cryptography.AesGcm]::new($aesKey,16)
+   try{$aes.Encrypt($nonce,$plain,$cipher,$tag)}finally{$aes.Dispose()}
+   $wrappedKey=$serverRsa.Encrypt($aesKey,[Security.Cryptography.RSAEncryptionPadding]::OaepSHA256)
+   $envelope=@{marker=$runMarker;key=[Convert]::ToBase64String($wrappedKey);nonce=[Convert]::ToBase64String($nonce);tag=[Convert]::ToBase64String($tag);cipher=[Convert]::ToBase64String($cipher)}|ConvertTo-Json -Compress
+   $encoded=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($envelope)).TrimEnd('=').Replace('+','-').Replace('/','_')
+   $target="https://github.com/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID#cfg=$encoded"
+   $body=@{state='pending';description='Encrypted one-run remote WPF E2E configuration';context='wpf-xaml-pinggy-rendezvous';target_url=$target}|ConvertTo-Json -Compress
+   $null=Invoke-RestMethod -Method Post -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/statuses/$env:GITHUB_SHA" -Headers $headers -ContentType 'application/json' -Body $body
+   "PINGGY_ENDPOINTS=ALLOCATED; ENCRYPTED_CONFIG=COMMIT_STATUS; PASSWORD_FINGERPRINT=$passwordFingerprint" | Tee-Object "$work\server-ready.txt"
+  }finally{$serverRsa.Dispose()}
+  $until=(Get-Date).AddSeconds($TimeoutSeconds)
  $clientStatus=$null
  $apiBase="https://api.github.com/repos/$env:GITHUB_REPOSITORY"
  $statusHeaders=@{Authorization="Bearer $env:GITHUB_TOKEN";Accept='application/vnd.github+json';'X-GitHub-Api-Version'='2022-11-28'}

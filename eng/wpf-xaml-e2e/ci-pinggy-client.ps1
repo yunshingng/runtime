@@ -4,7 +4,16 @@ $ErrorActionPreference='Stop'
 $work=Join-Path $env:RUNNER_TEMP 'WpfRemoteSMB-Client'; New-Item -ItemType Directory -Path $work -Force | Out-Null
 $apiBase="https://api.github.com/repos/$env:GITHUB_REPOSITORY"
 $headers=@{Authorization="Bearer $env:GITHUB_TOKEN";Accept='application/vnd.github+json';'X-GitHub-Api-Version'='2022-11-28'}
-$deadline=(Get-Date).AddMinutes(5); $status=$null; $settings=$null
+$marker="WPF-REMOTE-E2E-$RunId-$Attempt"
+$rsa=[Security.Cryptography.RSA]::Create()
+$rsa.KeySize=3072
+$publicKey=[Convert]::ToBase64String($rsa.ExportSubjectPublicKeyInfo()).TrimEnd('=').Replace('+','-').Replace('/','_')
+$keyTarget="https://github.com/$env:GITHUB_REPOSITORY/actions/runs/$RunId#pub=$publicKey"
+$keyBody=@{state='pending';description='One-run WPF E2E client public key';context='wpf-xaml-pinggy-client-key';target_url=$keyTarget}|ConvertTo-Json -Compress
+$null=Invoke-RestMethod -Method Post -Uri "$apiBase/statuses/$env:GITHUB_SHA" -Headers $headers -ContentType 'application/json' -Body $keyBody
+$keyPublishedAt=Get-Date
+"CLIENT_PUBLIC_KEY_STATUS=PUBLISHED; MARKER=$marker; RSA_BITS=$($rsa.KeySize)"|Set-Content -LiteralPath "$work\rendezvous-client-key.txt"
+$deadline=(Get-Date).AddMinutes(6); $status=$null; $settings=$null
 while((Get-Date)-lt $deadline -and -not $settings){
  $all=Invoke-RestMethod -Uri "$apiBase/commits/$env:GITHUB_SHA/statuses?per_page=100" -Headers $headers
  $status=$all|Where-Object {$_.context -eq 'wpf-xaml-pinggy-rendezvous'}|Select-Object -First 1
@@ -14,24 +23,31 @@ while((Get-Date)-lt $deadline -and -not $settings){
    if($fragment.StartsWith('cfg=')){
     $encoded=$fragment.Substring(4).Replace('-','+').Replace('_','/')
     $encoded += '=' * ((4-($encoded.Length % 4)) % 4)
-    $raw=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($encoded))
-    $values=$raw|ConvertFrom-Json
-    if($values.Count -eq 5){$settings=[pscustomobject]@{smbHost=$values[0];smbPort=[int]$values[1];httpHost=$values[2];httpPort=[int]$values[3];serverComputer=$values[4]}}
+    $envelopeJson=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($encoded))
+    $envelope=$envelopeJson|ConvertFrom-Json
+    if($envelope.marker -eq $marker){
+     $wrapped=[Convert]::FromBase64String([string]$envelope.key)
+     $aesKey=$rsa.Decrypt($wrapped,[Security.Cryptography.RSAEncryptionPadding]::OaepSHA256)
+     $nonce=[Convert]::FromBase64String([string]$envelope.nonce)
+     $tag=[Convert]::FromBase64String([string]$envelope.tag)
+     $cipher=[Convert]::FromBase64String([string]$envelope.cipher)
+     $plain=[byte[]]::new($cipher.Length)
+     $aes=[Security.Cryptography.AesGcm]::new($aesKey,16)
+     try{$aes.Decrypt($nonce,$cipher,$tag,$plain)}finally{$aes.Dispose()}
+     $settings=[Text.Encoding]::UTF8.GetString($plain)|ConvertFrom-Json
+     if($settings.marker -ne $marker){$settings=$null}
+    }
    }
   } catch { $settings=$null }
  }
  if(-not $settings){Start-Sleep 2}
 }
-if(-not $settings){throw 'Timed out waiting for Pinggy endpoint data in the commit status API.'}
+$rsa.Dispose()
+if(-not $settings){throw 'Timed out waiting for encrypted Pinggy endpoint and SMB credential configuration.'}
 $server=[string]$settings.smbHost; $port=[int]$settings.smbPort; $httpHost=[string]$settings.httpHost; $httpPort=[int]$settings.httpPort
 $serverComputer=[string]$settings.serverComputer
-$seed="$env:GITHUB_REPOSITORY|$RunId|$Attempt|wpf-xaml-remote-e2e-token"
-$tokenHash=[Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($seed))
-$token=[Convert]::ToHexString($tokenHash).Substring(0,32)
-$passwordSeed="$env:GITHUB_REPOSITORY|$RunId|$Attempt|wpf-xaml-remote-e2e-password"
-$passwordHash=[Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($passwordSeed))
-$password='Wpf!'+[Convert]::ToHexString($passwordHash).Substring(0,24)+'aA1!'
-$share='WpfRemoteCI'; $user='WpfXamlCI'
+$token=[string]$settings.token; $share=[string]$settings.share; $user=[string]$settings.user; $password=[string]$settings.password
+"CLIENT_CONFIG=DECRYPTED; PASSWORD_FINGERPRINT=$([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($password))))"|Set-Content -LiteralPath "$work\rendezvous-client-config.txt"
 "PINGGY_ENDPOINTS=SMB:$($server):$port HTTP:$($httpHost):$httpPort; SMB_ALIAS=$serverComputer"|Tee-Object "$work\endpoint-proof.txt"
 $metadataUrl="http://$($httpHost):$httpPort/__metadata?token=$([Uri]::EscapeDataString($token))"
 $metadata=$null

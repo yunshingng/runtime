@@ -19,7 +19,7 @@ using System.Windows.Xps.Packaging;
 
 internal static class Program
 {
-    private static readonly string[] Cases = ["cursor", "font", "color"];
+    private static readonly string[] Cases = ["allowed-control", "disallowed-control", "uri-control", "cursor", "font", "color"];
     private static string report = "wpf-xps-e2e-report.txt";
 
     [STAThread]
@@ -56,14 +56,15 @@ internal static class Program
             string share = options.GetValueOrDefault("--share", "WpfAudit");
             string expectedUser = options.GetValueOrDefault("--test-user", "WpfAuditTest");
             VerifyTestIdentity(expectedUser);
+            VerifySentinelUnrestrictedControl();
             Log("SMB_TARGET=" + smbHost + "/" + share);
             Log("EXTERNAL_XAML_BASE=" + baseUri);
-            Log("MANUAL_ACTION_REQUIRED=Click Cursor, FontFamily, ContextColor links in order; press Back after each external page.");
+            Log("MANUAL_ACTION_REQUIRED=Click AllowedControl, DisallowedControl, UriControl, Cursor, FontFamily, ContextColor in order; press Back after each page.");
             var app = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };
             var xps = new XpsDocument(xpsPath, FileAccess.Read);
-            var viewer = new DocumentViewer { Document = xps.GetFixedDocumentSequence(), IsToolBarVisible = true };
+            var viewer = new DocumentViewer { Document = xps.GetFixedDocumentSequence() };
             var instructions = new TextBlock {
-                Text = "Click each blue XPS link: Cursor, FontFamily, ContextColor. Press Back after each external XAML page.",
+                Text = "Click each blue XPS link in order: AllowedControl, DisallowedControl, UriControl, Cursor, FontFamily, ContextColor. Press Back after each page.",
                 TextWrapping = TextWrapping.Wrap, Margin = new Thickness(12), FontSize = 14
             };
             var dock = new DockPanel();
@@ -114,6 +115,16 @@ internal static class Program
         if (new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator))
             throw new InvalidOperationException("The WPF client must not run elevated.");
     }
+    private static void VerifySentinelUnrestrictedControl()
+    {
+        const string xaml = "<probe:ProbeDisallowedSentinel xmlns:probe=\\"clr-namespace:WpfXpsUncE2E;assembly=WpfXpsUncE2E\\" />";
+        int before = WpfXpsUncE2E.ProbeDisallowedSentinel.CreatedCount;
+        _ = XamlReader.Parse(xaml);
+        int created = WpfXpsUncE2E.ProbeDisallowedSentinel.CreatedCount - before;
+        Log("SENTINEL_UNRESTRICTED_POSITIVE_CONTROL=" + created);
+        if (created != 1) throw new InvalidOperationException("Sentinel positive control failed.");
+        Log("SENTINEL_CONTROL=PASS");
+    }
     private static void PrintAssembly(string name, Assembly a)
     {
         string version = string.IsNullOrEmpty(a.Location) ? "(no path)" : FileVersionInfoCompat(a.Location);
@@ -138,13 +149,13 @@ internal static class Program
             FixedPage.SetNavigateUri(shape,new Uri(baseUri + test + ".xaml?run=" + runId,UriKind.Absolute));
             page.Children.Add(shape);
             var label = new TextBlock {
-                Text="CLICK HERE: " + test.ToUpperInvariant() + " TypeConverter path",
+                Text="CLICK HERE: " + test.ToUpperInvariant() + " validation route",
                 Foreground=Brushes.White, FontSize=25, FontWeight=FontWeights.Bold,
                 Width=640, TextWrapping=TextWrapping.Wrap, IsHitTestVisible=false
             };
             FixedPage.SetLeft(label,88); FixedPage.SetTop(label,112); page.Children.Add(label);
             var detail = new TextBlock {
-                Text=test switch { "cursor"=>"CursorConverter: remote .cur URI", "font"=>"FontFamilyConverter: remote font URI", _=>"ContextColor: remote ICC/ICM URI" },
+                Text=test switch { "allowed-control"=>"Positive control: ordinary external XAML should load.", "disallowed-control"=>"Negative control: custom sentinel type should be rejected.", "uri-control"=>"Negative control: ImageSource URI should be rejected.", "cursor"=>"CursorConverter: remote .cur URI", "font"=>"FontFamilyConverter: remote font URI", _=>"ContextColor: remote ICC/ICM URI" },
                 FontSize=22
             };
             FixedPage.SetLeft(detail,60); FixedPage.SetTop(detail,255); page.Children.Add(detail);

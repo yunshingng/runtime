@@ -1,0 +1,16 @@
+// Add Google's documented Maven Central mirror before the project's own repositories.
+def addCentralMirror = { repositories ->
+    repositories.maven {
+        name = "GoogleMavenCentralMirror"
+        url = "https://maven-central.storage-download.googleapis.com/maven2/"
+    }
+}
+
+gradle.beforeSettings { settings ->
+    addCentralMirror(settings.pluginManagement.repositories)
+}
+
+gradle.beforeProject { project ->
+    addCentralMirror(project.buildscript.repositories)
+    addCentralMirror(project.repositories)
+}

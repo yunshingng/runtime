@@ -118,6 +118,8 @@ jobs:
           path: |
             ${{ runner.temp }}/WpfXpsE2E/
             ${{ runner.temp }}/WpfAuditCI-Work/
+            ${{ runner.temp }}/WpfAuditCI-Work/kernel-file.etl
+            ${{ runner.temp }}/WpfAuditCI-Work/kernel-file.xml
             ${{ runner.temp }}/WpfXamlHarness/src/bin/Release/
           if-no-files-found: warn
           retention-days: 7

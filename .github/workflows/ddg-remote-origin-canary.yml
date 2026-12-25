@@ -9,6 +9,7 @@ name: DuckDuckGo Remote Origin Canary
       - ".github/workflows/ddg-remote-origin-canary.yml"
       - "ddg-bridge-proof/canary/external-content-svg-canary.svg"
       - "ddg-bridge-proof/scripts/probe-external-content-svg.mjs"
+      - "ddg-bridge-proof/scripts/probe-live-android-config.mjs"
 
 permissions:
   contents: read
@@ -35,6 +36,11 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Read current public Android remote configuration
+        run: |
+          set -euo pipefail
+          node ddg-bridge-proof/scripts/probe-live-android-config.mjs
+
       - name: Install Chromium test runner
         run: |
           npm install --no-save playwright
@@ -59,7 +65,8 @@ jobs:
         run: |
           {
             echo "## Evidence boundary"
-            echo "- One request to the in-scope external-content.duckduckgo.com image proxy."
+            echo "- Reads the public production Android config endpoint and records only relevant feature settings."
+            echo "- Makes one benign request to the in-scope external-content.duckduckgo.com image proxy."
             echo "- The remote SVG only writes a local DOM marker; it reads no cookies, storage, account data, or tokens."
-            echo "- A successful browser canary establishes an origin-content primitive only, not the native bridge or token impact."
+            echo "- This does not claim token extraction or native callback delivery."
           } >> "$GITHUB_STEP_SUMMARY"

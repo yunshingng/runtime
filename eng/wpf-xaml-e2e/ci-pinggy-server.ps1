@@ -64,7 +64,7 @@ try {
  Start-Sleep 2; if($http.HasExited){throw 'XAML listener restart failed.'}
  $marker="WPF-REMOTE-E2E-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
  $payload=@{marker=$marker;token=$Token;smbHost=$sshSmb.host;smbPort=$sshSmb.port;httpHost=$sshHttp.host;httpPort=$sshHttp.port;serverComputer=$env:COMPUTERNAME;share=$share;user=$user;password=$password}|ConvertTo-Json -Compress
- $body="Temporary one-run endpoint rendezvous. Delete after client pickup."+[Environment]::NewLine+$payload
+ $body=$payload
  $headers=@{Authorization="Bearer $env:GITHUB_TOKEN";Accept='application/vnd.github+json';'X-GitHub-Api-Version'='2022-11-28'}
  $comment=Invoke-RestMethod -Method Post -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/issues/9/comments" -Headers $headers -ContentType 'application/json' -Body (@{body=$body}|ConvertTo-Json)
  "PINGGY_ENDPOINTS SMB=$($sshSmb.host):$($sshSmb.port) HTTP=$($sshHttp.host):$($sshHttp.port); rendezvous_comment=$($comment.id)" | Tee-Object "$work\server-ready.txt"

@@ -123,6 +123,13 @@ try {
   "CI_4663_CALIBRATION=FAIL; direct SMB read returned $($calibrationBytes.Length) bytes but no 4663 was observed."
   $calAcl | Format-List Path,Owner,Audit | Out-String | Set-Content -LiteralPath (Join-Path $work 'calibration-sacl.txt')
  }
+ # Parent mapping is used only for calibration. Remove it before WPF starts.
+ if($mappingCreated){
+  Remove-SmbMapping -RemotePath $remoteShare -Force -UpdateProfile:$false -ErrorAction Stop
+  $mappingCreated=$false
+ }
+ $remainingMappings=@(Get-SmbMapping -RemotePath $remoteShare -ErrorAction SilentlyContinue)
+ if($remainingMappings.Count -gt 0){throw 'Parent calibration SMB mapping remained after Remove-SmbMapping.'}
  $serverScript=Join-Path $PSScriptRoot 'serve-xaml.ps1'
  $pwsh=(Get-Command pwsh).Source
  $server=Start-Process -FilePath $pwsh -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',$serverScript,'-SmbHost','127.0.0.1','-ShareName',$share,'-Port','8765','-LogPath',$httpLog) -PassThru -WindowStyle Hidden
@@ -135,8 +142,70 @@ try {
  if(-not $ready){throw 'XAML HTTP listener did not become ready.'}
  $assembly=Join-Path $PSScriptRoot 'src\bin\Release\net10.0-windows\WpfXpsUncE2E.dll'
  if(-not (Test-Path $assembly)){throw "Built harness not found: $assembly"}
- & dotnet $assembly --smb-host 127.0.0.1 --share $share --test-user $testUser --xaml-base-url http://127.0.0.1:8765/ --work-dir $work --report $clientReport --http-log $httpLog --auto-ui --ci-allow-elevated
- if($LASTEXITCODE -ne 0){throw "Automated WPF XPS navigation failed with exit code $LASTEXITCODE"}
+ # A fresh network-credential LSA session avoids reusing the parent's calibration SMB session.
+ Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class WpfXpsNetOnlyLauncher {
+ [StructLayout(LayoutKind.Sequential)]
+ private struct STARTUPINFO {
+  public int cb; public IntPtr lpReserved,lpDesktop,lpTitle;
+  public int dwX,dwY,dwXSize,dwYSize,dwXCountChars,dwYCountChars,dwFillAttribute,dwFlags;
+  public short wShowWindow,cbReserved2;
+  public IntPtr lpReserved2,hStdInput,hStdOutput,hStdError;
+ }
+ [StructLayout(LayoutKind.Sequential)]
+ private struct PROCESS_INFORMATION { public IntPtr hProcess,hThread; public int dwProcessId,dwThreadId; }
+ [DllImport("advapi32.dll",EntryPoint="CreateProcessWithLogonW",CharSet=CharSet.Unicode,SetLastError=true)]
+ private static extern bool CreateProcessWithLogonW(string user,string domain,IntPtr password,int logonFlags,
+  string applicationName,StringBuilder commandLine,int creationFlags,IntPtr environment,string currentDirectory,
+  ref STARTUPINFO startupInfo,out PROCESS_INFORMATION processInformation);
+ [DllImport("kernel32.dll",SetLastError=true)] private static extern uint WaitForSingleObject(IntPtr handle,uint milliseconds);
+ [DllImport("kernel32.dll",SetLastError=true)] private static extern bool GetExitCodeProcess(IntPtr process,out uint exitCode);
+ [DllImport("kernel32.dll",SetLastError=true)] private static extern bool CloseHandle(IntPtr handle);
+ public static int Run(string user,string domain,IntPtr password,string executable,string arguments,
+  string currentDirectory,out int processId) {
+  STARTUPINFO startup=new STARTUPINFO(); startup.cb=Marshal.SizeOf(typeof(STARTUPINFO));
+  PROCESS_INFORMATION process; StringBuilder command=new StringBuilder("\""+executable+"\" "+arguments);
+  const int LOGON_NETCREDENTIALS_ONLY=0x00000002;
+  if(!CreateProcessWithLogonW(user,domain,password,LOGON_NETCREDENTIALS_ONLY,executable,command,0,
+   IntPtr.Zero,currentDirectory,ref startup,out process))
+   throw new Win32Exception(Marshal.GetLastWin32Error(),"CreateProcessWithLogonW(LOGON_NETCREDENTIALS_ONLY) failed");
+  try {
+   processId=process.dwProcessId;
+   uint wait=WaitForSingleObject(process.hProcess,0xFFFFFFFF);
+   if(wait!=0) throw new Win32Exception(Marshal.GetLastWin32Error(),"Waiting for WPF failed");
+   uint code; if(!GetExitCodeProcess(process.hProcess,out code)) throw new Win32Exception(Marshal.GetLastWin32Error());
+   return unchecked((int)code);
+  } finally { CloseHandle(process.hThread); CloseHandle(process.hProcess); }
+ }
+}
+'@
+ $dotnetExe=(Get-Command dotnet).Source
+ $childArguments='"' + $assembly + '" --smb-host 127.0.0.1 --share ' + $share +
+  ' --test-user ' + $testUser + ' --xaml-base-url http://127.0.0.1:8765/ --work-dir "' +
+  $work + '" --report "' + $clientReport + '" --http-log "' + $httpLog +
+  '" --auto-ui --ci-allow-elevated'
+ $wpfStart=Get-Date
+ $wpfClientPid=0
+ $passwordPointer=[Runtime.InteropServices.Marshal]::SecureStringToGlobalAllocUnicode($testPassword)
+ try {
+  $wpfExit=[WpfXpsNetOnlyLauncher]::Run($testUser,$env:COMPUTERNAME,$passwordPointer,$dotnetExe,
+   $childArguments,(Get-Location).ProviderPath,[ref]$wpfClientPid)
+ } finally { [Runtime.InteropServices.Marshal]::ZeroFreeGlobalAllocUnicode($passwordPointer) }
+ $wpfEnd=Get-Date
+ if($wpfExit -ne 0){throw "Automated WPF XPS navigation failed with exit code $wpfExit"}
+ "CI_WPF_CHILD_PID=$wpfClientPid; LOGON_NETCREDENTIALS_ONLY=TRUE; START=$($wpfStart.ToUniversalTime().ToString('o')); END=$($wpfEnd.ToUniversalTime().ToString('o'))"
+ @(
+  "WPF_CHILD_PID=$wpfClientPid"
+  "LOGON_NETCREDENTIALS_ONLY=TRUE"
+  "START_UTC=$($wpfStart.ToUniversalTime().ToString('o'))"
+  "END_UTC=$($wpfEnd.ToUniversalTime().ToString('o'))"
+  "LOCAL_TOKEN=$([Security.Principal.WindowsIdentity]::GetCurrent().Name)"
+  "NETWORK_CREDENTIAL_IDENTITY=$account"
+ ) | Set-Content -LiteralPath (Join-Path $work 'wpf-launch-evidence.txt') -Encoding UTF8
  if($traceStarted){
   & logman.exe stop $traceSession -ets | Out-String | Write-Host
   if($LASTEXITCODE -ne 0){throw "Could not stop Kernel-File ETW trace: $LASTEXITCODE"}
@@ -181,7 +250,7 @@ try {
  if(-not $runMatch.Success){throw 'Could not recover XPS run ID from client report.'}
  $runId=$runMatch.Groups[1].Value
  $etwSummary=[System.Collections.Generic.List[string]]::new()
- $etwSummary.Add("ETW_PROVIDER=Microsoft-Windows-Kernel-File; RUN_ID=$runId")
+ $etwSummary.Add("ETW_PROVIDER=Microsoft-Windows-Kernel-File; RUN_ID=$runId; WPF_CLIENT_PID=$wpfClientPid")
  $etwSummary.Add("ETW_READ_EVENTS=$($readOps.Count); ETW_FILE_NAME_EVENTS=$($fileNames.Count); ETW_OPERATION_ENDS=$($operationEnds.Count)")
  foreach($asset in 'probe.cur','arial.ttf','profile.icm','uri-control.png'){
   $assetReads=@($readOps|Where-Object {$fileNames[$_.FileKey] -match [regex]::Escape($asset)})
@@ -196,7 +265,7 @@ try {
     $statusValue=[uint32]$status
    }
    if($hasStatus -and $statusValue -eq 0){$successful += $op}
-   $etwSummary.Add("ETW_READ file=$($fileNames[$op.FileKey]) fileKey=$($op.FileKey) irp=$($op.Irp) requestedBytes=$($op.IOSize) status=$status processId=$($op.ProcessId)")
+   $etwSummary.Add("ETW_READ file=$($fileNames[$op.FileKey]) fileKey=$($op.FileKey) irp=$($op.Irp) requestedBytes=$($op.IOSize) status=$status processId=$($op.ProcessId) time=$($op.Time)")
   }
   $totalBytes=0L
   foreach($op in $successful){$totalBytes += [int64]$op.IOSize}
@@ -205,7 +274,7 @@ try {
  $etwReport=Join-Path $work 'kernel-file-read-evidence.txt'
  $etwSummary | Set-Content -LiteralPath $etwReport -Encoding UTF8
  Get-Content -LiteralPath $etwReport
-  # Correlate successful Kernel-File reads with each precise external XAML route's HTTP request window.
+  # Tie successful SMB redirector reads to the matching XAML route and exact WPF child PID.
   $httpLines=Get-Content -LiteralPath $httpLog
   $routeTimes=@{}
   foreach($line in $httpLines){
@@ -213,45 +282,26 @@ try {
     $routeTimes[$Matches['case']]=[DateTimeOffset]::Parse($Matches['time'])
    }
   }
-  foreach($route in 'cursor','font','color'){
-   if(-not $routeTimes.ContainsKey($route)){throw "Missing HTTP request timestamp for $route"}
-  }
+  foreach($route in 'cursor','font','color'){if(-not $routeTimes.ContainsKey($route)){throw "Missing HTTP request timestamp for $route"}}
   $nextRoute=@{cursor='font';font='color';color=$null}
   $assetRoute=@{'probe.cur'='cursor';'arial.ttf'='font';'profile.icm'='color'}
   $timedReadCounts=@{}
   foreach($asset in 'probe.cur','arial.ttf','profile.icm'){
-   $route=$assetRoute[$asset]
-   $routeStart=$routeTimes[$route]
+   $route=$assetRoute[$asset]; $routeStart=$routeTimes[$route]
    $routeEnd=if($nextRoute[$route]){$routeTimes[$nextRoute[$route]]}else{[DateTimeOffset]::MaxValue}
+   $mupPattern='(?i)^\\Device\\Mup\\127\\.0\\.0\\.1\\WpfAuditCI\\' + [regex]::Escape($asset) + '$'
    $matching=@($readOps|Where-Object {
-    $name=$fileNames[$_.FileKey]
-    $status=$operationEnds[$_.Irp]
-    [uint32]$statusValue=1
+    $name=$fileNames[$_.FileKey]; $status=$operationEnds[$_.Irp]; [uint32]$statusValue=1
     if($status -match '^0x([0-9a-fA-F]+)$'){[void][uint32]::TryParse($Matches[1],[Globalization.NumberStyles]::HexNumber,[Globalization.CultureInfo]::InvariantCulture,[ref]$statusValue)}
-    elseif($status -match '^\d+$'){$statusValue=[uint32]$status}
+    elseif($status -match '^\\d+$'){$statusValue=[uint32]$status}
     $readTime=[DateTimeOffset]::Parse($_.Time)
-    ($name -match [regex]::Escape($asset)) -and ($statusValue -eq 0) -and ($readTime -ge $routeStart) -and ($readTime -lt $routeEnd)
+    ($name -match $mupPattern) -and ([string]$_.ProcessId -eq [string]$wpfClientPid) -and
+     ($statusValue -eq 0) -and ($readTime -ge $routeStart) -and ($readTime -lt $routeEnd)
    })
    $timedReadCounts[$asset]=$matching.Count
-   foreach($op in $matching){
-    "ETW_CORRELATED_ROUTE=$route; FILE=$asset; TIME=$($op.Time); PATH=$($fileNames[$op.FileKey]); REQUESTED_BYTES=$($op.IOSize); STATUS=0x0; PROCESS_ID=$($op.ProcessId)"
-   }
-   if($matching.Count -lt 1){throw "No successful Kernel-File Read for $asset during route $route."}
+   foreach($op in $matching){"ETW_CORRELATED_ROUTE=$route; FILE=$asset; TIME=$($op.Time); PID=$($op.ProcessId); PATH=$($fileNames[$op.FileKey]); REQUESTED_BYTES=$($op.IOSize); NTSTATUS=0x0"}
+   if($matching.Count -lt 1){throw "No successful MUP/SMB Read by WPF PID $wpfClientPid for $asset during route $route."}
   }
-  $fontMup=@($readOps|Where-Object {
-   $name=$fileNames[$_.FileKey]; $status=$operationEnds[$_.Irp]; [uint32]$statusValue=1
-   if($status -match '^0x([0-9a-fA-F]+)$'){[void][uint32]::TryParse($Matches[1],[Globalization.NumberStyles]::HexNumber,[Globalization.CultureInfo]::InvariantCulture,[ref]$statusValue)}
-   elseif($status -match '^\d+$'){$statusValue=[uint32]$status}
-   ($name -match '(?i)\\Device\\Mup\\127\.0\.0\.1\\WpfAuditCI\\arial\.ttf$') -and ($statusValue -eq 0)
-  })
-  $colorMup=@($readOps|Where-Object {
-   $name=$fileNames[$_.FileKey]; $status=$operationEnds[$_.Irp]; [uint32]$statusValue=1
-   if($status -match '^0x([0-9a-fA-F]+)$'){[void][uint32]::TryParse($Matches[1],[Globalization.NumberStyles]::HexNumber,[Globalization.CultureInfo]::InvariantCulture,[ref]$statusValue)}
-   elseif($status -match '^\d+$'){$statusValue=[uint32]$status}
-   ($name -match '(?i)\\Device\\Mup\\127\.0\.0\.1\\WpfAuditCI\\profile\.icm$') -and ($statusValue -eq 0)
-  })
-  if($fontMup.Count -lt 1 -or $colorMup.Count -lt 1){throw 'No successful ETW MUP/SMB redirector reads observed for FontFamily or ContextColor.'}
-
  $successfulByAsset=@{}
  foreach($asset in 'probe.cur','arial.ttf','profile.icm','uri-control.png'){
   $line=$etwSummary | Where-Object {$_ -match "ETW_FILE=$([regex]::Escape($asset));"}
@@ -264,7 +314,7 @@ try {
  }
  if($successfulByAsset['uri-control.png'] -gt 0){throw 'Kernel-File ETW unexpectedly observed an ImageSource negative-control file read.'}
 
-  & (Join-Path $PSScriptRoot 'collect-smb-evidence.ps1') -ClientIp 127.0.0.1 -ShareName $share -TestUser $testUser -Since $start -OutputPath $evidence | Out-Null
+  & (Join-Path $PSScriptRoot 'collect-smb-evidence.ps1') -ClientIp 127.0.0.1 -ShareName $share -TestUser $testUser -Since $wpfStart -OutputPath $evidence | Out-Null
  $httpText=Get-Content -LiteralPath $httpLog -Raw
  foreach($case in 'allowed-control','disallowed-control','uri-control','cursor','font','color'){
   if($httpText -notmatch "case=$case run="){throw "Missing HTTP request for XPS route $case"}
@@ -289,17 +339,14 @@ try {
  if(-not $calibrationPassed){Write-Warning '4663 file-system audit calibration unavailable on this hosted runner; do not interpret 5145 as proof that file bytes were read.'}
  if(($readCounts.Values | Where-Object {$_ -gt 0}).Count -ne 3){throw 'Not all three suspected TypeConverter resources had 5145 ReadData-granted access checks.'}
  if($uriRead -gt 0){throw 'ImageSource URI negative control unexpectedly received a ReadData-granted access check.'}
- if($evidenceText -match 'NTLM_AUTHENTICATION=SUCCESS'){
-  Write-Host 'CI_LOOPBACK_NTLM=SUCCESS'
- }elseif($evidenceText -match 'NTLM_AUTHENTICATION=ATTEMPT_ONLY'){
-  Write-Host 'CI_LOOPBACK_NTLM=ATTEMPT_ONLY'
-  throw 'SMB NTLM authentication failed (4625 only).'
- }else{
-  Write-Host 'CI_LOOPBACK_NTLM=NOT_CONFIRMED'
-  throw 'No matching NTLM network logon (4624/4625) was recorded for the disposable SMB identity.'
+ $ntlmLine=($evidenceText -split "\r?\n" | Where-Object {$_ -match '^NTLM_SUCCESS_TARGET_LOGON_IDS='} | Select-Object -First 1)
+ if($evidenceText -notmatch 'NTLM_AUTHENTICATION=SUCCESS_NTLM_V2'){throw 'No NTLMv2 LogonType 3 success was observed after WPF launch.'}
+ if(-not $ntlmLine -or $ntlmLine -notmatch 'NTLM_ASSET_5145_SAME_LOGON_ID_EVENTS=([1-9][0-9]*)'){throw 'No target asset Event 5145 shared the successful NTLM logon ID.'}
+ foreach($asset in 'probe.cur','arial.ttf','profile.icm'){
+  if($ntlmLine -notmatch ('NTLM_ASSET_FILES_SAME_LOGON_ID=.*' + [regex]::Escape($asset))){throw "No Event 5145 for $asset shared the successful NTLM logon ID."}
  }
- Write-Host 'CI_LOOPBACK_NTLM=SUCCESS (4624, LogonType 3, NTLM V2)'
- Write-Host 'CI_LOOPBACK_E2E=PASS (six XPS routes, restrictive-reader controls, time-correlated successful Kernel-File reads, SMB ReadData grants, and NTLMv2 network logon)'
+ Write-Host 'CI_LOOPBACK_NTLM=SUCCESS_AFTER_WPF_LAUNCH; NTLMV2; 4624_TARGET_LOGON_ID_MATCHED_TO_5145_ASSET_REQUESTS'
+ Write-Host "CI_LOOPBACK_E2E=PASS; WPF_PID=$wpfClientPid; XPS_ROUTES=6/6; MUP_READS=$($timedReadCounts | ConvertTo-Json -Compress); NTLM_LOGON_ID_CORRELATED=TRUE"
 } finally {
  if($traceStarted){& logman.exe stop $traceSession -ets | Out-Null; $traceStarted=$false}
  if($server -and -not $server.HasExited){Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue}

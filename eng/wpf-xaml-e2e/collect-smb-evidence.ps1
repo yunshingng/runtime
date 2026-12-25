@@ -39,7 +39,7 @@ $lines.Add("MATCHING_EVENTS=$($selected.Count)")
 foreach($e in ($selected|Sort-Object Time)){
  $d=$e.Data
  $lines.Add("--- Event $($e.Id) $($e.Time) ---")
- $lines.Add("User=$($d.SubjectDomainName)\\$($d.SubjectUserName); TargetUser=$($d.TargetUserName); Ip=$($d.IpAddress); LogonType=$($d.LogonType); LogonProcess=$($d.LogonProcessName); AuthPackage=$($d.AuthenticationPackageName); LmPackage=$($d.LmPackageName)")
+ $lines.Add("User=$($d.SubjectDomainName)\\$($d.SubjectUserName); TargetUser=$($d.TargetUserName); Ip=$($d.IpAddress); LogonType=$($d.LogonType); LogonProcess=$($d.LogonProcessName); AuthPackage=$($d.AuthenticationPackageName); LmPackage=$($d.LmPackageName); SubjectLogonId=$($d.SubjectLogonId); TargetLogonId=$($d.TargetLogonId)")
  if($e.Id -eq 5145){
   $mask=0
   if($d.AccessMask -match '^0x'){[void][int]::TryParse($d.AccessMask.Substring(2),[Globalization.NumberStyles]::HexNumber,[Globalization.CultureInfo]::InvariantCulture,[ref]$mask)}
@@ -56,11 +56,20 @@ foreach($e in ($selected|Sort-Object Time)){
 $network=@($selected|Where-Object {$_.Id -in 4624,4625 -and $_.Data.LogonType -eq '3'})
 $ntlm=@($network|Where-Object {$_.Data.AuthenticationPackageName -match '(?i)^NTLM$' -or $_.Data.LogonProcessName -match '(?i)NtLmSsp' -or $_.Data.LmPackageName -match '(?i)NTLM'})
 $success=@($ntlm|Where-Object {$_.Id -eq 4624})
+$successV2=@($success|Where-Object {$_.Data.LmPackageName -match '(?i)^NTLM V2$'})
 $failure=@($ntlm|Where-Object {$_.Id -eq 4625})
-$lines.Add("NTLM_NETWORK_LOGONS=$($ntlm.Count); SUCCESS_4624=$($success.Count); FAILURE_4625=$($failure.Count)")
-if($success.Count){$lines.Add('NTLM_AUTHENTICATION=SUCCESS (4624, LogonType 3); this is not proof of password/hash disclosure.')}
+$lines.Add("NTLM_NETWORK_LOGONS=$($ntlm.Count); SUCCESS_4624=$($success.Count); SUCCESS_NTLM_V2=$($successV2.Count); FAILURE_4625=$($failure.Count)")
+if($successV2.Count){$lines.Add('NTLM_AUTHENTICATION=SUCCESS_NTLM_V2 (4624, LogonType 3, NTLM V2); this is not proof of password/hash disclosure.')}
+elseif($success.Count){$lines.Add('NTLM_AUTHENTICATION=SUCCESS_BUT_VARIANT_UNCONFIRMED (4624, LogonType 3); this is not proof of password/hash disclosure.')}
 elseif($failure.Count){$lines.Add('NTLM_AUTHENTICATION=ATTEMPT_ONLY (4625); success not observed.')}
 else{$lines.Add('NTLM_AUTHENTICATION=NOT_CONFIRMED.')}
+$successLogonIds=@($successV2|ForEach-Object {[string]$_.Data.TargetLogonId}|Where-Object {$_})
+$sameLogonAssetEvents=@($selected|Where-Object {
+ $_.Id -eq 5145 -and ($successLogonIds -contains [string]$_.Data.SubjectLogonId) -and
+ $_.Data.RelativeTargetName -match '(?i)^(probe\\.cur|arial\\.ttf|profile\\.icm)$'
+})
+$sameLogonFiles=@($sameLogonAssetEvents|ForEach-Object {[string]$_.Data.RelativeTargetName}|Sort-Object -Unique)
+$lines.Add("NTLM_SUCCESS_TARGET_LOGON_IDS=$($successLogonIds -join ','); NTLM_ASSET_5145_SAME_LOGON_ID_EVENTS=$($sameLogonAssetEvents.Count); NTLM_ASSET_FILES_SAME_LOGON_ID=$($sameLogonFiles -join ',')
 foreach($file in 'probe.cur','arial.ttf','profile.icm','uri-control.png','audit-calibration.bin','audit-calibration-local.bin'){
  $shareEvents=@($selected|Where-Object {$_.Id -eq 5145 -and $_.Data.ShareName -match [regex]::Escape($ShareName) -and $_.Data.RelativeTargetName -match "(?i)^$([regex]::Escape($file))$"})
  $readGranted=@($shareEvents|Where-Object {$_.Message -match '(?im)ReadData\s*\(or ListDirectory\):\s*Granted' -or $_.Data.AccessReason -match '(?i)ReadData.*Granted'})

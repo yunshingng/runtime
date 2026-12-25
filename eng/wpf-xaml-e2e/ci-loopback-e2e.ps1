@@ -113,7 +113,14 @@ try {
  if(-not (Test-Path -LiteralPath $smbEtw)){throw 'SMBServer ETW trace file was not created.'}
  function Get-EtwFields($event){
   $xml=[xml]$event.ToXml(); $map=@{}
-  foreach($node in $xml.Event.EventData.Data){$map[[string]$node.Name]=[string]$node.InnerText}
+  foreach($node in $xml.SelectNodes("//*[local-name()='EventData']/* | //*[local-name()='UserData']//*")){
+   if($node.NodeType -ne [System.Xml.XmlNodeType]::Element){continue}
+   $name=$node.GetAttribute('Name')
+   if(-not $name){$name=$node.LocalName}
+   if(-not $node.HasChildNodes -or ($node.ChildNodes | Where-Object {$_.NodeType -eq [System.Xml.XmlNodeType]::Text})){
+    $map[[string]$name]=[string]$node.InnerText
+   }
+  }
   return $map
  }
  $etwEvents=@(Get-WinEvent -Path $smbEtw -Oldest -ErrorAction Stop | Where-Object {$_.ProviderName -eq 'Microsoft-Windows-SMBServer' -and $_.Id -in 8,108,11,111})
@@ -150,7 +157,8 @@ try {
  $etwLines=[System.Collections.Generic.List[string]]::new()
  $etwLines.Add('SMBServer ETW evidence; provider-side successful SMB2 READ responses only.')
  $etwLines.Add("Provider=Microsoft-Windows-SMBServer; Trace=$smbEtw; Events=$($etwEvents.Count)")
- foreach($event in $etwEvents){
+ foreach($event in ($etwEvents | Where-Object {$_.Id -in 8,108,11,111})){
+  $etwLines.Add("RAW_XML_EVENT_ID=$($event.Id); "+$event.ToXml())
   $d=Get-EtwFields $event
   $pairs=@($d.Keys | Sort-Object | ForEach-Object {"$_=$($d[$_])"})
   $etwLines.Add("RAW_EVENT_ID=$($event.Id); "+($pairs -join '; '))

@@ -87,7 +87,7 @@ jobs:
         run: |
           set -o pipefail
           chmod +x ./gradlew
-          ./gradlew --no-daemon --stacktrace             :content-scope-scripts:content-scope-scripts-impl:testDebugUnitTest             :subscriptions:subscriptions-impl:testDebugUnitTest             2>&1 | tee ../evidence/gradle-tests.log
+          ./gradlew --no-daemon --stacktrace             :content-scope-scripts-impl:testDebugUnitTest             :subscriptions-impl:testDebugUnitTest             2>&1 | tee ../evidence/gradle-tests.log
 
       - name: Upload evidence
         if: always()

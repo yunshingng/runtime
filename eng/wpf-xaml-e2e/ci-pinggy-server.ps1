@@ -124,7 +124,7 @@ try {
  try{Invoke-RestMethod -Method Delete -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/issues/comments/$($keyComment.id)" -Headers $headers|Out-Null}catch{Write-Warning 'Could not remove temporary client public-key comment.'}
  $until=(Get-Date).AddSeconds($TimeoutSeconds)
  while((Get-Date)-lt $until -and -not (Test-Path $completion)){
-  if($http.HasExited -or (Get-Process -Id $sshSmb.pid -ErrorAction SilentlyContinue) -eq $null -or (Get-Process -Id $sshHttp.pid -ErrorAction SilentlyContinue) -eq $null){throw 'A server or tunnel process exited.'}
+  if($http.HasExited -or (Get-Process -Id $sshSmb.process.Id -ErrorAction SilentlyContinue) -eq $null -or (Get-Process -Id $sshHttp.process.Id -ErrorAction SilentlyContinue) -eq $null){throw 'A server or tunnel process exited.'}
   Start-Sleep 2
  }
  if(-not (Test-Path $completion)){throw 'Client completion timeout.'}
@@ -137,7 +137,7 @@ try {
  'REMOTE_E2E_PASS: server-side 4663 file ReadData audits, negative control, six XPS routes, and NTLM 4624 all confirmed.'
  Get-Content "$work\smb-server-evidence.txt"
 } finally {
- foreach($p in @($sshSmb,$sshHttp,$http)){if($p -and $p.pid){Stop-Process -Id $p.pid -Force -ErrorAction SilentlyContinue}}
+ foreach($p in @($sshSmb.process,$sshHttp.process,$http)){if($p -and -not $p.HasExited){try{$p.Kill($true);$null=$p.WaitForExit(5000)}catch{}}}
  if($shareMade){Remove-SmbShare -Name $share -Force -ErrorAction SilentlyContinue}
  if($userMade){Remove-LocalUser -Name $user -ErrorAction SilentlyContinue}
  if(Test-Path $root){Remove-Item $root -Recurse -Force -ErrorAction SilentlyContinue}

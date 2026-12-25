@@ -72,8 +72,8 @@ try {
   try{$null=Invoke-WebRequest -Uri 'http://127.0.0.1:8765/allowed-control.xaml' -TimeoutSec 2;$ready=$true;break}catch{Start-Sleep -Milliseconds 500}
  }
  if(-not $ready){throw 'Local XAML HTTP server did not become ready.'}
- $boreSmb=Start-Process -FilePath $bore -ArgumentList @('local','445','--to','bore.pub','--port',"$SmbPort") -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $work 'bore-smb.stdout.txt') -RedirectStandardError (Join-Path $work 'bore-smb.stderr.txt')
- $boreHttp=Start-Process -FilePath $bore -ArgumentList @('local','8765','--to','bore.pub','--port',"$HttpTunnelPort") -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $work 'bore-http.stdout.txt') -RedirectStandardError (Join-Path $work 'bore-http.stderr.txt')
+ $boreSmb=Start-Process -FilePath $bore -ArgumentList @('local','445','--local-host','127.0.0.1','--to','bore.pub','--port',"$SmbPort") -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $work 'bore-smb.stdout.txt') -RedirectStandardError (Join-Path $work 'bore-smb.stderr.txt')
+ $boreHttp=Start-Process -FilePath $bore -ArgumentList @('local','8765','--local-host','127.0.0.1','--to','bore.pub','--port',"$HttpTunnelPort") -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $work 'bore-http.stdout.txt') -RedirectStandardError (Join-Path $work 'bore-http.stderr.txt')
  Start-Sleep -Seconds 5
  if($boreSmb.HasExited){throw "SMB bore tunnel exited: $((Get-Content (Join-Path $work 'bore-smb.stderr.txt') -Raw))"}
  if($boreHttp.HasExited){throw "HTTP bore tunnel exited: $((Get-Content (Join-Path $work 'bore-http.stderr.txt') -Raw))"}

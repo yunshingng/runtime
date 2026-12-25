@@ -46,7 +46,10 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          Push-Location eng/wpf-xaml-e2e
+          $ErrorActionPreference = 'Stop'
+          $harness = Join-Path $env:RUNNER_TEMP 'WpfXamlHarness'
+          Copy-Item -Path (Join-Path $env:GITHUB_WORKSPACE 'eng/wpf-xaml-e2e') -Destination $harness -Recurse -Force
+          Push-Location $harness
           try {
             dotnet build src/WpfXpsUncE2E.csproj -c Release --verbosity minimal
             if ($LASTEXITCODE -ne 0) { throw "dotnet build failed: $LASTEXITCODE" }
@@ -65,6 +68,6 @@ jobs:
           name: wpf-xaml-public-ci-evidence
           path: |
             ${{ runner.temp }}/WpfXpsE2E/
-            eng/wpf-xaml-e2e/src/bin/Release/
+            ${{ runner.temp }}/WpfXamlHarness/src/bin/Release/
           if-no-files-found: warn
           retention-days: 7

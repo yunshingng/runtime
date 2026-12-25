@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
-  actions: read
+  statuses: write
 concurrency:
   group: wpf-xaml-pinggy-e2e-${{ github.ref }}
   cancel-in-progress: true
@@ -22,15 +22,17 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 1
           sparse-checkout: eng/wpf-xaml-e2e
-      - name: Install artifact bridge dependency
-        shell: pwsh
-        run: npm install --prefix eng/wpf-xaml-e2e/pinggy-server-action --no-save @actions/artifact@6.3.1
       - name: Start remote SMB and Pinggy TCP tunnels
-        uses: ./eng/wpf-xaml-e2e/pinggy-server-action
-        with:
-          script_path: eng/wpf-xaml-e2e/ci-pinggy-server.ps1
-          config_path: ${{ runner.temp }}/WpfRemoteSMB-Work/client-config.json
-          timeout_seconds: "720"
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $seed="$env:GITHUB_REPOSITORY|$env:GITHUB_RUN_ID|$env:GITHUB_RUN_ATTEMPT|wpf-xaml-remote-e2e-token"
+          $hash=[Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($seed))
+          $token=[Convert]::ToHexString($hash).Substring(0,32)
+          & .\eng\wpf-xaml-e2e\ci-pinggy-server.ps1 -Token $token -TimeoutSeconds 600
+          if($LASTEXITCODE -ne 0){throw "Remote server E2E failed: $LASTEXITCODE"}
       - name: Upload server-side audit evidence
         if: always()
         uses: actions/upload-artifact@v4

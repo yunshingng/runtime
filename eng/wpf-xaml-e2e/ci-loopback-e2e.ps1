@@ -46,6 +46,23 @@ try {
   & auditpol.exe /set /subcategory:$subcategory /success:enable /failure:enable | Out-Null
   if($LASTEXITCODE -ne 0){throw "Could not enable $subcategory audit."}
  }
+ # Calibrate Event 4663 independently: read a dedicated SACL-protected file over the same SMB share.
+ $calibrationPath=Join-Path $root 'audit-calibration.bin'
+ [IO.File]::WriteAllBytes($calibrationPath,[Text.Encoding]::UTF8.GetBytes('WPF SMB audit calibration'))
+ $calAcl=Get-Acl -LiteralPath $calibrationPath -Audit
+ $calRule=[System.Security.AccessControl.FileSystemAuditRule]::new($account,[System.Security.AccessControl.FileSystemRights]::ReadData,[System.Security.AccessControl.AuditFlags]::Success)
+ $null=$calAcl.AddAuditRule($calRule); Set-Acl -LiteralPath $calibrationPath -AclObject $calAcl
+ $null=Get-FileHash -LiteralPath ("\\127.0.0.1\$share\audit-calibration.bin") -Algorithm SHA256
+ $calDeadline=(Get-Date).AddSeconds(8); $calEvent=$null
+ do {
+  $calEvent=Get-WinEvent -FilterHashtable @{LogName='Security';Id=4663;StartTime=$start} -ErrorAction SilentlyContinue |
+   Where-Object { $_.Message -match '(?i)audit-calibration\.bin' -and $_.Message -match '(?i)ReadData' } |
+   Select-Object -First 1
+  if(-not $calEvent){Start-Sleep -Milliseconds 250}
+ } while(-not $calEvent -and (Get-Date) -lt $calDeadline)
+ if(-not $calEvent){throw '4663 calibration failed: direct SMB ReadData did not produce an audited object-access event. Check File System audit policy and per-file SACL.'}
+ "CI_4663_CALIBRATION=PASS; EventRecordId=$($calEvent.RecordId); Time=$($calEvent.TimeCreated.ToString('o'))"
+ $start=Get-Date
  $serverScript=Join-Path $PSScriptRoot 'serve-xaml.ps1'
  $pwsh=(Get-Command pwsh).Source
  $server=Start-Process -FilePath $pwsh -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',$serverScript,'-SmbHost','127.0.0.1','-ShareName',$share,'-Port','8765','-LogPath',$httpLog) -PassThru -WindowStyle Hidden
@@ -83,7 +100,7 @@ try {
  "CLIENT_REPORT=$clientReport"
  "HTTP_LOG=$httpLog"
  "SMB_EVIDENCE=$evidence"
- if(($readCounts.Values | Where-Object {$_ -gt 0}).Count -ne 3){throw 'Not all three suspected TypeConverter resources had audited ReadData events.'}
+ if(($readCounts.Values | Where-Object {$_ -gt 0}).Count -ne 3){throw 'Not all three suspected TypeConverter resources had audited ReadData events; see raw 4663 and 5145 evidence.'}
  if($uriRead -gt 0){throw 'ImageSource URI negative control unexpectedly read uri-control.png.'}
  if($evidenceText -match 'NTLM_AUTHENTICATION=SUCCESS'){Write-Host 'CI_LOOPBACK_NTLM=SUCCESS'}elseif($evidenceText -match 'NTLM_AUTHENTICATION=ATTEMPT_ONLY'){Write-Host 'CI_LOOPBACK_NTLM=ATTEMPT_ONLY'}else{Write-Host 'CI_LOOPBACK_NTLM=NOT_CONFIRMED'}
  Write-Host 'CI_LOOPBACK_E2E=PASS'

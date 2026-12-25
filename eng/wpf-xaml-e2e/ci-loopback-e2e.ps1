@@ -36,32 +36,45 @@ try {
  foreach($asset in 'probe.cur','arial.ttf','profile.icm','uri-control.png'){
   $path=Join-Path $root $asset
   $acl=Get-Acl -LiteralPath $path -Audit
-  $rule=[System.Security.AccessControl.FileSystemAuditRule]::new($account,[System.Security.AccessControl.FileSystemRights]::ReadData,[System.Security.AccessControl.AuditFlags]::Success)
+  $world=[System.Security.Principal.SecurityIdentifier]::new('S-1-1-0')
+  $rule=[System.Security.AccessControl.FileSystemAuditRule]::new($world,[System.Security.AccessControl.FileSystemRights]::ReadData,[System.Security.AccessControl.AuditFlags]::Success)
   $null=$acl.AddAuditRule($rule); Set-Acl -LiteralPath $path -AclObject $acl
  }
  & auditpol.exe /backup /file:$backup | Out-Null
  if($LASTEXITCODE -ne 0 -or -not (Test-Path $backup)){throw 'Could not back up runner audit policy.'}
  $auditChanged=$true
- foreach($subcategory in 'Detailed File Share','Logon','File System'){
+ foreach($subcategory in 'Detailed File Share','Logon'){
   & auditpol.exe /set /subcategory:$subcategory /success:enable /failure:enable | Out-Null
   if($LASTEXITCODE -ne 0){throw "Could not enable $subcategory audit."}
  }
+ $fileSystemAuditGuid='{0CCE921D-69AE-11D9-BED3-505054503030}'
+ & auditpol.exe /set /subcategory:$fileSystemAuditGuid /success:enable /failure:enable | Out-Null
+ if($LASTEXITCODE -ne 0){throw 'Could not enable File System audit by subcategory GUID.'}
+ $auditPolicyText=(& auditpol.exe /get /subcategory:$fileSystemAuditGuid | Out-String)
+ $auditPolicyText | Set-Content -LiteralPath (Join-Path $work 'audit-policy-effective.txt') -Encoding UTF8
+ Write-Host $auditPolicyText
  # Calibrate Event 4663 independently: read a dedicated SACL-protected file over the same SMB share.
  $calibrationPath=Join-Path $root 'audit-calibration.bin'
  [IO.File]::WriteAllBytes($calibrationPath,[Text.Encoding]::UTF8.GetBytes('WPF SMB audit calibration'))
  $calAcl=Get-Acl -LiteralPath $calibrationPath -Audit
- $calRule=[System.Security.AccessControl.FileSystemAuditRule]::new($account,[System.Security.AccessControl.FileSystemRights]::ReadData,[System.Security.AccessControl.AuditFlags]::Success)
+ $calRule=[System.Security.AccessControl.FileSystemAuditRule]::new($world,[System.Security.AccessControl.FileSystemRights]::ReadData,[System.Security.AccessControl.AuditFlags]::Success)
  $null=$calAcl.AddAuditRule($calRule); Set-Acl -LiteralPath $calibrationPath -AclObject $calAcl
- $null=Get-FileHash -LiteralPath ("\\127.0.0.1\$share\audit-calibration.bin") -Algorithm SHA256
+ $calibrationBytes=[IO.File]::ReadAllBytes("\\\\127.0.0.1\\$share\\audit-calibration.bin")
+ if($calibrationBytes.Length -eq 0){throw 'SMB calibration read returned an empty file.'}
  $calDeadline=(Get-Date).AddSeconds(8); $calEvent=$null
  do {
   $calEvent=Get-WinEvent -FilterHashtable @{LogName='Security';Id=4663;StartTime=$start} -ErrorAction SilentlyContinue |
-   Where-Object { $_.Message -match '(?i)audit-calibration\.bin' -and $_.Message -match '(?i)ReadData' } |
+   Where-Object { $_.Message -match '(?i)audit-calibration\\.bin' -and $_.Message -match '(?i)ReadData' } |
    Select-Object -First 1
   if(-not $calEvent){Start-Sleep -Milliseconds 250}
  } while(-not $calEvent -and (Get-Date) -lt $calDeadline)
- if(-not $calEvent){throw '4663 calibration failed: direct SMB ReadData did not produce an audited object-access event. Check File System audit policy and per-file SACL.'}
- "CI_4663_CALIBRATION=PASS; EventRecordId=$($calEvent.RecordId); Time=$($calEvent.TimeCreated.ToString('o'))"
+ $calibrationPassed=[bool]$calEvent
+ if($calibrationPassed){
+  "CI_4663_CALIBRATION=PASS; EventRecordId=$($calEvent.RecordId); Time=$($calEvent.TimeCreated.ToString('o'))"
+ } else {
+  "CI_4663_CALIBRATION=FAIL; direct SMB read returned $($calibrationBytes.Length) bytes but no 4663 was observed."
+  $calAcl | Format-List Path,Owner,Audit | Out-String | Set-Content -LiteralPath (Join-Path $work 'calibration-sacl.txt')
+ }
  $start=Get-Date
  $serverScript=Join-Path $PSScriptRoot 'serve-xaml.ps1'
  $pwsh=(Get-Command pwsh).Source
@@ -100,6 +113,7 @@ try {
  "CLIENT_REPORT=$clientReport"
  "HTTP_LOG=$httpLog"
  "SMB_EVIDENCE=$evidence"
+ if(-not $calibrationPassed){throw '4663 audit calibration failed; the CI runner cannot currently provide file-read-level evidence.'}
  if(($readCounts.Values | Where-Object {$_ -gt 0}).Count -ne 3){throw 'Not all three suspected TypeConverter resources had audited ReadData events; see raw 4663 and 5145 evidence.'}
  if($uriRead -gt 0){throw 'ImageSource URI negative control unexpectedly read uri-control.png.'}
  if($evidenceText -match 'NTLM_AUTHENTICATION=SUCCESS'){Write-Host 'CI_LOOPBACK_NTLM=SUCCESS'}elseif($evidenceText -match 'NTLM_AUTHENTICATION=ATTEMPT_ONLY'){Write-Host 'CI_LOOPBACK_NTLM=ATTEMPT_ONLY'}else{Write-Host 'CI_LOOPBACK_NTLM=NOT_CONFIRMED'}

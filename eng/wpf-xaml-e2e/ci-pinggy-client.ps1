@@ -42,8 +42,9 @@ function Send-ServerCompletionSignal {
  try { Invoke-WebRequest -Uri $completeUrl -Method Post -TimeoutSec 10 | Out-Null; "SERVER_COMPLETION_SIGNAL=SENT" | Add-Content -LiteralPath "$work\failure-notification.txt" }
  catch { "SERVER_COMPLETION_SIGNAL=FAILED: $($_.Exception.Message)" | Add-Content -LiteralPath "$work\failure-notification.txt" }
 }
-$pinggyIp=(Resolve-DnsName -Name $server -Type A -ErrorAction Stop | Where-Object {$_.Type -eq 'A'} | Select-Object -First 1 -ExpandProperty IPAddress)
-if(-not $pinggyIp){throw "Could not resolve Pinggy endpoint A record for $server."}
+$pinggyIps=@(Resolve-DnsName -Name $server -Type A -ErrorAction Stop | Where-Object {$_.Type -eq 'A'} | Select-Object -ExpandProperty IPAddress -Unique)
+if($pinggyIps.Count -eq 0){throw "Could not resolve Pinggy endpoint A records for $server."}
+$pinggyIp=[string]$pinggyIps[0]
 "SMB_UNC_ALIAS=$server; PINGGY_EDGE_IP=$pinggyIp; TCP_PORT=$port; SERVER_COMPUTER=$serverComputer"|Tee-Object "$work\hosts-alias-proof.txt"
 if(-not (Test-NetConnection -ComputerName $pinggyIp -Port $port -InformationLevel Quiet)){Send-ServerCompletionSignal; throw "Pinggy SMB TCP endpoint is unreachable: $($pinggyIp):$port"}
 function Invoke-Smb2NegotiateProbe([string]$HostName,[int]$TcpPort) {
@@ -84,13 +85,26 @@ function Invoke-Smb2NegotiateProbe([string]$HostName,[int]$TcpPort) {
   return "SMB2_NEGOTIATE_RESPONSE=YES; Status=0x$($status.ToString('X8')); Bytes=$length; Dialect=0x$(([BitConverter]::ToUInt16($response,68)).ToString('X4'))"
  } finally {$tcp.Dispose()}
 }
-try {
- $probe=Invoke-Smb2NegotiateProbe $pinggyIp $port
- $probe | Tee-Object "$work\smb2-negotiate-proof.txt"
-} catch {
- "SMB2_NEGOTIATE_RESPONSE=NO; $($_.Exception.Message)" | Tee-Object "$work\smb2-negotiate-proof.txt"
- throw
+$probeTargets=@($server)+$pinggyIps
+$probeResults=[System.Collections.Generic.List[string]]::new()
+$probePassed=$false
+foreach($target in $probeTargets){
+ try{
+  $probe=Invoke-Smb2NegotiateProbe ([string]$target) $port
+  $line="TARGET=$target; $probe"
+  $probeResults.Add($line)
+  if($probe -match 'SMB2_NEGOTIATE_RESPONSE=YES'){$probePassed=$true;break}
+ } catch {
+  $probeResults.Add("TARGET=$target; SMB2_NEGOTIATE_RESPONSE=NO; $($_.Exception.Message)")
+ }
 }
+$probeResults | Set-Content -LiteralPath "$work\smb2-negotiate-attempts.txt" -Encoding UTF8
+if(-not $probePassed){
+ "SMB2_NEGOTIATE_RESPONSE=NO; all DNS A records and FQDN failed." | Tee-Object "$work\smb2-negotiate-proof.txt"
+ Send-ServerCompletionSignal
+ throw 'SMB2 Negotiate did not return from any Pinggy endpoint address.'
+}
+$probeResults | Tee-Object "$work\smb2-negotiate-proof.txt"
 $remote="\\$server\$share"
 $mapped=$false
 try{
@@ -110,6 +124,7 @@ try{
    try{$ev=Get-WinEvent -FilterHashtable @{LogName=$logName;StartTime=(Get-Date).AddMinutes(-10)} -MaxEvents 40 -ErrorAction Stop;foreach($e in $ev){$diag.Add("EVENT $($e.Id) $($e.TimeCreated.ToString('o')) $($e.Message)")}}catch{}
   }
   $diag | Set-Content -LiteralPath "$work\smb-client-diagnostics.txt" -Encoding UTF8
+  Send-ServerCompletionSignal
   throw
  }
  $cal=Get-FileHash 'Z:\audit-calibration.bin' -Algorithm SHA256

@@ -17,7 +17,7 @@ function Start-Tunnel([int]$localPort,[string]$name) {
  $psi.UseShellExecute=$false; $psi.CreateNoWindow=$true
  $psi.RedirectStandardInput=$true; $psi.RedirectStandardOutput=$true; $psi.RedirectStandardError=$true
  $known=Join-Path $work 'known_hosts'
- $arguments=@('-v','-p','443','-o','ServerAliveInterval=20','-o','ConnectTimeout=20','-o','ExitOnForwardFailure=yes','-o','StrictHostKeyChecking=accept-new',('-o',"UserKnownHostsFile=$known"),'-R',"0:127.0.0.1:$localPort",'tcp@free.pinggy.io')
+ $arguments=@('-tt','-v','-p','443','-o','ServerAliveInterval=20','-o','ConnectTimeout=20','-o','ExitOnForwardFailure=yes','-o','StrictHostKeyChecking=accept-new',('-o',"UserKnownHostsFile=$known"),'-R',"0:127.0.0.1:$localPort",'tcp@free.pinggy.io')
  foreach($arg in $arguments){$psi.ArgumentList.Add($arg)}
  Write-Host "Starting Pinggy SSH reverse tunnel $name -> 127.0.0.1:$localPort"
  $p=[System.Diagnostics.Process]::new(); $p.StartInfo=$psi

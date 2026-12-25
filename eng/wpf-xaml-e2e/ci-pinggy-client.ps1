@@ -2,38 +2,36 @@
 param([Parameter(Mandatory=$true)][string]$RunId,[Parameter(Mandatory=$true)][string]$Attempt)
 $ErrorActionPreference='Stop'
 $work=Join-Path $env:RUNNER_TEMP 'WpfRemoteSMB-Client'; New-Item -ItemType Directory -Path $work -Force | Out-Null
-$marker="WPF-REMOTE-E2E-$RunId-$Attempt"; $headers=@{Authorization="Bearer $env:GITHUB_TOKEN";Accept='application/vnd.github+json';'X-GitHub-Api-Version'='2022-11-28'}
-$rsa=[Security.Cryptography.RSA]::Create(3072); $configCommentId=$null; $keyCommentId=$null; $mapped=$false
-try {
- $public=[Convert]::ToBase64String($rsa.ExportSubjectPublicKeyInfo())
- $keyBody=@{marker=$marker;role='client-key';publicKey=$public}|ConvertTo-Json -Compress
- $keyComment=Invoke-RestMethod -Method Post -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/issues/9/comments" -Headers $headers -ContentType 'application/json' -Body (@{body=$keyBody}|ConvertTo-Json)
- $keyCommentId=$keyComment.id
- $deadline=(Get-Date).AddMinutes(6); $config=$null
- while((Get-Date)-lt $deadline -and -not $config){
-  $comments=Invoke-RestMethod -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/issues/9/comments?per_page=100" -Headers $headers
-  foreach($c in $comments){try{$record=$c.body|ConvertFrom-Json}catch{$record=$null};if($record -and $record.marker -eq $marker -and $record.role -eq 'server-config'){$config=$record;$configCommentId=$c.id;break}}
-  if(-not $config){Start-Sleep 2}
- }
- if(-not $config){throw 'Timed out waiting for encrypted Pinggy endpoint configuration.'}
- $aesKey=$rsa.Decrypt([Convert]::FromBase64String($config.key),[Security.Cryptography.RSAEncryptionPadding]::OaepSHA256)
- $nonce=[Convert]::FromBase64String($config.nonce); $tag=[Convert]::FromBase64String($config.tag); $cipher=[Convert]::FromBase64String($config.cipher)
- $plain=[byte[]]::new($cipher.Length); $aes=[Security.Cryptography.AesGcm]::new($aesKey,16)
- try{$aes.Decrypt($nonce,$cipher,$tag,$plain)}finally{$aes.Dispose()}
- $settings=[Text.Encoding]::UTF8.GetString($plain)|ConvertFrom-Json
- if($settings.marker -ne $marker){throw 'Decrypted server configuration marker mismatch.'}
- try{Invoke-RestMethod -Method Delete -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/issues/comments/$configCommentId" -Headers $headers|Out-Null}catch{Write-Warning 'Could not remove encrypted rendezvous comment.'}
- try{Invoke-RestMethod -Method Delete -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/issues/comments/$keyCommentId" -Headers $headers|Out-Null}catch{Write-Warning 'Could not remove client public-key comment.'}
- $server=[string]$settings.smbHost; $port=[int]$settings.smbPort; $httpHost=[string]$settings.httpHost; $httpPort=[int]$settings.httpPort
- $token=[string]$settings.token; $share=[string]$settings.share; $user=[string]$settings.user; $password=[string]$settings.password
- $metadataUrl="http://$($httpHost):$httpPort/__metadata?token=$([Uri]::EscapeDataString($token))"
- $metadata=$null
- for($i=0;$i -lt 30 -and -not $metadata;$i++){try{$metadata=Invoke-RestMethod -Uri $metadataUrl -TimeoutSec 5}catch{Start-Sleep 2}}
- if(-not $metadata -or $metadata.computerName -ne $settings.serverComputer){throw 'Remote HTTP endpoint identity check failed.'}
- if(-not (Test-NetConnection -ComputerName $server -Port $port -InformationLevel Quiet)){throw "Pinggy SMB TCP endpoint is unreachable: $($server):$port"}
- $remote="\\$server\$share"
- New-SmbMapping -LocalPath 'Z:' -RemotePath $remote -TcpPort $port -UserName "$($settings.serverComputer)\$user" -Password $password -RequirePrivacy $true -Persistent $false -ErrorAction Stop | Out-Null
- $mapped=$true
+$marker="WPF-REMOTE-E2E-$RunId-$Attempt"
+$headers=@{Authorization="Bearer $env:GITHUB_TOKEN";Accept='application/vnd.github+json';'X-GitHub-Api-Version'='2022-11-28'}
+$apiBase="https://api.github.com/repos/$env:GITHUB_REPOSITORY"
+$configArtifact=$null; $deadline=(Get-Date).AddMinutes(6)
+while((Get-Date)-lt $deadline -and -not $configArtifact){
+ $listing=Invoke-RestMethod -Uri "$apiBase/actions/runs/$RunId/artifacts?per_page=100" -Headers $headers
+ $configArtifact=$listing.artifacts|Where-Object {$_.name -eq 'wpf-xaml-pinggy-client-config' -and -not $_.expired}|Select-Object -First 1
+ if(-not $configArtifact){Start-Sleep 3}
+}
+if(-not $configArtifact){throw 'Timed out waiting for the encrypted-free Pinggy endpoint artifact.'}
+$zip=Join-Path $work 'client-config.zip'; $extract=Join-Path $work 'client-config'
+Invoke-WebRequest -Uri "$apiBase/actions/artifacts/$($configArtifact.id)/zip" -Headers $headers -OutFile $zip
+Expand-Archive -LiteralPath $zip -DestinationPath $extract -Force
+$configPath=Join-Path $extract 'client-config.json'
+if(-not (Test-Path $configPath)){throw 'Pinggy endpoint artifact did not contain client-config.json.'}
+$settings=Get-Content -LiteralPath $configPath -Raw|ConvertFrom-Json
+if($settings.marker -ne $marker){throw 'Pinggy endpoint artifact belongs to another workflow run.'}
+$server=[string]$settings.smbHost; $port=[int]$settings.smbPort; $httpHost=[string]$settings.httpHost; $httpPort=[int]$settings.httpPort
+$token=[string]$settings.token; $share=[string]$settings.share; $user=[string]$settings.user
+$seed="$env:GITHUB_REPOSITORY|$RunId|$Attempt|wpf-xaml-remote-e2e"
+$hash=[Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($seed))
+$password='Wpf!'+[Convert]::ToHexString($hash).Substring(0,24)+'aA1!'
+$metadataUrl="http://$($httpHost):$httpPort/__metadata?token=$([Uri]::EscapeDataString($token))"
+$metadata=$null
+for($i=0;$i -lt 30 -and -not $metadata;$i++){try{$metadata=Invoke-RestMethod -Uri $metadataUrl -TimeoutSec 5}catch{Start-Sleep 2}}
+if(-not $metadata -or $metadata.computerName -ne $settings.serverComputer){throw 'Remote HTTP endpoint identity check failed.'}
+if(-not (Test-NetConnection -ComputerName $server -Port $port -InformationLevel Quiet)){throw "Pinggy SMB TCP endpoint is unreachable: $($server):$port"}
+$remote="\\$server\$share"
+New-SmbMapping -LocalPath 'Z:' -RemotePath $remote -TcpPort $port -UserName "$($settings.serverComputer)\$user" -Password $password -RequirePrivacy $true -Persistent $false -ErrorAction Stop | Out-Null
+try{
  $cal=Get-FileHash 'Z:\audit-calibration.bin' -Algorithm SHA256
  $conn=Get-SmbConnection|Where-Object {$_.ServerName -eq $server}
  if(-not $conn){throw 'SMB mapping did not establish a session to the Pinggy endpoint.'}
@@ -49,7 +47,4 @@ try {
  $complete="http://$($httpHost):$httpPort/__complete?token=$([Uri]::EscapeDataString($token))"
  $null=Invoke-WebRequest -Uri $complete -Method Post -TimeoutSec 10
  'REMOTE_WPF_CLIENT=PASS'; Get-Content $report
-} finally {
- if($mapped){Remove-SmbMapping -LocalPath 'Z:' -Force -UpdateProfile -ErrorAction SilentlyContinue}
- $rsa.Dispose()
-}
+}finally{Remove-SmbMapping -LocalPath 'Z:' -Force -UpdateProfile -ErrorAction SilentlyContinue}

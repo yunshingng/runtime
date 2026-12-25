@@ -46,7 +46,11 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          dotnet build eng/wpf-xaml-e2e/src/WpfXpsUncE2E.csproj -c Release --verbosity minimal
+          Push-Location eng/wpf-xaml-e2e
+          try {
+            dotnet build src/WpfXpsUncE2E.csproj -c Release --verbosity minimal
+            if ($LASTEXITCODE -ne 0) { throw "dotnet build failed: $LASTEXITCODE" }
+          } finally { Pop-Location }
 
       - name: Validate generated XPS navigation targets
         shell: pwsh

@@ -41,8 +41,12 @@ foreach($e in ($selected|Sort-Object Time)){
  $lines.Add("--- Event $($e.Id) $($e.Time) ---")
  $lines.Add("User=$($d.SubjectDomainName)\\$($d.SubjectUserName); TargetUser=$($d.TargetUserName); Ip=$($d.IpAddress); LogonType=$($d.LogonType); LogonProcess=$($d.LogonProcessName); AuthPackage=$($d.AuthenticationPackageName); LmPackage=$($d.LmPackageName)")
  if($e.Id -eq 5145){
-  $granted=($e.Message -match '(?im)ReadData\\s*\\(or ListDirectory\\):\\s*Granted')
-  $lines.Add("Share=$($d.ShareName); RelativeTarget=$($d.RelativeTargetName); AccessMask=$($d.AccessMask); ReadDataGrantedByMessage=$granted")
+  $mask=0
+  if($d.AccessMask -match '^0x'){[void][int]::TryParse($d.AccessMask.Substring(2),[Globalization.NumberStyles]::HexNumber,[Globalization.CultureInfo]::InvariantCulture,[ref]$mask)}
+  $readRequested=(($mask -band 1) -ne 0)
+  $reason=[string]$d.AccessReason
+  $granted=($reason -match '(?i)ReadData.*Granted' -or $e.Message -match '(?im)ReadData\\s*\\(or ListDirectory\\):\\s*Granted')
+  $lines.Add("Share=$($d.ShareName); RelativeTarget=$($d.RelativeTargetName); AccessMask=$($d.AccessMask); ReadDataRequested=$readRequested; AccessList=$($d.AccessList); AccessReason=$reason; ReadDataGranted=$granted")
  } elseif($e.Id -eq 4663){
   $mask=0
   if($d.AccessMask -match '^0x'){[void][int]::TryParse($d.AccessMask.Substring(2),[Globalization.NumberStyles]::HexNumber,[Globalization.CultureInfo]::InvariantCulture,[ref]$mask)}

@@ -37,6 +37,11 @@ $metadataUrl="http://$($httpHost):$httpPort/__metadata?token=$([Uri]::EscapeData
 $metadata=$null
 for($i=0;$i -lt 30 -and -not $metadata;$i++){try{$metadata=Invoke-RestMethod -Uri $metadataUrl -TimeoutSec 5}catch{Start-Sleep 2}}
 if(-not $metadata -or $metadata.computerName -ne $serverComputer){throw 'Remote HTTP endpoint identity check failed.'}
+$completeUrl="http://$($httpHost):$httpPort/__complete?token=$([Uri]::EscapeDataString($token))"
+function Send-ServerCompletionSignal {
+ try { Invoke-WebRequest -Uri $completeUrl -Method Post -TimeoutSec 10 | Out-Null; "SERVER_COMPLETION_SIGNAL=SENT" | Add-Content -LiteralPath "$work\failure-notification.txt" }
+ catch { "SERVER_COMPLETION_SIGNAL=FAILED: $($_.Exception.Message)" | Add-Content -LiteralPath "$work\failure-notification.txt" }
+}
 $pinggyIp=(Resolve-DnsName -Name $server -Type A -ErrorAction Stop | Where-Object {$_.Type -eq 'A'} | Select-Object -First 1 -ExpandProperty IPAddress)
 if(-not $pinggyIp){throw "Could not resolve Pinggy endpoint A record for $server."}
 $hostsPath=Join-Path $env:WINDIR 'System32\drivers\etc\hosts'
@@ -44,7 +49,7 @@ $hostEntry=$pinggyIp + [char]9 + $serverComputer + " # WPF-E2E-$RunId-$Attempt"
 Add-Content -LiteralPath $hostsPath -Value $hostEntry -Encoding ascii
 ipconfig.exe /flushdns | Out-Null
 "SMB_CANONICAL_NAME=$serverComputer; PINGGY_EDGE_IP=$pinggyIp; TCP_PORT=$port"|Tee-Object "$work\hosts-alias-proof.txt"
-if(-not (Test-NetConnection -ComputerName $pinggyIp -Port $port -InformationLevel Quiet)){throw "Pinggy SMB TCP endpoint is unreachable: $($pinggyIp):$port"}
+if(-not (Test-NetConnection -ComputerName $pinggyIp -Port $port -InformationLevel Quiet)){Send-ServerCompletionSignal; throw "Pinggy SMB TCP endpoint is unreachable: $($pinggyIp):$port"}
 function Invoke-Smb2NegotiateProbe([string]$HostName,[int]$TcpPort) {
  $tcp=[System.Net.Sockets.TcpClient]::new()
  try {

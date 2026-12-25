@@ -123,7 +123,7 @@ try {
  Stop-Process -Id $http.Id -Force
  $http=Start-Process pwsh -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',$serve,'-SmbHost',$sshSmb.host,'-ShareName',$share,'-Port','8765','-LogPath',$httpLog,'-CompletionToken',$Token,'-CompletionPath',$completion) -PassThru -WindowStyle Hidden
  Start-Sleep 2; if($http.HasExited){throw 'XAML listener restart failed.'}
- $settings=@{smbHost=$sshSmb.host;smbPort=$sshSmb.port;httpHost=$sshHttp.host;httpPort=$sshHttp.port}|ConvertTo-Json -Compress
+ $settings=@([string]$sshSmb.host,[int]$sshSmb.port,[string]$sshHttp.host,[int]$sshHttp.port,[string]$env:COMPUTERNAME)|ConvertTo-Json -Compress
  $encoded=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($settings)).TrimEnd('=').Replace('+','-').Replace('/','_')
  $target="https://github.com/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID#cfg=$encoded"
  $headers=@{Authorization="Bearer $env:GITHUB_TOKEN";Accept='application/vnd.github+json';'X-GitHub-Api-Version'='2022-11-28'}

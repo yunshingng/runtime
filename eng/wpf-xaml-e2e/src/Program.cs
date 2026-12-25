@@ -271,7 +271,6 @@ internal static class Program
                 OriginY = 150
             };
             FixedPage.SetNavigateUri(linkGlyphs,new Uri(baseUri + test + ".xaml?run=" + runId,UriKind.Absolute));
-            AutomationProperties.SetName(linkGlyphs, test);
             page.Children.Add(linkGlyphs);
             var detail = new TextBlock {
                 Text=test switch { "allowed-control"=>"Positive control: ordinary external XAML should load.", "disallowed-control"=>"Negative control: custom sentinel type should be rejected.", "uri-control"=>"Negative control: ImageSource URI should be rejected.", "cursor"=>"CursorConverter: remote .cur URI", "font"=>"FontFamilyConverter: remote font URI", _=>"ContextColor: remote ICC/ICM URI" },

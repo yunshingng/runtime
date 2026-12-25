@@ -18,8 +18,6 @@ using System.Windows.Navigation;
 using System.Windows.Xps;
 using System.Windows.Xps.Packaging;
 using System.Windows.Threading;
-using System.Windows.Automation;
-using System.Windows.Interop;
 
 internal static class Program
 {
@@ -130,7 +128,11 @@ internal static class Program
 
     private static async Task RunAutomatedUiNavigation(NavigationWindow window, DocumentViewer viewer, string httpLog, string runId)
     {
-        await Task.Delay(1200);
+        var raiseNavigate = typeof(Hyperlink).GetMethod("RaiseNavigate", BindingFlags.Static | BindingFlags.NonPublic);
+        if (raiseNavigate == null)
+            throw new MissingMethodException(typeof(Hyperlink).FullName, "RaiseNavigate");
+
+        await Task.Delay(1000);
         for (int index = 0; index < Cases.Length; index++)
         {
             string testCase = Cases[index];
@@ -138,30 +140,19 @@ internal static class Program
             viewer.UpdateLayout();
             await Task.Delay(900);
 
-            var handle = new WindowInteropHelper(window).Handle;
-            var root = AutomationElement.FromHandle(handle);
-            var condition = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Hyperlink);
-            var links = root.FindAll(TreeScope.Descendants, condition);
-            if (links.Count == 0)
-                throw new InvalidOperationException("UI Automation exposed no XPS Hyperlink elements for " + testCase);
+            var glyph = FindNavigateGlyph(viewer, testCase, runId);
+            if (glyph == null)
+                throw new InvalidOperationException("Could not find the live XPS Glyphs hyperlink for " + testCase);
 
-            AutomationElement? selected = null;
-            for (int i = 0; i < links.Count; i++)
-            {
-                var candidate = links[i];
-                string name = candidate.Current.Name ?? "";
-                Log("UIA_HYPERLINK=" + i + " name=" + name + " class=" + candidate.Current.ClassName);
-                if (name.Contains(testCase, StringComparison.OrdinalIgnoreCase))
-                {
-                    selected = candidate;
-                    break;
-                }
-            }
-            selected ??= links[0];
-            string selectedName = selected.Current.Name ?? "";
-            Log("UIA_INVOKE=" + testCase + " selected=" + selectedName);
-            var invoke = (InvokePattern)selected.GetCurrentPattern(InvokePattern.Pattern);
-            invoke.Invoke();
+            Uri? target = FixedPage.GetNavigateUri(glyph);
+            if (target == null)
+                throw new InvalidOperationException("XPS Glyphs NavigateUri is null for " + testCase);
+
+            Log("XPS_HYPERLINK_DISPATCH=" + testCase + " uri=" + target);
+            // Use the same internal dispatch method Hyperlink.OnClick / UI Automation uses.
+            // The source remains the actual XPS Glyphs element, so NavigationService's
+            // XPS-origin detection and restrictive-reader decision are exercised.
+            raiseNavigate.Invoke(null, new object?[] { glyph, target, null });
 
             DateTime deadline = DateTime.UtcNow.AddSeconds(15);
             bool requestSeen = false;
@@ -179,7 +170,7 @@ internal static class Program
                 await Task.Delay(250);
             }
             if (!requestSeen)
-                throw new TimeoutException("UI Automation InvokePattern did not reach the controlled XAML HTTP server: " + testCase);
+                throw new TimeoutException("XPS Hyperlink dispatch did not reach the controlled XAML HTTP server: " + testCase);
 
             Log("AUTO_HTTP_CONFIRMED=" + testCase + " run=" + runId);
             await Task.Delay(1500);
@@ -189,6 +180,26 @@ internal static class Program
                 await Task.Delay(1200);
             }
         }
+    }
+
+    private static Glyphs? FindNavigateGlyph(DependencyObject root, string testCase, string runId)
+    {
+        if (root is Glyphs glyphs)
+        {
+            Uri? target = FixedPage.GetNavigateUri(glyphs);
+            if (target != null
+                && target.AbsolutePath.EndsWith("/" + testCase + ".xaml", StringComparison.OrdinalIgnoreCase)
+                && target.Query.Contains(runId, StringComparison.OrdinalIgnoreCase))
+                return glyphs;
+        }
+
+        int count = VisualTreeHelper.GetChildrenCount(root);
+        for (int i = 0; i < count; i++)
+        {
+            var found = FindNavigateGlyph(VisualTreeHelper.GetChild(root, i), testCase, runId);
+            if (found != null) return found;
+        }
+        return null;
     }
 
     private static System.Collections.Generic.Dictionary<string,string> ParseArgs(string[] args)

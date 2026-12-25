@@ -1,0 +1,115 @@
+name: DuckDuckGo Android WebView Bridge Integration
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - ddg-android-bridge-proof
+    paths:
+      - ".github/workflows/ddg-android-webview-integration.yml"
+      - "ddg-bridge-proof/android-webview/**"
+      - "ddg-bridge-proof/scripts/apply-android-webview-test.sh"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ddg-android-webview-integration-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  webview-native-integration:
+    name: Real Android WebView to Native callback
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout research harness
+        uses: actions/checkout@v4
+        with:
+          path: runtime-harness
+          sparse-checkout: |
+            ddg-bridge-proof/android-webview
+            ddg-bridge-proof/scripts/apply-android-webview-test.sh
+            ddg-bridge-proof/scripts/maven-central-mirror.init.gradle
+          sparse-checkout-cone-mode: false
+
+      - name: Checkout DuckDuckGo Android source
+        uses: actions/checkout@v4
+        with:
+          repository: duckduckgo/Android
+          ref: main
+          path: ddg-android
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Record source revisions
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "Harness commit: $GITHUB_SHA"
+            echo "DuckDuckGo Android commit: $(git -C ddg-android rev-parse HEAD)"
+            echo "Runner: $RUNNER_OS / $RUNNER_ARCH"
+          } | tee "$GITHUB_WORKSPACE/integration-source-revisions.txt"
+
+      - name: Install controlled integration test into Android checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash runtime-harness/ddg-bridge-proof/scripts/apply-android-webview-test.sh "$GITHUB_WORKSPACE/ddg-android"
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run real Android WebView integration tests on emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_2
+          disable-animations: true
+          emulator-options: "-no-window -gpu swiftshader_indirect -noaudio -no-boot-anim"
+          script: |
+            set -euo pipefail
+            cd "$GITHUB_WORKSPACE/ddg-android"
+            chmod +x ./gradlew
+            mkdir -p "$GITHUB_WORKSPACE/android-webview-evidence"
+            ./gradlew \
+              --init-script "$GITHUB_WORKSPACE/runtime-harness/ddg-bridge-proof/scripts/maven-central-mirror.init.gradle" \
+              --no-daemon \
+              -Dpts.enabled=false \
+              :subscriptions-impl:connectedDebugAndroidTest \
+              -Pandroid.testInstrumentationRunnerArguments.class=com.duckduckgo.subscriptions.impl.messaging.DuckDuckGoBridgeWebViewIntegrationTest \
+              --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/android-webview-evidence/gradle-integration.log"
+
+      - name: Upload Android WebView integration evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ddg-android-webview-native-bridge-evidence
+          path: |
+            android-webview-evidence/
+            ddg-android/subscriptions/subscriptions-impl/build/reports/androidTests/connected/
+            ddg-android/subscriptions/subscriptions-impl/build/outputs/androidTest-results/connected/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: State proof boundary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## Proof boundary"
+            echo "- The test uses an Android emulator and a real Android WebView."
+            echo "- WebViewClient intercepts the synthetic HTTPS page and serves test-owned HTML; no DuckDuckGo production endpoint is contacted."
+            echo "- The test exercises the real ContentScopeScriptsJsMessaging dispatcher, SubscriptionsContentScopeJsMessageHandler, RealSubscriptionsJSHelper, and RealJsMessageHelper."
+            echo "- The only credential is a fixed synthetic marker. No user account, cookie, or production token is used."
+            echo "- A passing result proves the Android-side origin authorization and JavaScript callback path under a controlled page; it does not prove a remote attacker can host content on a production DuckDuckGo subdomain."
+          } >> "$GITHUB_STEP_SUMMARY"

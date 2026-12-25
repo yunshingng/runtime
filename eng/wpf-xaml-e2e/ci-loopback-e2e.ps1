@@ -59,7 +59,7 @@ try {
  $calAcl=Get-Acl -LiteralPath $calibrationPath -Audit
  $calRule=[System.Security.AccessControl.FileSystemAuditRule]::new($world,[System.Security.AccessControl.FileSystemRights]::ReadData,[System.Security.AccessControl.AuditFlags]::Success)
  $null=$calAcl.AddAuditRule($calRule); Set-Acl -LiteralPath $calibrationPath -AclObject $calAcl
- $calibrationBytes=[IO.File]::ReadAllBytes("\\\\127.0.0.1\\$share\\audit-calibration.bin")
+ $calibrationBytes=[IO.File]::ReadAllBytes("\\127.0.0.1\$share\audit-calibration.bin")
  if($calibrationBytes.Length -eq 0){throw 'SMB calibration read returned an empty file.'}
  $calDeadline=(Get-Date).AddSeconds(8); $calEvent=$null
  do {

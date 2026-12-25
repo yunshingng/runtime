@@ -61,7 +61,7 @@ $lines.Add("NTLM_NETWORK_LOGONS=$($ntlm.Count); SUCCESS_4624=$($success.Count); 
 if($success.Count){$lines.Add('NTLM_AUTHENTICATION=SUCCESS (4624, LogonType 3); this is not proof of password/hash disclosure.')}
 elseif($failure.Count){$lines.Add('NTLM_AUTHENTICATION=ATTEMPT_ONLY (4625); success not observed.')}
 else{$lines.Add('NTLM_AUTHENTICATION=NOT_CONFIRMED.')}
-foreach($file in 'probe.cur','arial.ttf','profile.icm','uri-control.png','audit-calibration.bin'){
+foreach($file in 'probe.cur','arial.ttf','profile.icm','uri-control.png','audit-calibration.bin','audit-calibration-local.bin'){
  $shareEvents=@($selected|Where-Object {$_.Id -eq 5145 -and $_.Data.ShareName -match [regex]::Escape($ShareName) -and $_.Data.RelativeTargetName -match "(?i)^$([regex]::Escape($file))$"})
  $readGranted=@($shareEvents|Where-Object {$_.Message -match '(?im)ReadData\s*\(or ListDirectory\):\s*Granted' -or $_.Data.AccessReason -match '(?i)ReadData.*Granted'})
  $fileEvents=@($selected|Where-Object {$_.Id -eq 4663 -and $_.Data.ObjectName -match "(?i)\\\\$([regex]::Escape($file))$"})

@@ -79,9 +79,9 @@ jobs:
           $installer = Join-Path $env:RUNNER_TEMP 'dotnet-install.ps1'
           Invoke-WebRequest -Uri 'https://dot.net/v1/dotnet-install.ps1' -OutFile $installer
           & $installer -Runtime dotnet -Version 10.0.15 -InstallDir $dotnetRoot -NoPath
-          if ($LASTEXITCODE -ne 0) { throw "Installing .NET runtime 10.0.15 failed: $LASTEXITCODE" }
+          if (-not $?) { throw "Installing .NET runtime 10.0.15 failed." }
           & $installer -Runtime windowsdesktop -Version 10.0.15 -InstallDir $dotnetRoot -NoPath
-          if ($LASTEXITCODE -ne 0) { throw "Installing Windows Desktop runtime 10.0.15 failed: $LASTEXITCODE" }
+          if (-not $?) { throw "Installing Windows Desktop runtime 10.0.15 failed." }
           Add-Content -Path $env:GITHUB_ENV -Value "DOTNET_ROOT=$dotnetRoot"
           Add-Content -Path $env:GITHUB_PATH -Value $dotnetRoot
           & (Join-Path $dotnetRoot 'dotnet.exe') --list-runtimes

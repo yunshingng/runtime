@@ -1,0 +1,108 @@
+name: DuckDuckGo Android Native Bridge Validation
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - ddg-android-bridge-proof
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ddg-android-bridge-proof-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  source-and-unit-validation:
+    name: Source audit and Android unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout public research harness
+        uses: actions/checkout@v4
+
+      - name: Checkout DuckDuckGo Android
+        uses: actions/checkout@v4
+        with:
+          repository: duckduckgo/Android
+          ref: main
+          path: ddg-android
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Checkout Content Scope Scripts
+        uses: actions/checkout@v4
+        with:
+          repository: duckduckgo/content-scope-scripts
+          ref: main
+          path: ddg-content-scope-scripts
+          persist-credentials: false
+
+      - name: Checkout privacy configuration
+        uses: actions/checkout@v4
+        with:
+          repository: duckduckgo/privacy-configuration
+          ref: main
+          path: ddg-privacy-configuration
+          persist-credentials: false
+
+      - name: Record source revisions
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          {
+            echo "DuckDuckGo Android: $(git -C ddg-android rev-parse HEAD)"
+            echo "Content Scope Scripts: $(git -C ddg-content-scope-scripts rev-parse HEAD)"
+            echo "Privacy Configuration: $(git -C ddg-privacy-configuration rev-parse HEAD)"
+            echo "Runner: $RUNNER_OS / $RUNNER_ARCH"
+            echo "Workflow commit: $GITHUB_SHA"
+          } | tee evidence/source-revisions.txt
+
+      - name: Run source-chain audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 ddg-bridge-proof/scripts/prove.py             --android ddg-android             --css ddg-content-scope-scripts             --config ddg-privacy-configuration             --out evidence
+          cat evidence/source-audit.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run native dispatcher and subscriptions unit tests
+        working-directory: ddg-android
+        shell: bash
+        env:
+          GRADLE_OPTS: -Dorg.gradle.daemon=false -Dorg.gradle.parallel=true
+        run: |
+          set -o pipefail
+          chmod +x ./gradlew
+          ./gradlew --no-daemon --stacktrace             :content-scope-scripts:content-scope-scripts-impl:testDebugUnitTest             :subscriptions:subscriptions-impl:testDebugUnitTest             2>&1 | tee ../evidence/gradle-tests.log
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ddg-android-bridge-evidence
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Summarize evidence boundary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## Evidence boundary"
+            echo "- The source audit and repository unit tests are implementation evidence."
+            echo "- They do not prove an attacker controls a production DuckDuckGo subdomain."
+            echo "- This harness never reads, prints, persists, or transmits a real user's access token."
+            echo "- Do not classify this as FULLY_PROVEN without an independently demonstrated in-scope attacker-controlled origin."
+          } >> "$GITHUB_STEP_SUMMARY"

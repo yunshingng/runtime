@@ -38,6 +38,51 @@ $metadata=$null
 for($i=0;$i -lt 30 -and -not $metadata;$i++){try{$metadata=Invoke-RestMethod -Uri $metadataUrl -TimeoutSec 5}catch{Start-Sleep 2}}
 if(-not $metadata -or $metadata.computerName -ne $serverComputer){throw 'Remote HTTP endpoint identity check failed.'}
 if(-not (Test-NetConnection -ComputerName $server -Port $port -InformationLevel Quiet)){throw "Pinggy SMB TCP endpoint is unreachable: $($server):$port"}
+function Invoke-Smb2NegotiateProbe([string]$HostName,[int]$TcpPort) {
+ $tcp=[System.Net.Sockets.TcpClient]::new()
+ try {
+  $ar=$tcp.BeginConnect($HostName,$TcpPort,$null,$null)
+  if(-not $ar.AsyncWaitHandle.WaitOne(10000)){throw 'TCP connect timed out.'}
+  $tcp.EndConnect($ar)
+  $stream=$tcp.GetStream(); $stream.ReadTimeout=10000; $stream.WriteTimeout=10000
+  $ms=[System.IO.MemoryStream]::new(); $bw=[System.IO.BinaryWriter]::new($ms)
+  try {
+   $bw.Write([byte[]](0xFE,0x53,0x4D,0x42))
+   $bw.Write([UInt16]64); $bw.Write([UInt16]1); $bw.Write([UInt32]0)
+   $bw.Write([UInt16]0); $bw.Write([UInt16]1); $bw.Write([UInt32]0); $bw.Write([UInt32]0)
+   $bw.Write([UInt64]0); $bw.Write([UInt32]0xFEFF); $bw.Write([UInt32]0); $bw.Write([UInt64]0)
+   $bw.Write([byte[]]::new(16))
+   $bw.Write([UInt16]36); $bw.Write([UInt16]4); $bw.Write([UInt16]1); $bw.Write([UInt16]0)
+   $bw.Write([UInt32]0); $bw.Write([Guid]::NewGuid().ToByteArray()); $bw.Write([UInt32]0); $bw.Write([UInt16]0); $bw.Write([UInt16]0)
+   foreach($dialect in [UInt16[]]@(0x0202,0x0210,0x0300,0x0302)){$bw.Write($dialect)}
+   $bw.Flush()
+   $payload=$ms.ToArray()
+  } finally {$bw.Dispose();$ms.Dispose()}
+  $frame=[byte[]]::new(4+$payload.Length)
+  $frame[0]=0; $frame[1]=[byte](($payload.Length -shr 16) -band 255); $frame[2]=[byte](($payload.Length -shr 8) -band 255); $frame[3]=[byte]($payload.Length -band 255)
+  [Array]::Copy($payload,0,$frame,4,$payload.Length)
+  $stream.Write($frame,0,$frame.Length); $stream.Flush()
+  $prefix=[byte[]]::new(4); $got=0
+  while($got -lt 4){$n=$stream.Read($prefix,$got,4-$got);if($n -le 0){throw 'Peer closed before SMB2 response header.'};$got+=$n}
+  if($prefix[0] -ne 0){throw "Unexpected NetBIOS session type: $($prefix[0])."}
+  $length=([int]$prefix[1] -shl 16) -bor ([int]$prefix[2] -shl 8) -bor [int]$prefix[3]
+  if($length -lt 64 -or $length -gt 65536){throw "Invalid SMB2 response length: $length"}
+  $response=[byte[]]::new($length); $got=0
+  while($got -lt $length){$n=$stream.Read($response,$got,$length-$got);if($n -le 0){throw 'Peer closed during SMB2 response.'};$got+=$n}
+  if($response[0] -ne 0xFE -or $response[1] -ne 0x53 -or $response[2] -ne 0x4D -or $response[3] -ne 0x42){
+   throw "Peer returned a non-SMB2 payload: $([Convert]::ToHexString($response[0..([Math]::Min(15,$response.Length-1))]))"
+  }
+  $status=[BitConverter]::ToUInt32($response,8)
+  return "SMB2_NEGOTIATE_RESPONSE=YES; Status=0x$($status.ToString('X8')); Bytes=$length; Dialect=0x$(([BitConverter]::ToUInt16($response,68)).ToString('X4'))"
+ } finally {$tcp.Dispose()}
+}
+try {
+ $probe=Invoke-Smb2NegotiateProbe $server $port
+ $probe | Tee-Object "$work\smb2-negotiate-proof.txt"
+} catch {
+ "SMB2_NEGOTIATE_RESPONSE=NO; $($_.Exception.Message)" | Tee-Object "$work\smb2-negotiate-proof.txt"
+ throw
+}
 $remote="\\$server\$share"
 $mapped=$false
 try{

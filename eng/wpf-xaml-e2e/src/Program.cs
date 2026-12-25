@@ -181,7 +181,7 @@ internal static class Program
         foreach(var entry in pages) {
             using var stream=entry.Open();
             var xml=XDocument.Load(stream);
-            foreach(var el in xml.Descendants()) foreach(var attr in el.Attributes().Where(a=>a.Name.LocalName=="NavigateUri"))
+            foreach(var el in xml.Descendants()) foreach(var attr in el.Attributes().Where(a=>a.Name.LocalName=="NavigateUri" || a.Name.LocalName.EndsWith(".NavigateUri",StringComparison.Ordinal)))
                 found.Add(el.Name.LocalName+"|"+attr.Value);
         }
         foreach(var test in Cases) {

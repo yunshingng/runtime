@@ -42,6 +42,22 @@ jobs:
           Get-ComputerInfo | Select-Object WindowsProductName, WindowsVersion, OsBuildNumber
           dotnet --info
 
+      - name: Parse PowerShell lab scripts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $files = Get-ChildItem eng/wpf-xaml-e2e -Filter '*.ps1' -Recurse
+          foreach ($file in $files) {
+            $tokens = $null
+            $parseErrors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$parseErrors) | Out-Null
+            if ($parseErrors.Count -gt 0) {
+              $parseErrors | ForEach-Object { Write-Error "$($file.FullName): $_" }
+              throw "PowerShell syntax errors in $($file.Name)"
+            }
+          }
+          Write-Host "Parsed $($files.Count) PowerShell scripts successfully."
+
       - name: Build WPF harness
         shell: pwsh
         run: |

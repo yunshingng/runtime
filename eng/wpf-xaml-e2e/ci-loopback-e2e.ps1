@@ -308,13 +308,194 @@ public static class WpfXpsNetOnlyLauncher {
   foreach($asset in 'probe.cur','arial.ttf','profile.icm'){
    $route=$assetRoute[$asset]; $routeStart=$routeTimes[$route]
    $routeEnd=if($nextRoute[$route]){$routeTimes[$nextRoute[$route]]}else{[DateTimeOffset]::MaxValue}
-   $mupPattern='(?i)^\\Device\\Mup\\127\\.0\\.0\\.1\\WpfAuditCI\\' + [regex]::Escape($asset) + '$'
+   $mupPrefix='\Device\Mup\127.0.0.1\WpfAuditCI\'
    $matching=@($readOps|Where-Object {
-    $name=$fileNames[$_.FileKey]; $status=$operationEnds[$_.Irp]; [uint32]$statusValue=1
-    if($status -match '^0x([0-9a-fA-F]+)$'){[void][uint32]::TryParse($Matches[1],[Globalization.NumberStyles]::HexNumber,[Globalization.CultureInfo]::InvariantCulture,[ref]$statusValue)}
-    elseif($status -match '^\\d+$'){$statusValue=[uint32]$status}
+    $name=[string]$fileNames[$_.FileKey]; $status=$operationEnds[$_.Irp]; [uint32]$statusValue=1
+    if($status -match '^0x([0-9a-fA-F]+)
+   $timedReadCounts[$asset]=$matching.Count
+   foreach($op in $matching){"ETW_CORRELATED_ROUTE=$route; FILE=$asset; TIME=$($op.Time); PID=$($op.ProcessId); PATH=$($fileNames[$op.FileKey]); REQUESTED_BYTES=$($op.IOSize); NTSTATUS=0x0"}
+   if($matching.Count -lt 1){
+    $mupDiagnostics=@($readOps|Where-Object {
+     $name=[string]$fileNames[$_.FileKey]
+     ([string]$_.ProcessId -eq [string]$wpfClientPid) -and
+      ($name.IndexOf($asset,[StringComparison]::OrdinalIgnoreCase) -ge 0)
+    }|ForEach-Object {"PID=$($_.ProcessId); TIME=$($_.Time); NAME=$($fileNames[$_.FileKey]); IRP=$($_.Irp); STATUS=$($operationEnds[$_.Irp])"})
+    $mupDiagnostics | Add-Content -LiteralPath (Join-Path $work 'kernel-file-read-evidence.txt')
+    throw "No successful MUP/SMB Read by WPF PID $wpfClientPid for $asset during route $route. Candidates=$($mupDiagnostics.Count)"
+   }
+  }
+ $successfulByAsset=@{}
+ foreach($asset in 'probe.cur','arial.ttf','profile.icm','uri-control.png'){
+  $line=$etwSummary | Where-Object {$_ -match "ETW_FILE=$([regex]::Escape($asset));"}
+  $count=0
+  if($line -match 'SUCCESSFUL_READS=(\d+)'){$count=[int]$Matches[1]}
+  $successfulByAsset[$asset]=$count
+ }
+ if(($successfulByAsset['probe.cur'] -lt 1) -or ($successfulByAsset['arial.ttf'] -lt 1) -or ($successfulByAsset['profile.icm'] -lt 1)){
+  throw 'Kernel-File ETW did not observe successful reads for all three suspected TypeConverter resources.'
+ }
+ if($successfulByAsset['uri-control.png'] -gt 0){throw 'Kernel-File ETW unexpectedly observed an ImageSource negative-control file read.'}
+
+  & (Join-Path $PSScriptRoot 'collect-smb-evidence.ps1') -ClientIp 127.0.0.1 -ShareName $share -TestUser $testUser -Since $wpfStart -OutputPath $evidence | Out-Null
+ $httpText=Get-Content -LiteralPath $httpLog -Raw
+ foreach($case in 'allowed-control','disallowed-control','uri-control','cursor','font','color'){
+  if($httpText -notmatch "case=$case run="){throw "Missing HTTP request for XPS route $case"}
+ }
+ $evidenceText=Get-Content -LiteralPath $evidence -Raw
+ $readCounts=@{}
+ foreach($asset in 'probe.cur','arial.ttf','profile.icm'){
+  $line=($evidenceText -split "\r?\n" | Where-Object {$_ -match "FILE=$([regex]::Escape($asset));"})
+  $count=0
+  if($line -match 'READ_GRANTED=(\d+)'){$count=[int]$Matches[1]}
+  $readCounts[$asset]=$count
+ }
+ $uriLine=($evidenceText -split "\r?\n" | Where-Object {$_ -match 'FILE=uri-control\.png;'})
+ $uriRead=0
+ if($uriLine -match 'READ_GRANTED=(\d+)'){$uriRead=[int]$Matches[1]}
+ "CI_LOOPBACK_HTTP_ROUTES=PASS (6/6)"
+ "CI_LOOPBACK_TARGET_READDATA_GRANTS=$($readCounts | ConvertTo-Json -Compress)"
+ "CI_LOOPBACK_URI_CONTROL_READS=$uriRead"
+ "CLIENT_REPORT=$clientReport"
+ "HTTP_LOG=$httpLog"
+ "SMB_EVIDENCE=$evidence"
+ if(-not $calibrationPassed){Write-Warning '4663 file-system audit calibration unavailable on this hosted runner; do not interpret 5145 as proof that file bytes were read.'}
+ if(($readCounts.Values | Where-Object {$_ -gt 0}).Count -ne 3){throw 'Not all three suspected TypeConverter resources had 5145 ReadData-granted access checks.'}
+ if($uriRead -gt 0){throw 'ImageSource URI negative control unexpectedly received a ReadData-granted access check.'}
+ $ntlmLine=($evidenceText -split "\r?\n" | Where-Object {$_ -match '^NTLM_SUCCESS_TARGET_LOGON_IDS='} | Select-Object -First 1)
+ if($evidenceText -notmatch 'NTLM_AUTHENTICATION=SUCCESS_NTLM_V2'){throw 'No NTLMv2 LogonType 3 success was observed after WPF launch.'}
+ if(-not $ntlmLine -or $ntlmLine -notmatch 'NTLM_ASSET_5145_SAME_LOGON_ID_EVENTS=([1-9][0-9]*)'){throw 'No target asset Event 5145 shared the successful NTLM logon ID.'}
+ foreach($asset in 'probe.cur','arial.ttf','profile.icm'){
+  if($ntlmLine -notmatch ('NTLM_ASSET_FILES_SAME_LOGON_ID=.*' + [regex]::Escape($asset))){throw "No Event 5145 for $asset shared the successful NTLM logon ID."}
+ }
+ Write-Host 'CI_LOOPBACK_NTLM=SUCCESS_AFTER_WPF_LAUNCH; NTLMV2; 4624_TARGET_LOGON_ID_MATCHED_TO_5145_ASSET_REQUESTS'
+ Write-Host "CI_LOOPBACK_E2E=PASS; WPF_PID=$wpfClientPid; XPS_ROUTES=6/6; MUP_READS=$($timedReadCounts | ConvertTo-Json -Compress); NTLM_LOGON_ID_CORRELATED=TRUE"
+} catch {
+  $diagnosticPath=Join-Path $work 'security-auth-failure-diagnostics.txt'
+  $diagnostics=[System.Collections.Generic.List[string]]::new()
+  $diagnostics.Add("FAILURE=$($_.Exception.ToString())")
+  $diagnostics.Add("WPF_START=$($wpfStart.ToUniversalTime().ToString('o'))")
+  $diagnostics.Add("TEST_ACCOUNT=$account")
+  $events=@(Get-WinEvent -FilterHashtable @{LogName='Security';Id=@(4624,4625,5145,4663);StartTime=$start} -ErrorAction SilentlyContinue)
+  foreach($event in ($events|Sort-Object TimeCreated)){
+   $xml=[xml]$event.ToXml()
+   $d=@{}
+   foreach($node in $xml.Event.EventData.Data){$d[[string]$node.Name]=[string]$node.InnerText}
+   if($event.Id -in 4624,4625){
+    if($d.TargetUserName -eq $testUser){
+     $diagnostics.Add("EVENT=$($event.Id); TIME=$($event.TimeCreated.ToUniversalTime().ToString('o')); USER=$($d.TargetDomainName)\$($d.TargetUserName); LOGON_TYPE=$($d.LogonType); PROCESS=$($d.LogonProcessName); PACKAGE=$($d.AuthenticationPackageName); LM_PACKAGE=$($d.LmPackageName); STATUS=$($d.Status); SUBSTATUS=$($d.SubStatus); TARGET_LOGON_ID=$($d.TargetLogonId); IP=$($d.IpAddress)")
+    }
+   } elseif($event.Id -eq 5145){
+    if($d.SubjectUserName -eq $testUser){
+     $diagnostics.Add("EVENT=5145; TIME=$($event.TimeCreated.ToUniversalTime().ToString('o')); USER=$($d.SubjectDomainName)\$($d.SubjectUserName); SUBJECT_LOGON_ID=$($d.SubjectLogonId); IP=$($d.IpAddress); RELATIVE_TARGET=$($d.RelativeTargetName); ACCESS_MASK=$($d.AccessMask)")
+    }
+   } elseif($event.Id -eq 4663){
+    if($d.SubjectUserName -eq $testUser){
+     $diagnostics.Add("EVENT=4663; TIME=$($event.TimeCreated.ToUniversalTime().ToString('o')); USER=$($d.SubjectDomainName)\$($d.SubjectUserName); SUBJECT_LOGON_ID=$($d.SubjectLogonId); OBJECT=$($d.ObjectName); ACCESS_MASK=$($d.AccessMask)")
+    }
+   }
+  }
+  $diagnostics | Set-Content -LiteralPath $diagnosticPath -Encoding UTF8
+  Get-Content -LiteralPath $diagnosticPath
+  throw
+} finally {
+ if($traceStarted){& logman.exe stop $traceSession -ets | Out-Null; $traceStarted=$false}
+ if($server -and -not $server.HasExited){Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue}
+ if($mappingCreated){Remove-SmbMapping -RemotePath ("\\127.0.0.1\" + $share) -Force -UpdateProfile:$false -ErrorAction SilentlyContinue}
+ if($shareCreated){Remove-SmbShare -Name $share -Force -ErrorAction SilentlyContinue}
+ if($userCreated){Remove-LocalUser -Name $testUser -ErrorAction SilentlyContinue}
+ if($auditChanged -and (Test-Path $backup)){& auditpol.exe /restore /file:$backup | Out-Null}
+ if(Test-Path $root){Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue}
+}){[void][uint32]::TryParse($Matches[1],[Globalization.NumberStyles]::HexNumber,[Globalization.CultureInfo]::InvariantCulture,[ref]$statusValue)}
+    elseif($status -match '^\d+
+   $timedReadCounts[$asset]=$matching.Count
+   foreach($op in $matching){"ETW_CORRELATED_ROUTE=$route; FILE=$asset; TIME=$($op.Time); PID=$($op.ProcessId); PATH=$($fileNames[$op.FileKey]); REQUESTED_BYTES=$($op.IOSize); NTSTATUS=0x0"}
+   if($matching.Count -lt 1){throw "No successful MUP/SMB Read by WPF PID $wpfClientPid for $asset during route $route."}
+  }
+ $successfulByAsset=@{}
+ foreach($asset in 'probe.cur','arial.ttf','profile.icm','uri-control.png'){
+  $line=$etwSummary | Where-Object {$_ -match "ETW_FILE=$([regex]::Escape($asset));"}
+  $count=0
+  if($line -match 'SUCCESSFUL_READS=(\d+)'){$count=[int]$Matches[1]}
+  $successfulByAsset[$asset]=$count
+ }
+ if(($successfulByAsset['probe.cur'] -lt 1) -or ($successfulByAsset['arial.ttf'] -lt 1) -or ($successfulByAsset['profile.icm'] -lt 1)){
+  throw 'Kernel-File ETW did not observe successful reads for all three suspected TypeConverter resources.'
+ }
+ if($successfulByAsset['uri-control.png'] -gt 0){throw 'Kernel-File ETW unexpectedly observed an ImageSource negative-control file read.'}
+
+  & (Join-Path $PSScriptRoot 'collect-smb-evidence.ps1') -ClientIp 127.0.0.1 -ShareName $share -TestUser $testUser -Since $wpfStart -OutputPath $evidence | Out-Null
+ $httpText=Get-Content -LiteralPath $httpLog -Raw
+ foreach($case in 'allowed-control','disallowed-control','uri-control','cursor','font','color'){
+  if($httpText -notmatch "case=$case run="){throw "Missing HTTP request for XPS route $case"}
+ }
+ $evidenceText=Get-Content -LiteralPath $evidence -Raw
+ $readCounts=@{}
+ foreach($asset in 'probe.cur','arial.ttf','profile.icm'){
+  $line=($evidenceText -split "\r?\n" | Where-Object {$_ -match "FILE=$([regex]::Escape($asset));"})
+  $count=0
+  if($line -match 'READ_GRANTED=(\d+)'){$count=[int]$Matches[1]}
+  $readCounts[$asset]=$count
+ }
+ $uriLine=($evidenceText -split "\r?\n" | Where-Object {$_ -match 'FILE=uri-control\.png;'})
+ $uriRead=0
+ if($uriLine -match 'READ_GRANTED=(\d+)'){$uriRead=[int]$Matches[1]}
+ "CI_LOOPBACK_HTTP_ROUTES=PASS (6/6)"
+ "CI_LOOPBACK_TARGET_READDATA_GRANTS=$($readCounts | ConvertTo-Json -Compress)"
+ "CI_LOOPBACK_URI_CONTROL_READS=$uriRead"
+ "CLIENT_REPORT=$clientReport"
+ "HTTP_LOG=$httpLog"
+ "SMB_EVIDENCE=$evidence"
+ if(-not $calibrationPassed){Write-Warning '4663 file-system audit calibration unavailable on this hosted runner; do not interpret 5145 as proof that file bytes were read.'}
+ if(($readCounts.Values | Where-Object {$_ -gt 0}).Count -ne 3){throw 'Not all three suspected TypeConverter resources had 5145 ReadData-granted access checks.'}
+ if($uriRead -gt 0){throw 'ImageSource URI negative control unexpectedly received a ReadData-granted access check.'}
+ $ntlmLine=($evidenceText -split "\r?\n" | Where-Object {$_ -match '^NTLM_SUCCESS_TARGET_LOGON_IDS='} | Select-Object -First 1)
+ if($evidenceText -notmatch 'NTLM_AUTHENTICATION=SUCCESS_NTLM_V2'){throw 'No NTLMv2 LogonType 3 success was observed after WPF launch.'}
+ if(-not $ntlmLine -or $ntlmLine -notmatch 'NTLM_ASSET_5145_SAME_LOGON_ID_EVENTS=([1-9][0-9]*)'){throw 'No target asset Event 5145 shared the successful NTLM logon ID.'}
+ foreach($asset in 'probe.cur','arial.ttf','profile.icm'){
+  if($ntlmLine -notmatch ('NTLM_ASSET_FILES_SAME_LOGON_ID=.*' + [regex]::Escape($asset))){throw "No Event 5145 for $asset shared the successful NTLM logon ID."}
+ }
+ Write-Host 'CI_LOOPBACK_NTLM=SUCCESS_AFTER_WPF_LAUNCH; NTLMV2; 4624_TARGET_LOGON_ID_MATCHED_TO_5145_ASSET_REQUESTS'
+ Write-Host "CI_LOOPBACK_E2E=PASS; WPF_PID=$wpfClientPid; XPS_ROUTES=6/6; MUP_READS=$($timedReadCounts | ConvertTo-Json -Compress); NTLM_LOGON_ID_CORRELATED=TRUE"
+} catch {
+  $diagnosticPath=Join-Path $work 'security-auth-failure-diagnostics.txt'
+  $diagnostics=[System.Collections.Generic.List[string]]::new()
+  $diagnostics.Add("FAILURE=$($_.Exception.ToString())")
+  $diagnostics.Add("WPF_START=$($wpfStart.ToUniversalTime().ToString('o'))")
+  $diagnostics.Add("TEST_ACCOUNT=$account")
+  $events=@(Get-WinEvent -FilterHashtable @{LogName='Security';Id=@(4624,4625,5145,4663);StartTime=$start} -ErrorAction SilentlyContinue)
+  foreach($event in ($events|Sort-Object TimeCreated)){
+   $xml=[xml]$event.ToXml()
+   $d=@{}
+   foreach($node in $xml.Event.EventData.Data){$d[[string]$node.Name]=[string]$node.InnerText}
+   if($event.Id -in 4624,4625){
+    if($d.TargetUserName -eq $testUser){
+     $diagnostics.Add("EVENT=$($event.Id); TIME=$($event.TimeCreated.ToUniversalTime().ToString('o')); USER=$($d.TargetDomainName)\$($d.TargetUserName); LOGON_TYPE=$($d.LogonType); PROCESS=$($d.LogonProcessName); PACKAGE=$($d.AuthenticationPackageName); LM_PACKAGE=$($d.LmPackageName); STATUS=$($d.Status); SUBSTATUS=$($d.SubStatus); TARGET_LOGON_ID=$($d.TargetLogonId); IP=$($d.IpAddress)")
+    }
+   } elseif($event.Id -eq 5145){
+    if($d.SubjectUserName -eq $testUser){
+     $diagnostics.Add("EVENT=5145; TIME=$($event.TimeCreated.ToUniversalTime().ToString('o')); USER=$($d.SubjectDomainName)\$($d.SubjectUserName); SUBJECT_LOGON_ID=$($d.SubjectLogonId); IP=$($d.IpAddress); RELATIVE_TARGET=$($d.RelativeTargetName); ACCESS_MASK=$($d.AccessMask)")
+    }
+   } elseif($event.Id -eq 4663){
+    if($d.SubjectUserName -eq $testUser){
+     $diagnostics.Add("EVENT=4663; TIME=$($event.TimeCreated.ToUniversalTime().ToString('o')); USER=$($d.SubjectDomainName)\$($d.SubjectUserName); SUBJECT_LOGON_ID=$($d.SubjectLogonId); OBJECT=$($d.ObjectName); ACCESS_MASK=$($d.AccessMask)")
+    }
+   }
+  }
+  $diagnostics | Set-Content -LiteralPath $diagnosticPath -Encoding UTF8
+  Get-Content -LiteralPath $diagnosticPath
+  throw
+} finally {
+ if($traceStarted){& logman.exe stop $traceSession -ets | Out-Null; $traceStarted=$false}
+ if($server -and -not $server.HasExited){Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue}
+ if($mappingCreated){Remove-SmbMapping -RemotePath ("\\127.0.0.1\" + $share) -Force -UpdateProfile:$false -ErrorAction SilentlyContinue}
+ if($shareCreated){Remove-SmbShare -Name $share -Force -ErrorAction SilentlyContinue}
+ if($userCreated){Remove-LocalUser -Name $testUser -ErrorAction SilentlyContinue}
+ if($auditChanged -and (Test-Path $backup)){& auditpol.exe /restore /file:$backup | Out-Null}
+ if(Test-Path $root){Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue}
+}){$statusValue=[uint32]$status}
     $readTime=[DateTimeOffset]::Parse($_.Time)
-    ($name -match $mupPattern) -and ([string]$_.ProcessId -eq [string]$wpfClientPid) -and
+    $isMup=$name.StartsWith($mupPrefix,[StringComparison]::OrdinalIgnoreCase) -and $name.EndsWith($asset,[StringComparison]::OrdinalIgnoreCase)
+    $isMup -and ([string]$_.ProcessId -eq [string]$wpfClientPid) -and
      ($statusValue -eq 0) -and ($readTime -ge $routeStart) -and ($readTime -lt $routeEnd)
    })
    $timedReadCounts[$asset]=$matching.Count

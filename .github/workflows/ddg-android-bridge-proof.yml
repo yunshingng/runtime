@@ -21,6 +21,9 @@ jobs:
     steps:
       - name: Checkout public research harness
         uses: actions/checkout@v4
+        with:
+          sparse-checkout: ddg-bridge-proof
+          sparse-checkout-cone-mode: true
 
       - name: Checkout DuckDuckGo Android
         uses: actions/checkout@v4

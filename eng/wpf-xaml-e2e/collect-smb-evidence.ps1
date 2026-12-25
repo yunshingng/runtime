@@ -22,7 +22,7 @@ foreach($e in $all){
  $user=if($d.TargetUserName){$d.TargetUserName}else{$d.SubjectUserName}
  $matchesIp=($ip -eq $ClientIp -or $ip -eq "::ffff:$ClientIp")
  $matchesUser=($user -eq $TestUser)
- $matchesFile=($e.Id -eq 4663 -and $d.ObjectName -match '(?i)\\(probe\.cur|arial\.ttf|profile\.icm|uri-control\.png|audit-calibration\.bin)$')
+ $matchesFile=($e.Id -eq 4663 -and $d.ObjectName -match '(?i)\\(probe\.cur|arial\.ttf|profile\.icm|uri-control\.png|audit-calibration\.bin|audit-calibration-local\.bin)$')
  if(($matchesIp -and ($e.Id -notin 4624,4625 -or $matchesUser)) -or $matchesFile){
   $selected += [pscustomobject]@{
    Id=$e.Id

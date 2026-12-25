@@ -32,12 +32,19 @@ $passwordSeed="$env:GITHUB_REPOSITORY|$RunId|$Attempt|wpf-xaml-remote-e2e-passwo
 $passwordHash=[Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($passwordSeed))
 $password='Wpf!'+[Convert]::ToHexString($passwordHash).Substring(0,24)+'aA1!'
 $share='WpfRemoteCI'; $user='WpfXamlCI'
-"PINGGY_ENDPOINTS=SMB:$($server):$port HTTP:$($httpHost):$httpPort; SERVER=$serverComputer"|Tee-Object "$work\endpoint-proof.txt"
+"PINGGY_ENDPOINTS=SMB:$($server):$port HTTP:$($httpHost):$httpPort; SMB_ALIAS=$serverComputer"|Tee-Object "$work\endpoint-proof.txt"
 $metadataUrl="http://$($httpHost):$httpPort/__metadata?token=$([Uri]::EscapeDataString($token))"
 $metadata=$null
 for($i=0;$i -lt 30 -and -not $metadata;$i++){try{$metadata=Invoke-RestMethod -Uri $metadataUrl -TimeoutSec 5}catch{Start-Sleep 2}}
 if(-not $metadata -or $metadata.computerName -ne $serverComputer){throw 'Remote HTTP endpoint identity check failed.'}
-if(-not (Test-NetConnection -ComputerName $server -Port $port -InformationLevel Quiet)){throw "Pinggy SMB TCP endpoint is unreachable: $($server):$port"}
+$pinggyIp=(Resolve-DnsName -Name $server -Type A -ErrorAction Stop | Where-Object {$_.Type -eq 'A'} | Select-Object -First 1 -ExpandProperty IPAddress)
+if(-not $pinggyIp){throw "Could not resolve Pinggy endpoint A record for $server."}
+$hostsPath=Join-Path $env:WINDIR 'System32\drivers\etc\hosts'
+$hostEntry=$pinggyIp + [char]9 + $serverComputer + " # WPF-E2E-$RunId-$Attempt"
+Add-Content -LiteralPath $hostsPath -Value $hostEntry -Encoding ascii
+ipconfig.exe /flushdns | Out-Null
+"SMB_SERVER_ALIAS=$serverComputer; PINGGY_EDGE_IP=$pinggyIp; TCP_PORT=$port"|Tee-Object "$work\hosts-alias-proof.txt"
+if(-not (Test-NetConnection -ComputerName $serverComputer -Port $port -InformationLevel Quiet)){throw "Pinggy SMB TCP endpoint is unreachable via server alias $($serverComputer):$port"}
 function Invoke-Smb2NegotiateProbe([string]$HostName,[int]$TcpPort) {
  $tcp=[System.Net.Sockets.TcpClient]::new()
  try {
@@ -77,13 +84,13 @@ function Invoke-Smb2NegotiateProbe([string]$HostName,[int]$TcpPort) {
  } finally {$tcp.Dispose()}
 }
 try {
- $probe=Invoke-Smb2NegotiateProbe $server $port
+ $probe=Invoke-Smb2NegotiateProbe $serverComputer $port
  $probe | Tee-Object "$work\smb2-negotiate-proof.txt"
 } catch {
  "SMB2_NEGOTIATE_RESPONSE=NO; $($_.Exception.Message)" | Tee-Object "$work\smb2-negotiate-proof.txt"
  throw
 }
-$remote="\\$server\$share"
+$remote="\\$serverComputer\$share"
 $mapped=$false
 try{
  try {
@@ -93,7 +100,7 @@ try{
   $diag=[System.Collections.Generic.List[string]]::new()
   $diag.Add("SMB_MAP_ERROR=$($_.Exception.Message)")
   $diag.Add("ENDPOINT=$($server):$port; UNC=$remote; ServerComputer=$serverComputer; User=$user")
-  $diag.Add("TCP_TEST=$((Test-NetConnection -ComputerName $server -Port $port -InformationLevel Quiet))")
+  $diag.Add("TCP_TEST=$((Test-NetConnection -ComputerName $serverComputer -Port $port -InformationLevel Quiet))")
   $diag.Add('--- SMB CLIENT CONFIGURATION ---')
   $diag.Add((Get-SmbClientConfiguration | Format-List * | Out-String))
   $diag.Add('--- SMB CONNECTIONS ---')
@@ -112,11 +119,18 @@ try{
  if(-not (Test-Path $assembly)){throw "WPF harness missing: $assembly"}
  $baseUrl="http://$($httpHost):$httpPort/"; $ackUrl="http://$($httpHost):$httpPort/__status"
  $report=Join-Path $work 'wpf-client-report.txt'; $ack=Join-Path $work 'remote-http-ack-client.txt'
- & dotnet $assembly --smb-host $server --share $share --test-user $env:USERNAME --xaml-base-url $baseUrl --work-dir $work --report $report --http-log $ack --http-ack-url $ackUrl --http-ack-token $token --auto-ui --ci-allow-elevated
+ & dotnet $assembly --smb-host $serverComputer --share $share --test-user $env:USERNAME --xaml-base-url $baseUrl --work-dir $work --report $report --http-log $ack --http-ack-url $ackUrl --http-ack-token $token --auto-ui --ci-allow-elevated
  if($LASTEXITCODE -ne 0){throw "WPF E2E harness exit code $LASTEXITCODE"}
  $text=Get-Content $report -Raw
  if($text -notmatch 'AUTO_UI_RESULT=ALL_SIX_XPS_LINKS_REACHED_HTTP_SERVER'){throw 'The harness did not verify all six XPS routes.'}
  $complete="http://$($httpHost):$httpPort/__complete?token=$([Uri]::EscapeDataString($token))"
  $null=Invoke-WebRequest -Uri $complete -Method Post -TimeoutSec 10
  'REMOTE_WPF_CLIENT=PASS'; Get-Content $report
-}finally{if($mapped){Remove-SmbMapping -LocalPath 'Z:' -Force -UpdateProfile -ErrorAction SilentlyContinue}}
+}finally{
+ if($mapped){Remove-SmbMapping -LocalPath 'Z:' -Force -UpdateProfile -ErrorAction SilentlyContinue}
+ if($hostEntry){
+  $remaining=Get-Content -LiteralPath $hostsPath | Where-Object {$_ -ne $hostEntry}
+  $remaining | Set-Content -LiteralPath $hostsPath -Encoding ascii
+  ipconfig.exe /flushdns | Out-Null
+ }
+}

@@ -3,6 +3,7 @@ using System.IO;
 using System.IO.Compression;
 using System.IO.Packaging;
 using System.Linq;
+using System.Net.Http;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
@@ -100,7 +101,7 @@ internal static class Program
                 {
                     try
                     {
-                        await RunAutomatedUiNavigation(window, viewer, httpLog, runId);
+                        await RunAutomatedUiNavigation(window, viewer, httpLog, runId, options.GetValueOrDefault("--http-ack-url", ""), options.GetValueOrDefault("--http-ack-token", ""));
                         Log("AUTO_UI_RESULT=ALL_SIX_XPS_LINKS_REACHED_HTTP_SERVER");
                     }
                     catch (Exception autoException)
@@ -128,7 +129,7 @@ internal static class Program
         }
     }
 
-    private static async Task RunAutomatedUiNavigation(NavigationWindow window, DocumentViewer viewer, string httpLog, string runId)
+    private static async Task RunAutomatedUiNavigation(NavigationWindow window, DocumentViewer viewer, string httpLog, string runId, string httpAckUrl, string httpAckToken)
     {
         var raiseNavigate = typeof(Hyperlink).GetMethod("RaiseNavigate", BindingFlags.Static | BindingFlags.NonPublic);
         if (raiseNavigate == null)
@@ -160,7 +161,25 @@ internal static class Program
             bool requestSeen = false;
             while (DateTime.UtcNow < deadline)
             {
-                if (File.Exists(httpLog))
+                if (!string.IsNullOrWhiteSpace(httpAckUrl))
+                {
+                    try
+                    {
+                        using var ackClient = new HttpClient { Timeout = TimeSpan.FromSeconds(3) };
+                        string ackUri = httpAckUrl + "?case=" + Uri.EscapeDataString(testCase)
+                            + "&run=" + Uri.EscapeDataString(runId)
+                            + "&token=" + Uri.EscapeDataString(httpAckToken);
+                        string ack = await ackClient.GetStringAsync(ackUri);
+                        if (ack.Contains("\"seen\":true", StringComparison.OrdinalIgnoreCase))
+                        {
+                            requestSeen = true;
+                            break;
+                        }
+                    }
+                    catch (HttpRequestException) { }
+                    catch (TaskCanceledException) { }
+                }
+                else if (File.Exists(httpLog))
                 {
                     string logText = File.ReadAllText(httpLog);
                     if (logText.Contains("case=" + testCase + " run=" + runId, StringComparison.OrdinalIgnoreCase))

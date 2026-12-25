@@ -7,6 +7,7 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text;
+using System.Threading.Tasks;
 using System.Xml.Linq;
 using System.Windows;
 using System.Windows.Controls;
@@ -16,6 +17,7 @@ using System.Windows.Media;
 using System.Windows.Navigation;
 using System.Windows.Xps;
 using System.Windows.Xps.Packaging;
+using System.Windows.Threading;
 
 internal static class Program
 {
@@ -55,7 +57,13 @@ internal static class Program
             string smbHost = Required(options, "--smb-host");
             string share = options.GetValueOrDefault("--share", "WpfAudit");
             string expectedUser = options.GetValueOrDefault("--test-user", "WpfAuditTest");
-            VerifyTestIdentity(expectedUser);
+            bool ciAllowElevated = options.ContainsKey("--ci-allow-elevated");
+            bool autoUi = options.ContainsKey("--auto-ui");
+            string httpLog = options.GetValueOrDefault("--http-log", Path.Combine(work, "xaml-http-requests.txt"));
+            if (ciAllowElevated)
+                Log("CI_ELEVATED_IDENTITY_ALLOWED=" + WindowsIdentity.GetCurrent().Name);
+            else
+                VerifyTestIdentity(expectedUser);
             VerifySentinelUnrestrictedControl();
             Log("SMB_TARGET=" + smbHost + "/" + share);
             Log("EXTERNAL_XAML_BASE=" + baseUri);
@@ -83,10 +91,33 @@ internal static class Program
             };
             window.NavigationFailed += (_, e) => { Log("NAVIGATION_FAILED=" + e.Uri + " EXCEPTION=" + e.Exception); e.Handled = true; };
             window.Closed += (_, _) => { Log("WINDOW_CLOSED"); xps.Close(); };
+            bool autoFailed = false;
+            if (autoUi)
+            {
+                window.Loaded += async (_, _) =>
+                {
+                    try
+                    {
+                        await RunAutomatedUiNavigation(window, viewer, httpLog, runId);
+                        Log("AUTO_UI_RESULT=ALL_SIX_XPS_LINKS_REACHED_HTTP_SERVER");
+                    }
+                    catch (Exception autoException)
+                    {
+                        autoFailed = true;
+                        Log("AUTO_UI_FATAL=" + autoException);
+                    }
+                    finally
+                    {
+                        window.Close();
+                    }
+                };
+            }
             window.Navigate(new Page { Content = dock, Title = "WPF XPS E2E validation" });
             app.Run(window);
-            Log("RESULT=INTERACTIVE_RUN_FINISHED; correlate this log with HTTP and SMB server evidence.");
-            return 0;
+            Log(autoUi
+                ? "RESULT=AUTO_UI_FINISHED; correlate HTTP and SMB evidence."
+                : "RESULT=INTERACTIVE_RUN_FINISHED; correlate this log with HTTP and SMB server evidence.");
+            return autoFailed ? 1 : 0;
         }
         catch (Exception ex)
         {
@@ -95,12 +126,101 @@ internal static class Program
         }
     }
 
+    private static async Task RunAutomatedUiNavigation(NavigationWindow window, DocumentViewer viewer, string httpLog, string runId)
+    {
+        window.WindowState = WindowState.Normal;
+        window.Topmost = true;
+        window.Activate();
+        await Task.Delay(1500);
+
+        for (int index = 0; index < Cases.Length; index++)
+        {
+            string testCase = Cases[index];
+            viewer.GoToPage(index + 1);
+            viewer.UpdateLayout();
+            await Task.Delay(1000);
+
+            var path = FindNavigationPath(viewer, testCase, runId);
+            if (path == null)
+                throw new InvalidOperationException("Could not find the rendered XPS NavigateUri Path for " + testCase);
+
+            Point screen = path.PointToScreen(new Point(path.RenderSize.Width / 2, path.RenderSize.Height / 2));
+            int x = (int)Math.Round(screen.X);
+            int y = (int)Math.Round(screen.Y);
+            Log("AUTO_CLICK=" + testCase + " screen=" + x + "," + y + " size=" + path.RenderSize);
+            if (!NativeMethods.SetCursorPos(x, y))
+                throw new InvalidOperationException("SetCursorPos failed for " + testCase);
+            NativeMethods.mouse_event(NativeMethods.MouseEventLeftDown, 0, 0, 0, UIntPtr.Zero);
+            await Task.Delay(80);
+            NativeMethods.mouse_event(NativeMethods.MouseEventLeftUp, 0, 0, 0, UIntPtr.Zero);
+
+            DateTime deadline = DateTime.UtcNow.AddSeconds(15);
+            bool requestSeen = false;
+            while (DateTime.UtcNow < deadline)
+            {
+                if (File.Exists(httpLog))
+                {
+                    string logText = File.ReadAllText(httpLog);
+                    if (logText.Contains("case=" + testCase + " run=" + runId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        requestSeen = true;
+                        break;
+                    }
+                }
+                await Task.Delay(250);
+            }
+            if (!requestSeen)
+                throw new TimeoutException("XPS link click did not reach the controlled XAML HTTP server: " + testCase);
+
+            Log("AUTO_HTTP_CONFIRMED=" + testCase + " run=" + runId);
+            await Task.Delay(1500);
+            if (window.CanGoBack)
+            {
+                window.GoBack();
+                await Task.Delay(1200);
+            }
+            window.Activate();
+        }
+    }
+
+    private static System.Windows.Shapes.Path? FindNavigationPath(DependencyObject root, string testCase, string runId)
+    {
+        if (root is System.Windows.Shapes.Path path)
+        {
+            Uri? target = FixedPage.GetNavigateUri(path);
+            if (target != null
+                && target.AbsolutePath.EndsWith("/" + testCase + ".xaml", StringComparison.OrdinalIgnoreCase)
+                && target.Query.Contains(runId, StringComparison.OrdinalIgnoreCase))
+                return path;
+        }
+
+        int count = VisualTreeHelper.GetChildrenCount(root);
+        for (int i = 0; i < count; i++)
+        {
+            var found = FindNavigationPath(VisualTreeHelper.GetChild(root, i), testCase, runId);
+            if (found != null) return found;
+        }
+        return null;
+    }
+
+    private static class NativeMethods
+    {
+        public const uint MouseEventLeftDown = 0x0002;
+        public const uint MouseEventLeftUp = 0x0004;
+        [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
+        public static extern bool SetCursorPos(int x, int y);
+        [System.Runtime.InteropServices.DllImport("user32.dll", SetLastError = true)]
+        public static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extraInfo);
+    }
+
     private static System.Collections.Generic.Dictionary<string,string> ParseArgs(string[] args)
     {
         var result = new System.Collections.Generic.Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
         for (int i=0;i<args.Length;i++) {
             if (!args[i].StartsWith("--", StringComparison.Ordinal)) throw new ArgumentException("Invalid option near " + args[i]);
-            if (string.Equals(args[i], "--validate-xps-only", StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(args[i], "--validate-xps-only", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(args[i], "--auto-ui", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(args[i], "--ci-allow-elevated", StringComparison.OrdinalIgnoreCase))
             {
                 result[args[i]] = "true";
                 continue;

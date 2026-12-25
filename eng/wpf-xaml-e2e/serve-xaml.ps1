@@ -20,6 +20,7 @@ Write-Host "Serving controlled XAML on TCP $Port. Routes: /allowed-control.xaml 
 Write-Host "Log: $LogPath. Press Ctrl+C to stop."
 function Get-CaseXaml([string]$case){
   $cur="file://$SmbHost/$ShareName/probe.cur"
+  $png="file://$SmbHost/$ShareName/uri-control.png"
   $font="file://$SmbHost/$ShareName/arial.ttf#Arial"
   $icc="file://$SmbHost/$ShareName/profile.icm"
   switch($case){
@@ -30,7 +31,7 @@ function Get-CaseXaml([string]$case){
 <Page xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:probe="clr-namespace:WpfXpsUncE2E;assembly=WpfXpsUncE2E" Title="Disallowed type control"><Grid><probe:ProbeDisallowedSentinel /></Grid></Page>
 "@ }
     'uri-control' { return @"
-<Page xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="Uri control"><Image Source="$cur" Width="64" Height="64"/></Page>
+<Page xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="Uri control"><Image Source="$png" Width="64" Height="64"/></Page>
 "@ }
     'cursor' { return @"
 <Page xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="CursorConverter"><Grid Background="White"><Border Width="760" Height="260" Background="#FFE8F1FF" BorderBrush="#FF245080" BorderThickness="3" Cursor="$cur"><TextBlock Text="CursorConverter remote .cur request" FontSize="22" Margin="24"/></Border></Grid></Page>

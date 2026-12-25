@@ -1,0 +1,95 @@
+[CmdletBinding()]
+param()
+$ErrorActionPreference='Stop'
+$admin=New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+if(-not $admin.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'GitHub Windows runner must execute this lab step elevated.'}
+$share='WpfAuditCI'
+$root=Join-Path $env:RUNNER_TEMP 'WpfAuditCI-Share'
+$work=Join-Path $env:RUNNER_TEMP 'WpfAuditCI-Work'
+$httpLog=Join-Path $work 'xaml-http-requests.txt'
+$clientReport=Join-Path $work 'wpf-client-report.txt'
+$evidence=Join-Path $work 'smb-server-evidence.txt'
+$backup=Join-Path $work 'audit-policy-before.csv'
+$server=$null
+$shareCreated=$false
+$auditChanged=$false
+$start=Get-Date
+$account="$env:COMPUTERNAME\$env:USERNAME"
+$pngBase64='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/XwAAAABJRU5ErkJggg=='
+New-Item -ItemType Directory -Path $work -Force | Out-Null
+if(Get-SmbShare -Name $share -ErrorAction SilentlyContinue){throw "Unexpected pre-existing share $share"}
+try {
+ New-Item -ItemType Directory -Path $root -Force | Out-Null
+ $cursor=Get-ChildItem (Join-Path $env:WINDIR 'Cursors') -Filter '*.cur' -File | Select-Object -First 1
+ $font=Join-Path $env:WINDIR 'Fonts\arial.ttf'
+ $icc=Get-ChildItem (Join-Path $env:WINDIR 'System32\spool\drivers\color') -File | Where-Object {$_.Extension -in '.icc','.icm' -and $_.Name -match '(?i)sRGB'} | Select-Object -First 1
+ if(-not $cursor -or -not (Test-Path $font) -or -not $icc){throw 'Required cursor/font/ICC fixture not found on runner.'}
+ Copy-Item $cursor.FullName (Join-Path $root 'probe.cur') -Force
+ Copy-Item $font (Join-Path $root 'arial.ttf') -Force
+ Copy-Item $icc.FullName (Join-Path $root 'profile.icm') -Force
+ [IO.File]::WriteAllBytes((Join-Path $root 'uri-control.png'),[Convert]::FromBase64String($pngBase64))
+ & icacls.exe $root /inheritance:e | Out-Null
+ & icacls.exe $root /grant "${account}:(OI)(CI)R" /T /C | Out-Null
+ if($LASTEXITCODE -ne 0){throw 'Could not grant runner account read access to SMB fixtures.'}
+ New-SmbShare -Name $share -Path $root -ReadAccess $account -CachingMode None | Out-Null
+ $shareCreated=$true
+ foreach($asset in 'probe.cur','arial.ttf','profile.icm','uri-control.png'){
+  $path=Join-Path $root $asset
+  $acl=Get-Acl -LiteralPath $path -Audit
+  $rule=[System.Security.AccessControl.FileSystemAuditRule]::new($account,[System.Security.AccessControl.FileSystemRights]::ReadData,[System.Security.AccessControl.AuditFlags]::Success)
+  $null=$acl.AddAuditRule($rule); Set-Acl -LiteralPath $path -AclObject $acl
+ }
+ & auditpol.exe /backup /file:$backup | Out-Null
+ if($LASTEXITCODE -ne 0 -or -not (Test-Path $backup)){throw 'Could not back up runner audit policy.'}
+ $auditChanged=$true
+ foreach($subcategory in 'Detailed File Share','Logon','File System'){
+  & auditpol.exe /set /subcategory:$subcategory /success:enable /failure:enable | Out-Null
+  if($LASTEXITCODE -ne 0){throw "Could not enable $subcategory audit."}
+ }
+ $serverScript=Join-Path $PSScriptRoot 'serve-xaml.ps1'
+ $pwsh=(Get-Command pwsh).Source
+ $server=Start-Process -FilePath $pwsh -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',$serverScript,'-SmbHost','127.0.0.1','-ShareName',$share,'-Port','8765','-LogPath',$httpLog) -PassThru -WindowStyle Hidden
+ $ready=$false
+ for($i=0;$i -lt 40;$i++){
+  if($server.HasExited){throw "XAML server exited early with code $($server.ExitCode)"}
+  $tcp=[Net.Sockets.TcpClient]::new()
+  try{$tcp.Connect('127.0.0.1',8765);$ready=$true;break}catch{Start-Sleep -Milliseconds 250}finally{$tcp.Dispose()}
+ }
+ if(-not $ready){throw 'XAML HTTP listener did not become ready.'}
+ $assembly=Join-Path $PSScriptRoot 'src\bin\Release\net10.0-windows\WpfXpsUncE2E.dll'
+ if(-not (Test-Path $assembly)){throw "Built harness not found: $assembly"}
+ $start=Get-Date
+ & dotnet $assembly --smb-host 127.0.0.1 --share $share --test-user $env:USERNAME --xaml-base-url http://127.0.0.1:8765/ --work-dir $work --report $clientReport --http-log $httpLog --auto-ui --ci-allow-elevated
+ if($LASTEXITCODE -ne 0){throw "Automated WPF XPS navigation failed with exit code $LASTEXITCODE"}
+ & (Join-Path $PSScriptRoot 'collect-smb-evidence.ps1') -ClientIp 127.0.0.1 -ShareName $share -TestUser $env:USERNAME -Since $start -OutputPath $evidence | Out-Null
+ $httpText=Get-Content -LiteralPath $httpLog -Raw
+ foreach($case in 'allowed-control','disallowed-control','uri-control','cursor','font','color'){
+  if($httpText -notmatch "case=$case run="){throw "Missing HTTP request for XPS route $case"}
+ }
+ $evidenceText=Get-Content -LiteralPath $evidence -Raw
+ $readCounts=@{}
+ foreach($asset in 'probe.cur','arial.ttf','profile.icm'){
+  $line=($evidenceText -split "\r?\n" | Where-Object {$_ -match "FILE=$([regex]::Escape($asset));"})
+  $count=0
+  if($line -match 'READ_AUDITED=(\d+)'){$count=[int]$Matches[1]}
+  $readCounts[$asset]=$count
+ }
+ $uriLine=($evidenceText -split "\r?\n" | Where-Object {$_ -match 'FILE=uri-control\.png;'})
+ $uriRead=0
+ if($uriLine -match 'READ_AUDITED=(\d+)'){$uriRead=[int]$Matches[1]}
+ "CI_LOOPBACK_HTTP_ROUTES=PASS (6/6)"
+ "CI_LOOPBACK_TARGET_FILE_READS=$($readCounts | ConvertTo-Json -Compress)"
+ "CI_LOOPBACK_URI_CONTROL_READS=$uriRead"
+ "CLIENT_REPORT=$clientReport"
+ "HTTP_LOG=$httpLog"
+ "SMB_EVIDENCE=$evidence"
+ if(($readCounts.Values | Where-Object {$_ -gt 0}).Count -ne 3){throw 'Not all three suspected TypeConverter resources had audited ReadData events.'}
+ if($uriRead -gt 0){throw 'ImageSource URI negative control unexpectedly read uri-control.png.'}
+ if($evidenceText -match 'NTLM_AUTHENTICATION=SUCCESS'){Write-Host 'CI_LOOPBACK_NTLM=SUCCESS'}elseif($evidenceText -match 'NTLM_AUTHENTICATION=ATTEMPT_ONLY'){Write-Host 'CI_LOOPBACK_NTLM=ATTEMPT_ONLY'}else{Write-Host 'CI_LOOPBACK_NTLM=NOT_CONFIRMED'}
+ Write-Host 'CI_LOOPBACK_E2E=PASS'
+} finally {
+ if($server -and -not $server.HasExited){Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue}
+ if($shareCreated){Remove-SmbShare -Name $share -Force -ErrorAction SilentlyContinue}
+ if($auditChanged -and (Test-Path $backup)){& auditpol.exe /restore /file:$backup | Out-Null}
+ if(Test-Path $root){Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue}
+}

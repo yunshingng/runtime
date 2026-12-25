@@ -81,6 +81,16 @@ jobs:
           dotnet $assembly --validate-xps-only --xaml-base-url http://127.0.0.1:8765/ --work-dir "$env:RUNNER_TEMP\WpfXpsE2E" --report "$env:RUNNER_TEMP\WpfXpsE2E\xps-validation.txt"
           if ($LASTEXITCODE -ne 0) { throw "XPS validation failed: $LASTEXITCODE" }
 
+      - name: Run local XPS to external XAML to SMB loopback E2E
+        shell: pwsh
+        run: |
+          $harness = Join-Path $env:RUNNER_TEMP 'WpfXamlHarness'
+          Push-Location $harness
+          try {
+            & .\ci-loopback-e2e.ps1
+            if ($LASTEXITCODE -ne 0) { throw "Loopback E2E failed: $LASTEXITCODE" }
+          } finally { Pop-Location }
+
       - name: Upload build and XPS validation evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -88,6 +98,7 @@ jobs:
           name: wpf-xaml-public-ci-evidence
           path: |
             ${{ runner.temp }}/WpfXpsE2E/
+            ${{ runner.temp }}/WpfAuditCI-Work/
             ${{ runner.temp }}/WpfXamlHarness/src/bin/Release/
           if-no-files-found: warn
           retention-days: 7

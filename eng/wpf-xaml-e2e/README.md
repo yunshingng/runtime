@@ -20,7 +20,7 @@ Use two Windows machines that you control, isolated from production:
 The six routes are:
 - `allowed-control`: ordinary external XAML should load.
 - `disallowed-control`: the custom sentinel type should be rejected by the restrictive reader.
-- `uri-control`: an ImageSource URI is the negative control and should be blocked.
+- `uri-control`: an ImageSource URI to a distinct `uri-control.png` file is the negative control and should be blocked.
 - `cursor`, `font`, `color`: the three TypeConverter paths under investigation.
 
 ## Evidence interpretation

@@ -36,13 +36,14 @@ try {
  Copy-Item $cursor.FullName (Join-Path $root 'probe.cur') -Force
  Copy-Item $font (Join-Path $root 'arial.ttf') -Force
  Copy-Item $icc.FullName (Join-Path $root 'profile.icm') -Force
+ [IO.File]::WriteAllBytes((Join-Path $root 'uri-control.png'),[Convert]::FromBase64String('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/XwAAAABJRU5ErkJggg=='))
  $account="$env:COMPUTERNAME\$TestUser"
  & icacls.exe $root /inheritance:e | Out-Null
  & icacls.exe $root /grant "${account}:(OI)(CI)R" /T /C | Out-Null
  if($LASTEXITCODE -ne 0){throw 'icacls failed to grant read access.'}
  New-SmbShare -Name $ShareName -Path $root -ReadAccess $account -CachingMode None | Out-Null
  $createdShare=$true
- foreach($asset in 'probe.cur','arial.ttf','profile.icm'){
+ foreach($asset in 'probe.cur','arial.ttf','profile.icm','uri-control.png'){
   $path=Join-Path $root $asset
   $acl=Get-Acl -LiteralPath $path -Audit
   $rule=[System.Security.AccessControl.FileSystemAuditRule]::new($account,[System.Security.AccessControl.FileSystemRights]::ReadData,[System.Security.AccessControl.AuditFlags]::Success)

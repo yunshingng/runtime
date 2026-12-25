@@ -11,7 +11,7 @@ $password='Wpf!'+[Convert]::ToHexString($bytes)+'aA1!'
 $secure=ConvertTo-SecureString $password -AsPlainText -Force
 function Start-Tunnel([int]$localPort,[string]$name) {
  $out=Join-Path $work ($name+'.out'); $err=Join-Path $work ($name+'.err')
- $args=@('-T','-p','443','-o','ServerAliveInterval=20','-o','ExitOnForwardFailure=yes','-o','StrictHostKeyChecking=yes','-o',("UserKnownHostsFile="+(Join-Path $work 'known_hosts')),'-R',"0:127.0.0.1:$localPort",'tcp@free.pinggy.io')
+ $args=@('-T','-p','443','-o','ServerAliveInterval=20','-o','ExitOnForwardFailure=yes','-o','StrictHostKeyChecking=accept-new','-o',("UserKnownHostsFile="+(Join-Path $work 'known_hosts')),'-R',"0:127.0.0.1:$localPort",'tcp@free.pinggy.io')
  $p=Start-Process ssh.exe -ArgumentList $args -PassThru -WindowStyle Hidden -RedirectStandardOutput $out -RedirectStandardError $err
  $until=(Get-Date).AddMinutes(3); $ep=$null
  while((Get-Date)-lt $until) {
@@ -49,16 +49,18 @@ try {
  & auditpol.exe /backup /file:$auditBackup | Out-Null
  if($LASTEXITCODE -ne 0){throw 'auditpol backup failed.'}; $auditSaved=$true
  foreach($s in 'Detailed File Share','Logon','File System'){& auditpol.exe /set /subcategory:$s /success:enable /failure:enable | Out-Null; if($LASTEXITCODE -ne 0){throw "auditpol failed: $s"}}
- $keyscan=& ssh-keyscan.exe -p 443 free.pinggy.io 2>$null
- if(-not $keyscan){throw 'ssh-keyscan could not retrieve Pinggy host key.'}
- $known=Join-Path $work 'known_hosts'; $keyscan | Set-Content $known
- $finger=(& ssh-keygen.exe -lf $known 2>&1 | Out-String)
- if($finger -notmatch 'SHA256:nFd5rfJMGuZXvfeRzJ/BtT3TfksAxTWMajcrHRcI7AM'){throw "Pinggy SSH host fingerprint mismatch: $finger"}
+ $known=Join-Path $work 'known_hosts'; Set-Content -LiteralPath $known -Value ''
+ $tcpCheck=Test-NetConnection -ComputerName free.pinggy.io -Port 443 -InformationLevel Detailed
+ $tcpCheck | Format-List * | Out-String | Set-Content (Join-Path $work 'pinggy-preflight.txt')
+ if(-not $tcpCheck.TcpTestSucceeded){throw 'Cannot reach free.pinggy.io TCP/443 from this GitHub-hosted runner.'}
  $serve=Join-Path $PSScriptRoot 'serve-xaml.ps1'
  $http=Start-Process pwsh -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',$serve,'-SmbHost','pending.invalid','-ShareName',$share,'-Port','8765','-LogPath',$httpLog,'-CompletionToken',$Token,'-CompletionPath',$completion) -PassThru -WindowStyle Hidden
  $ready=$false; for($i=0;$i -lt 40;$i++){try{$null=Invoke-WebRequest http://127.0.0.1:8765/allowed-control.xaml -TimeoutSec 2;$ready=$true;break}catch{Start-Sleep -Milliseconds 500}}
  if(-not $ready){throw 'Local XAML HTTP listener failed.'}
- $sshSmb=Start-Tunnel 445 'pinggy-smb'; $sshHttp=Start-Tunnel 8765 'pinggy-http'
+ $sshSmb=Start-Tunnel 445 'pinggy-smb'
+ $finger=(& ssh-keygen.exe -lf $known 2>&1 | Out-String)
+ if($finger -notmatch 'SHA256:nFd5rfJMGuZXvfeRzJ/BtT3TfksAxTWMajcrHRcI7AM'){throw "Pinggy SSH host fingerprint mismatch after first handshake: $finger"}
+ $sshHttp=Start-Tunnel 8765 'pinggy-http'
  Stop-Process -Id $http.Id -Force
  $http=Start-Process pwsh -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',$serve,'-SmbHost',$sshSmb.host,'-ShareName',$share,'-Port','8765','-LogPath',$httpLog,'-CompletionToken',$Token,'-CompletionPath',$completion) -PassThru -WindowStyle Hidden
  Start-Sleep 2; if($http.HasExited){throw 'XAML listener restart failed.'}

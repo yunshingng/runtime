@@ -24,7 +24,7 @@ foreach($e in $all){
  $matchesUser=($user -eq $TestUser)
  $matchesFile=($e.Id -eq 4663 -and $d.SubjectUserName -eq $TestUser -and $d.ObjectName -match '(?i)\\(probe\.cur|arial\.ttf|profile\.icm|uri-control\.png))
  if(($matchesIp -and ($e.Id -notin 4624,4625 -or $matchesUser)) -or $matchesFile){
-  $selected += [pscustomobject]@{Id=$e.Id;Time=$e.TimeCreated.ToString('o');Data=$d;Message=$e.Message}
+  $selected += [pscustomobject]@{Id=$e.Id;Time=($e.TimeCreated.ToString('o'));Data=$d;Message=$e.Message}
  }
 }
 $lines=[System.Collections.Generic.List[string]]::new()

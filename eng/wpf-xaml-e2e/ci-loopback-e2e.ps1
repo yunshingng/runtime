@@ -9,8 +9,6 @@ $work=Join-Path $env:RUNNER_TEMP 'WpfAuditCI-Work'
 $httpLog=Join-Path $work 'xaml-http-requests.txt'
 $clientReport=Join-Path $work 'wpf-client-report.txt'
 $evidence=Join-Path $work 'smb-server-evidence.txt'
-$monitorLog=Join-Path $work 'smb-openfile-monitor.txt'
-$monitor=$null
 $backup=Join-Path $work 'audit-policy-before.csv'
 $server=$null
 $shareCreated=$false
@@ -86,18 +84,6 @@ try {
   "CI_4663_CALIBRATION=FAIL; direct SMB read returned $($calibrationBytes.Length) bytes but no 4663 was observed."
   $calAcl | Format-List Path,Owner,Audit | Out-String | Set-Content -LiteralPath (Join-Path $work 'calibration-sacl.txt')
  }
-  $monitorScript=Join-Path $PSScriptRoot 'monitor-smb-openfiles.ps1'
-  $pwsh=(Get-Command pwsh).Source
-  $monitor=Start-Process -FilePath $pwsh -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',$monitorScript,'-ShareName',$share,'-OutputPath',$monitorLog,'-DurationSeconds','120') -PassThru -WindowStyle Hidden
-  Start-Sleep -Milliseconds 500
-  $heldCalibration=[IO.File]::Open("\\127.0.0.1\$share\audit-calibration.bin",[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::ReadWrite)
-  try{Start-Sleep -Seconds 1}finally{$heldCalibration.Dispose()}
-  Start-Sleep -Milliseconds 250
-  if((Test-Path $monitorLog) -and (Get-Content -LiteralPath $monitorLog -Raw) -match 'audit-calibration\.bin'){
-   Write-Host 'CI_SMB_OPENFILE_MONITOR_CALIBRATION=PASS'
-  }else{
-   Write-Warning 'Get-SmbOpenFile did not observe the held SMB calibration handle; monitor evidence may be incomplete.'
-  }
  $serverScript=Join-Path $PSScriptRoot 'serve-xaml.ps1'
  $pwsh=(Get-Command pwsh).Source
  $server=Start-Process -FilePath $pwsh -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',$serverScript,'-SmbHost','127.0.0.1','-ShareName',$share,'-Port','8765','-LogPath',$httpLog) -PassThru -WindowStyle Hidden
@@ -112,13 +98,7 @@ try {
  if(-not (Test-Path $assembly)){throw "Built harness not found: $assembly"}
  & dotnet $assembly --smb-host 127.0.0.1 --share $share --test-user $env:USERNAME --xaml-base-url http://127.0.0.1:8765/ --work-dir $work --report $clientReport --http-log $httpLog --auto-ui --ci-allow-elevated
  if($LASTEXITCODE -ne 0){throw "Automated WPF XPS navigation failed with exit code $LASTEXITCODE"}
-  Start-Sleep -Milliseconds 300
-  if($monitor -and -not $monitor.HasExited){Stop-Process -Id $monitor.Id -Force -ErrorAction SilentlyContinue}
  & (Join-Path $PSScriptRoot 'collect-smb-evidence.ps1') -ClientIp 127.0.0.1 -ShareName $share -TestUser $env:USERNAME -Since $start -OutputPath $evidence | Out-Null
-  $monitorText=if(Test-Path $monitorLog){Get-Content -LiteralPath $monitorLog -Raw}else{''}
-  foreach($asset in 'probe.cur','arial.ttf','profile.icm'){
-   if($monitorText -match [regex]::Escape($asset)){Write-Host "CI_SMB_OPEN_HANDLE_$asset=OBSERVED"}else{Write-Host "CI_SMB_OPEN_HANDLE_$asset=NOT_OBSERVED"}
-  }
  $httpText=Get-Content -LiteralPath $httpLog -Raw
  foreach($case in 'allowed-control','disallowed-control','uri-control','cursor','font','color'){
   if($httpText -notmatch "case=$case run="){throw "Missing HTTP request for XPS route $case"}
@@ -146,7 +126,6 @@ try {
  if($evidenceText -match 'NTLM_AUTHENTICATION=SUCCESS'){Write-Host 'CI_LOOPBACK_NTLM=SUCCESS'}elseif($evidenceText -match 'NTLM_AUTHENTICATION=ATTEMPT_ONLY'){Write-Host 'CI_LOOPBACK_NTLM=ATTEMPT_ONLY'}else{Write-Host 'CI_LOOPBACK_NTLM=NOT_CONFIRMED'}
  Write-Host 'CI_LOOPBACK_E2E=PASS (XPS external-XAML navigation plus SMB ReadData-granted access checks; not proof of file-byte reads or NTLM authentication)'
 } finally {
-  if($monitor -and -not $monitor.HasExited){Stop-Process -Id $monitor.Id -Force -ErrorAction SilentlyContinue}
  if($server -and -not $server.HasExited){Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue}
  if($shareCreated){Remove-SmbShare -Name $share -Force -ErrorAction SilentlyContinue}
  if($auditChanged -and (Test-Path $backup)){& auditpol.exe /restore /file:$backup | Out-Null}

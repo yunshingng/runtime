@@ -67,7 +67,9 @@ internal static class Program
             VerifySentinelUnrestrictedControl();
             Log("SMB_TARGET=" + smbHost + "/" + share);
             Log("EXTERNAL_XAML_BASE=" + baseUri);
-            Log("MANUAL_ACTION_REQUIRED=Click AllowedControl, DisallowedControl, UriControl, Cursor, FontFamily, ContextColor in order; press Back after each page.");
+            Log(autoUi
+                ? "AUTO_UI_MODE=invoke the same Hyperlink.RaiseNavigate dispatch used by WPF click/automation on each XPS Glyphs source."
+                : "MANUAL_ACTION_REQUIRED=Click AllowedControl, DisallowedControl, UriControl, Cursor, FontFamily, ContextColor in order; press Back after each page.");
             var app = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };
             var xps = new XpsDocument(xpsPath, FileAccess.Read);
             var viewer = new DocumentViewer { Document = xps.GetFixedDocumentSequence() };
@@ -307,7 +309,7 @@ internal static class Program
         }
         Log("XPS_FIXEDPAGE_COUNT="+pages.Length);
         foreach(var x in found) Log("XPS_NAVIGATEURI="+x);
-        Log("XPS_VALIDATION=PASS; all three absolute Path NavigateUri targets and run ID verified.");
+        Log("XPS_VALIDATION=PASS; all six absolute Glyphs NavigateUri targets and run ID verified.");
     }
     private static void Log(string message)
     {

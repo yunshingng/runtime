@@ -1,0 +1,94 @@
+name: WPF restrictive XAML remote SMB E2E (Pinggy, two Windows runners)
+on:
+  push:
+    branches: [wpf-xaml-remote-smb-two-runner]
+    paths:
+      - 'eng/wpf-xaml-e2e/**'
+      - '.github/workflows/wpf-xaml-pinggy-remote-e2e.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  issues: write
+concurrency:
+  group: wpf-xaml-pinggy-e2e-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  remote-smb-server:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start remote SMB and Pinggy TCP tunnels
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $token=[Guid]::NewGuid().ToString('N')
+          & .\eng\wpf-xaml-e2e\ci-pinggy-server.ps1 -Token $token -TimeoutSeconds 600
+          if($LASTEXITCODE -ne 0){throw "Remote server E2E failed: $LASTEXITCODE"}
+      - name: Upload server-side audit evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wpf-xaml-pinggy-server-evidence
+          path: ${{ runner.temp }}/WpfRemoteSMB-Work/
+          if-no-files-found: warn
+          retention-days: 7
+  remote-wpf-client:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Parse harness PowerShell
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          Get-ChildItem eng/wpf-xaml-e2e -Filter '*.ps1' -Recurse | ForEach-Object {
+            $tokens=$null; $errors=$null
+            [System.Management.Automation.Language.Parser]::ParseFile($_.FullName,[ref]$tokens,[ref]$errors) | Out-Null
+            if($errors.Count){throw ($errors | Out-String)}
+          }
+      - name: Build WPF harness with installed SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $h=Join-Path $env:RUNNER_TEMP 'WpfXamlHarness'
+          Copy-Item eng/wpf-xaml-e2e $h -Recurse -Force
+          Push-Location $h
+          try { dotnet build src/WpfXpsUncE2E.csproj -c Release --verbosity minimal; if($LASTEXITCODE){throw "Build failed: $LASTEXITCODE"} }
+          finally { Pop-Location }
+      - name: Install exact .NET 10.0.15 runtimes after SDK build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=Join-Path $env:RUNNER_TEMP 'dotnet-10.0.15'
+          $installer=Join-Path $env:RUNNER_TEMP 'dotnet-install.ps1'
+          Invoke-WebRequest https://dot.net/v1/dotnet-install.ps1 -OutFile $installer
+          & $installer -Runtime dotnet -Version 10.0.15 -InstallDir $root -NoPath
+          & $installer -Runtime windowsdesktop -Version 10.0.15 -InstallDir $root -NoPath
+          if($LASTEXITCODE){throw 'Runtime installation failed.'}
+          Add-Content $env:GITHUB_ENV "DOTNET_ROOT=$root"
+          Add-Content $env:GITHUB_PATH $root
+          $r=& "$root\dotnet.exe" --list-runtimes | Out-String
+          if($r -notmatch 'Microsoft.NETCore.App 10\.0\.15' -or $r -notmatch 'Microsoft.WindowsDesktop.App 10\.0\.15'){throw 'Exact .NET 10.0.15 runtimes missing.'}
+          $r
+      - name: Run remote WPF XPS to SMB test
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference='Stop'
+          & .\eng\wpf-xaml-e2e\ci-pinggy-client.ps1 -RunId "$env:GITHUB_RUN_ID" -Attempt "$env:GITHUB_RUN_ATTEMPT"
+          if($LASTEXITCODE -ne 0){throw "Remote WPF client failed: $LASTEXITCODE"}
+      - name: Upload client evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wpf-xaml-pinggy-client-evidence
+          path: ${{ runner.temp }}/WpfRemoteSMB-Client/
+          if-no-files-found: warn
+          retention-days: 7

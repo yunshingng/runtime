@@ -2,6 +2,7 @@
 const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
+const crypto = require('crypto');
 const { DefaultArtifactClient } = require('@actions/artifact');
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -17,9 +18,10 @@ async function main() {
     throw new Error('GitHub Actions artifact runtime credentials are unavailable to this action.');
   }
 
+  const token = crypto.randomBytes(16).toString('hex');
   const child = spawn('pwsh.exe', [
     '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-    '-File', scriptPath
+    '-File', scriptPath, '-Token', token, '-TimeoutSeconds', '600'
   ], {
     cwd: workspace,
     env: process.env,

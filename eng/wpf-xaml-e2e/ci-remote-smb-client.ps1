@@ -39,7 +39,7 @@ try {
  $connection=Get-SmbConnection | Where-Object {$_.ServerName -eq $server}
  if(-not $connection){throw 'Get-SmbConnection did not show the remote bore SMB session.'}
  $harness=Join-Path $env:RUNNER_TEMP 'WpfXamlHarness'
- $assembly=Join-Path $harness 'src\bin\Release\net10.0-windows\WpfXamlUncE2E.dll'
+ $assembly=Join-Path $harness 'src\bin\Release\net10.0-windows\WpfXpsUncE2E.dll'
  if(-not (Test-Path -LiteralPath $assembly)){throw "Built WPF harness not found: $assembly"}
  $baseUrl="http://"+$server+":"+$HttpTunnelPort+"/"
  $ackUrl="http://"+$server+":"+$HttpTunnelPort+"/__status"

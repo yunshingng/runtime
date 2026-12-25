@@ -107,11 +107,7 @@ try {
  & logman.exe start $traceSession -ets -o $etlPath -p $kernelProvider 0xFFFFFFFFFFFFFFFF 5 | Out-String | Write-Host
  if($LASTEXITCODE -ne 0){throw "Could not start Microsoft-Windows-Kernel-File ETW trace: $LASTEXITCODE"}
  $traceStarted=$true
- $etwCalibrationName='audit-etw-calibration-' + [Guid]::NewGuid().ToString('N') + '.bin'
  [IO.File]::WriteAllBytes((Join-Path $root $etwCalibrationName),[Text.Encoding]::UTF8.GetBytes('Kernel file ETW calibration ' + [Guid]::NewGuid().ToString('N')))
- $etwCalibrationRemote="$remoteShare\$etwCalibrationName"
- $etwCalibrationBytes=[IO.File]::ReadAllBytes($etwCalibrationRemote)
- if($etwCalibrationBytes.Length -lt 16){throw 'ETW SMB calibration read returned too few bytes.'}
  $calibrationBytes=[IO.File]::ReadAllBytes("$remoteShare\audit-calibration.bin")
  if($calibrationBytes.Length -eq 0){throw 'SMB calibration read returned an empty file.'}
  $calDeadline=(Get-Date).AddSeconds(8); $calEvent=$null
@@ -188,7 +184,7 @@ try {
  $etwSummary=[System.Collections.Generic.List[string]]::new()
  $etwSummary.Add("ETW_PROVIDER=Microsoft-Windows-Kernel-File; RUN_ID=$runId")
  $etwSummary.Add("ETW_READ_EVENTS=$($readOps.Count); ETW_FILE_NAME_EVENTS=$($fileNames.Count); ETW_OPERATION_ENDS=$($operationEnds.Count)")
- foreach($asset in 'probe.cur','arial.ttf','profile.icm','uri-control.png',$etwCalibrationName){
+ foreach($asset in 'probe.cur','arial.ttf','profile.icm','uri-control.png'){
   $assetReads=@($readOps|Where-Object {$fileNames[$_.FileKey] -match [regex]::Escape($asset)})
   $successful=@()
   foreach($op in $assetReads){
@@ -210,8 +206,53 @@ try {
  $etwReport=Join-Path $work 'kernel-file-read-evidence.txt'
  $etwSummary | Set-Content -LiteralPath $etwReport -Encoding UTF8
  Get-Content -LiteralPath $etwReport
- $calibrationEtw=($etwSummary | Where-Object {$_ -match "ETW_FILE=$([regex]::Escape($etwCalibrationName));"})
- if($calibrationEtw -notmatch 'SUCCESSFUL_READS=([1-9][0-9]*)'){throw 'Kernel-File ETW calibration did not record a successful read for a known SMB read. Cannot claim ETW file-read proof.'}
+  # Correlate successful Kernel-File reads with each precise external XAML route's HTTP request window.
+  $httpLines=Get-Content -LiteralPath $httpLog
+  $routeTimes=@{}
+  foreach($line in $httpLines){
+   if($line -match '^\[(?<time>[^\]]+)\] REQUEST .* case=(?<case>[a-z-]+) run=' + [regex]::Escape($runId) + '$'){
+    $routeTimes[$Matches['case']]=[DateTimeOffset]::Parse($Matches['time'])
+   }
+  }
+  foreach($route in 'cursor','font','color'){
+   if(-not $routeTimes.ContainsKey($route)){throw "Missing HTTP request timestamp for $route"}
+  }
+  $nextRoute=@{cursor='font';font='color';color=$null}
+  $assetRoute=@{'probe.cur'='cursor';'arial.ttf'='font';'profile.icm'='color'}
+  $timedReadCounts=@{}
+  foreach($asset in 'probe.cur','arial.ttf','profile.icm'){
+   $route=$assetRoute[$asset]
+   $routeStart=$routeTimes[$route]
+   $routeEnd=if($nextRoute[$route]){$routeTimes[$nextRoute[$route]]}else{[DateTimeOffset]::MaxValue}
+   $matching=@($readOps|Where-Object {
+    $name=$fileNames[$_.FileKey]
+    $status=$operationEnds[$_.Irp]
+    [uint32]$statusValue=1
+    if($status -match '^0x([0-9a-fA-F]+)$'){[void][uint32]::TryParse($Matches[1],[Globalization.NumberStyles]::HexNumber,[Globalization.CultureInfo]::InvariantCulture,[ref]$statusValue)}
+    elseif($status -match '^\d+$'){$statusValue=[uint32]$status}
+    $readTime=[DateTimeOffset]::Parse($_.Time)
+    ($name -match [regex]::Escape($asset)) -and ($statusValue -eq 0) -and ($readTime -ge $routeStart) -and ($readTime -lt $routeEnd)
+   })
+   $timedReadCounts[$asset]=$matching.Count
+   foreach($op in $matching){
+    "ETW_CORRELATED_ROUTE=$route; FILE=$asset; TIME=$($op.Time); PATH=$($fileNames[$op.FileKey]); REQUESTED_BYTES=$($op.IOSize); STATUS=0x0; PROCESS_ID=$($op.ProcessId)"
+   }
+   if($matching.Count -lt 1){throw "No successful Kernel-File Read for $asset during route $route."}
+  }
+  $fontMup=@($readOps|Where-Object {
+   $name=$fileNames[$_.FileKey]; $status=$operationEnds[$_.Irp]; [uint32]$statusValue=1
+   if($status -match '^0x([0-9a-fA-F]+)$'){[void][uint32]::TryParse($Matches[1],[Globalization.NumberStyles]::HexNumber,[Globalization.CultureInfo]::InvariantCulture,[ref]$statusValue)}
+   elseif($status -match '^\d+$'){$statusValue=[uint32]$status}
+   ($name -match '(?i)\\Device\\Mup\\127\.0\.0\.1\\WpfAuditCI\\arial\.ttf$') -and ($statusValue -eq 0)
+  })
+  $colorMup=@($readOps|Where-Object {
+   $name=$fileNames[$_.FileKey]; $status=$operationEnds[$_.Irp]; [uint32]$statusValue=1
+   if($status -match '^0x([0-9a-fA-F]+)$'){[void][uint32]::TryParse($Matches[1],[Globalization.NumberStyles]::HexNumber,[Globalization.CultureInfo]::InvariantCulture,[ref]$statusValue)}
+   elseif($status -match '^\d+$'){$statusValue=[uint32]$status}
+   ($name -match '(?i)\\Device\\Mup\\127\.0\.0\.1\\WpfAuditCI\\profile\.icm$') -and ($statusValue -eq 0)
+  })
+  if($fontMup.Count -lt 1 -or $colorMup.Count -lt 1){throw 'No successful ETW MUP/SMB redirector reads observed for FontFamily or ContextColor.'}
+
  $successfulByAsset=@{}
  foreach($asset in 'probe.cur','arial.ttf','profile.icm','uri-control.png'){
   $line=$etwSummary | Where-Object {$_ -match "ETW_FILE=$([regex]::Escape($asset));"}

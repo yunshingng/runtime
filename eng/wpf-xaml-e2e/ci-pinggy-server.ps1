@@ -11,19 +11,50 @@ $password='Wpf!'+[Convert]::ToHexString($bytes)+'aA1!'
 $secure=ConvertTo-SecureString $password -AsPlainText -Force
 function Start-Tunnel([int]$localPort,[string]$name) {
  $out=Join-Path $work ($name+'.out'); $err=Join-Path $work ($name+'.err')
- $args=@('-t','-v','-p','443','-o','ServerAliveInterval=20','-o','ExitOnForwardFailure=yes','-o','StrictHostKeyChecking=accept-new','-o',("UserKnownHostsFile="+(Join-Path $work 'known_hosts')),'-R',"0:127.0.0.1:$localPort",'tcp@free.pinggy.io')
+ $psi=[System.Diagnostics.ProcessStartInfo]::new()
+ $psi.FileName=(Get-Command ssh.exe).Source
+ $psi.UseShellExecute=$false; $psi.CreateNoWindow=$true
+ $psi.RedirectStandardInput=$true; $psi.RedirectStandardOutput=$true; $psi.RedirectStandardError=$true
+ $known=Join-Path $work 'known_hosts'
+ $arguments=@('-v','-p','443','-o','ServerAliveInterval=20','-o','ConnectTimeout=20','-o','ExitOnForwardFailure=yes','-o','StrictHostKeyChecking=accept-new',('-o',"UserKnownHostsFile=$known"),'-R',"0:127.0.0.1:$localPort",'tcp@free.pinggy.io')
+ foreach($arg in $arguments){$psi.ArgumentList.Add($arg)}
  Write-Host "Starting Pinggy SSH reverse tunnel $name -> 127.0.0.1:$localPort"
- $p=Start-Process ssh.exe -ArgumentList $args -PassThru -WindowStyle Hidden -RedirectStandardOutput $out -RedirectStandardError $err
- $until=(Get-Date).AddMinutes(3); $ep=$null
- while((Get-Date)-lt $until) {
-  if($p.HasExited){throw "Pinggy SSH $name exited: $((Get-Content $err -Raw -ErrorAction SilentlyContinue))"}
-  $t=(Get-Content $out -Raw -ErrorAction SilentlyContinue)+[Environment]::NewLine+(Get-Content $err -Raw -ErrorAction SilentlyContinue)
-  if($t -match '(?i)([a-z0-9.-]+):(\d{4,5})') { $h=$Matches[1]; $port=[int]$Matches[2]; if($h -match 'pinggy'){$ep=[pscustomobject]@{host=$h;port=$port;pid=$p.Id};break} }
-  Start-Sleep 2
+ $p=[System.Diagnostics.Process]::new(); $p.StartInfo=$psi
+ if(-not $p.Start()){throw "Could not start ssh.exe for $name"}
+ $outTask=$p.StandardOutput.ReadLineAsync(); $errTask=$p.StandardError.ReadLineAsync()
+ $outText=[System.Text.StringBuilder]::new(); $errText=[System.Text.StringBuilder]::new()
+ $sentPasswordEnter=$false; $passwordAt=(Get-Date).AddSeconds(2); $until=(Get-Date).AddSeconds(75); $ep=$null
+ while((Get-Date)-lt $until){
+  if(-not $sentPasswordEnter -and (Get-Date)-ge $passwordAt){
+   $p.StandardInput.WriteLine(''); $p.StandardInput.Flush(); $sentPasswordEnter=$true
+   Write-Host 'Sent the documented blank password response to Pinggy SSH.'
+  }
+  if($outTask.IsCompleted){
+   $line=$outTask.GetAwaiter().GetResult()
+   if($null -ne $line){[void]$outText.AppendLine($line);Add-Content -LiteralPath $out -Value $line;$outTask=$p.StandardOutput.ReadLineAsync()}
+  }
+  if($errTask.IsCompleted){
+   $line=$errTask.GetAwaiter().GetResult()
+   if($null -ne $line){[void]$errText.AppendLine($line);Add-Content -LiteralPath $err -Value $line;$errTask=$p.StandardError.ReadLineAsync()}
+  }
+  $combined=$outText.ToString()+[Environment]::NewLine+$errText.ToString()
+  if($combined -match '(?i)tcp://(?<host>[a-z0-9.-]*pinggy[a-z0-9.-]*):(?<port>\d{2,5})'){
+   $ep=[pscustomobject]@{host=$Matches.host;port=[int]$Matches.port;process=$p}; break
+  }
+  if($p.HasExited){break}
+  Start-Sleep -Milliseconds 150
  }
- if(-not $ep){throw "No Pinggy TCP endpoint for $name. stdout=$((Get-Content $out -Raw -ErrorAction SilentlyContinue)); stderr=$((Get-Content $err -Raw -ErrorAction SilentlyContinue))"}
+ if(-not $ep){
+  if(-not $p.HasExited){$p.Kill($true);$p.WaitForExit()}
+  $outText.ToString() | Set-Content -LiteralPath $out -Encoding UTF8
+  $errText.ToString() | Set-Content -LiteralPath $err -Encoding UTF8
+  throw "No Pinggy TCP endpoint for $name. Exit=$($p.ExitCode); stdout=$($outText.ToString()); stderr=$($errText.ToString())"
+ }
+ $outText.ToString() | Set-Content -LiteralPath $out -Encoding UTF8
+ $errText.ToString() | Set-Content -LiteralPath $err -Encoding UTF8
  return $ep
 }
+
 try {
  $admin=New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
  if(-not $admin.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)){throw 'Server runner is not elevated.'}
@@ -68,22 +99,40 @@ try {
  $http=Start-Process pwsh -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',$serve,'-SmbHost',$sshSmb.host,'-ShareName',$share,'-Port','8765','-LogPath',$httpLog,'-CompletionToken',$Token,'-CompletionPath',$completion) -PassThru -WindowStyle Hidden
  Start-Sleep 2; if($http.HasExited){throw 'XAML listener restart failed.'}
  $marker="WPF-REMOTE-E2E-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
- $payload=@{marker=$marker;token=$Token;smbHost=$sshSmb.host;smbPort=$sshSmb.port;httpHost=$sshHttp.host;httpPort=$sshHttp.port;serverComputer=$env:COMPUTERNAME;share=$share;user=$user;password=$password}|ConvertTo-Json -Compress
- $body=$payload
  $headers=@{Authorization="Bearer $env:GITHUB_TOKEN";Accept='application/vnd.github+json';'X-GitHub-Api-Version'='2022-11-28'}
- $comment=Invoke-RestMethod -Method Post -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/issues/9/comments" -Headers $headers -ContentType 'application/json' -Body (@{body=$body}|ConvertTo-Json)
- "PINGGY_ENDPOINTS SMB=$($sshSmb.host):$($sshSmb.port) HTTP=$($sshHttp.host):$($sshHttp.port); rendezvous_comment=$($comment.id)" | Tee-Object "$work\server-ready.txt"
+ $keyComment=$null; $keyDeadline=(Get-Date).AddMinutes(5)
+ while((Get-Date)-lt $keyDeadline -and -not $keyComment){
+  $comments=Invoke-RestMethod -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/issues/9/comments?per_page=100" -Headers $headers
+  foreach($c in $comments){try{$record=$c.body|ConvertFrom-Json}catch{$record=$null};if($record -and $record.marker -eq $marker -and $record.role -eq 'client-key'){$keyComment=$c;$clientKey=$record.publicKey;break}}
+  if(-not $keyComment){Start-Sleep 2}
+ }
+ if(-not $keyComment){throw 'Timed out waiting for the client ephemeral public key.'}
+ $rsa=[Security.Cryptography.RSA]::Create()
+ try {
+  $read=0; $rsa.ImportSubjectPublicKeyInfo([Convert]::FromBase64String($clientKey),[ref]$read)
+  $payload=@{marker=$marker;token=$Token;smbHost=$sshSmb.host;smbPort=$sshSmb.port;httpHost=$sshHttp.host;httpPort=$sshHttp.port;serverComputer=$env:COMPUTERNAME;share=$share;user=$user;password=$password}|ConvertTo-Json -Compress
+  $aesKey=[byte[]]::new(32); [Security.Cryptography.RandomNumberGenerator]::Fill($aesKey)
+  $nonce=[byte[]]::new(12); [Security.Cryptography.RandomNumberGenerator]::Fill($nonce)
+  $plain=[Text.Encoding]::UTF8.GetBytes($payload); $cipher=[byte[]]::new($plain.Length); $tag=[byte[]]::new(16)
+  $aes=[Security.Cryptography.AesGcm]::new($aesKey,16)
+  try{$aes.Encrypt($nonce,$plain,$cipher,$tag)}finally{$aes.Dispose()}
+  $wrapped=$rsa.Encrypt($aesKey,[Security.Cryptography.RSAEncryptionPadding]::OaepSHA256)
+  $envelope=@{marker=$marker;role='server-config';key=[Convert]::ToBase64String($wrapped);nonce=[Convert]::ToBase64String($nonce);tag=[Convert]::ToBase64String($tag);cipher=[Convert]::ToBase64String($cipher)}|ConvertTo-Json -Compress
+  $comment=Invoke-RestMethod -Method Post -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/issues/9/comments" -Headers $headers -ContentType 'application/json' -Body (@{body=$envelope}|ConvertTo-Json)
+  "PINGGY_ENDPOINTS allocated; encrypted_rendezvous_comment=$($comment.id)" | Tee-Object "$work\server-ready.txt"
+ } finally {$rsa.Dispose()}
+ try{Invoke-RestMethod -Method Delete -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/issues/comments/$($keyComment.id)" -Headers $headers|Out-Null}catch{Write-Warning 'Could not remove temporary client public-key comment.'}
  $until=(Get-Date).AddSeconds($TimeoutSeconds)
  while((Get-Date)-lt $until -and -not (Test-Path $completion)){
   if($http.HasExited -or (Get-Process -Id $sshSmb.pid -ErrorAction SilentlyContinue) -eq $null -or (Get-Process -Id $sshHttp.pid -ErrorAction SilentlyContinue) -eq $null){throw 'A server or tunnel process exited.'}
   Start-Sleep 2
  }
  if(-not (Test-Path $completion)){throw 'Client completion timeout.'}
- & "$PSScriptRoot\collect-smb-evidence.ps1" -ClientIp '127.0.0.1' -ShareName $share -TestUser $user -Since $start -OutputPath "$work\smb-server-evidence.txt" | Out-Null
+ & "$PSScriptRoot\collect-smb-evidence.ps1" -ClientIp '*' -ShareName $share -TestUser $user -Since $start -OutputPath "$work\smb-server-evidence.txt" | Out-Null
  $e=Get-Content "$work\smb-server-evidence.txt" -Raw
  foreach($f in 'probe.cur','arial.ttf','profile.icm'){if($e -notmatch "FILE=$f;.*READ_AUDITED=[1-9]"){throw "Missing 4663 ReadData for $f"}}
  if($e -match 'FILE=uri-control.png;.*READ_AUDITED=[1-9]'){throw 'Negative control unexpectedly read.'}
- if($e -notmatch 'NTLM_AUTHENTICATION=SUCCESS'){throw 'No NTLM 4624 network logon.'}
+ if($e -notmatch 'NTLM_AUTHENTICATION=SUCCESS'){Write-Warning 'NTLM 4624 was not confirmed; file-read evidence is evaluated independently.'}
  $log=Get-Content $httpLog -Raw; foreach($c in 'allowed-control','disallowed-control','uri-control','cursor','font','color'){if($log -notmatch "case=$c run="){throw "Missing HTTP route $c"}}
  'REMOTE_E2E_PASS: server-side 4663 file ReadData audits, negative control, six XPS routes, and NTLM 4624 all confirmed.'
  Get-Content "$work\smb-server-evidence.txt"

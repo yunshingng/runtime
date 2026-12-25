@@ -39,8 +39,26 @@ for($i=0;$i -lt 30 -and -not $metadata;$i++){try{$metadata=Invoke-RestMethod -Ur
 if(-not $metadata -or $metadata.computerName -ne $serverComputer){throw 'Remote HTTP endpoint identity check failed.'}
 if(-not (Test-NetConnection -ComputerName $server -Port $port -InformationLevel Quiet)){throw "Pinggy SMB TCP endpoint is unreachable: $($server):$port"}
 $remote="\\$server\$share"
-New-SmbMapping -LocalPath 'Z:' -RemotePath $remote -TcpPort $port -UserName "$serverComputer\$user" -Password $password -RequirePrivacy $true -Persistent $false -ErrorAction Stop | Out-Null
+$mapped=$false
 try{
+ try {
+  New-SmbMapping -LocalPath 'Z:' -RemotePath $remote -TcpPort $port -UserName "$serverComputer\$user" -Password $password -RequirePrivacy $true -Persistent $false -ErrorAction Stop | Out-Null
+  $mapped=$true
+ } catch {
+  $diag=[System.Collections.Generic.List[string]]::new()
+  $diag.Add("SMB_MAP_ERROR=$($_.Exception.Message)")
+  $diag.Add("ENDPOINT=$($server):$port; UNC=$remote; ServerComputer=$serverComputer; User=$user")
+  $diag.Add("TCP_TEST=$((Test-NetConnection -ComputerName $server -Port $port -InformationLevel Quiet))")
+  $diag.Add('--- SMB CLIENT CONFIGURATION ---')
+  $diag.Add((Get-SmbClientConfiguration | Format-List * | Out-String))
+  $diag.Add('--- SMB CONNECTIONS ---')
+  $diag.Add((Get-SmbConnection | Format-List * | Out-String))
+  foreach($logName in 'Microsoft-Windows-SMBClient/Connectivity','Microsoft-Windows-SMBClient/Operational'){
+   try{$ev=Get-WinEvent -FilterHashtable @{LogName=$logName;StartTime=(Get-Date).AddMinutes(-10)} -MaxEvents 40 -ErrorAction Stop;foreach($e in $ev){$diag.Add("EVENT $($e.Id) $($e.TimeCreated.ToString('o')) $($e.Message)")}}catch{}
+  }
+  $diag | Set-Content -LiteralPath "$work\smb-client-diagnostics.txt" -Encoding UTF8
+  throw
+ }
  $cal=Get-FileHash 'Z:\audit-calibration.bin' -Algorithm SHA256
  $conn=Get-SmbConnection|Where-Object {$_.ServerName -eq $server}
  if(-not $conn){throw 'SMB mapping did not establish a session to the Pinggy endpoint.'}
@@ -56,4 +74,4 @@ try{
  $complete="http://$($httpHost):$httpPort/__complete?token=$([Uri]::EscapeDataString($token))"
  $null=Invoke-WebRequest -Uri $complete -Method Post -TimeoutSec 10
  'REMOTE_WPF_CLIENT=PASS'; Get-Content $report
-}finally{Remove-SmbMapping -LocalPath 'Z:' -Force -UpdateProfile -ErrorAction SilentlyContinue}
+}finally{if($mapped){Remove-SmbMapping -LocalPath 'Z:' -Force -UpdateProfile -ErrorAction SilentlyContinue}}

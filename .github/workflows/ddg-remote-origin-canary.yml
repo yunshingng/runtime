@@ -11,6 +11,7 @@ name: DuckDuckGo Remote Origin Canary
       - "ddg-bridge-proof/scripts/probe-external-content-svg.mjs"
       - "ddg-bridge-proof/scripts/probe-live-android-config.mjs"
       - "ddg-bridge-proof/scripts/probe-search-norw-xss.mjs"
+      - "ddg-bridge-proof/scripts/probe-proxy-50x-xss.mjs"
 
 permissions:
   contents: read
@@ -47,6 +48,11 @@ jobs:
           npm install --no-save playwright
           npx playwright install --with-deps chromium
 
+      - name: Single historical proxy 50x XSS canary
+        run: |
+          set -euo pipefail
+          node ddg-bridge-proof/scripts/probe-proxy-50x-xss.mjs
+
       - name: Single historical norw XSS canary
         run: |
           set -euo pipefail
@@ -73,6 +79,6 @@ jobs:
             echo "## Evidence boundary"
             echo "- Reads the public production Android config endpoint and records only relevant feature settings."
             echo "- Makes one benign request to the in-scope external-content.duckduckgo.com image proxy."
-            echo "- The norw and SVG probes use inert local DOM markers; they read no cookies, storage, account data, or tokens."
+            echo "- The proxy 50x, norw, and SVG probes use inert local DOM markers; they read no cookies, storage, account data, or tokens."
             echo "- This does not claim token extraction or native callback delivery."
           } >> "$GITHUB_STEP_SUMMARY"

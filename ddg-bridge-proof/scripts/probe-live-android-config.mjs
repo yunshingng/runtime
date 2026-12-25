@@ -17,6 +17,8 @@ const result = {
   topLevelKeys: [],
   messageBridge: null,
   navigatorInterface: null,
+  privacyProFeature: null,
+  duckAISubscriptionMessaging: null,
   evaluatedHostPolicy: [],
   error: null,
 };
@@ -124,8 +126,36 @@ try {
 
   const messageBridge = features.messageBridge;
   const navigatorInterface = features.navigatorInterface;
+  const privacyPro = features.privacyPro;
   result.messageBridge = pick(messageBridge);
   result.navigatorInterface = pick(navigatorInterface);
+  if (privacyPro && typeof privacyPro === "object") {
+    const toggle = privacyPro.features?.duckAISubscriptionMessaging ?? null;
+    result.privacyProFeature = {
+      state: privacyPro.state ?? null,
+      minSupportedVersion: privacyPro.minSupportedVersion ?? null,
+      maxSupportedVersion: privacyPro.maxSupportedVersion ?? null,
+      features: Object.keys(privacyPro.features ?? {}).sort(),
+    };
+    result.duckAISubscriptionMessaging = toggle ? {
+      state: toggle.state ?? null,
+      minSupportedVersion: toggle.minSupportedVersion ?? null,
+      maxSupportedVersion: toggle.maxSupportedVersion ?? null,
+      rollout: toggle.rollout ?? null,
+      targets: toggle.targets ?? [],
+      exceptions: toggle.exceptions ?? [],
+    } : {
+      present: false,
+      codeDefault: "TRUE (RealSubscriptions.kt)",
+    };
+  } else {
+    result.privacyProFeature = null;
+    result.duckAISubscriptionMessaging = {
+      present: false,
+      codeDefault: "TRUE (RealSubscriptions.kt)",
+      note: "No privacyPro feature entry in the public Android config payload",
+    };
+  }
 
   const hosts = [
     "duckduckgo.com",

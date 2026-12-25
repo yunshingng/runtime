@@ -109,7 +109,7 @@ try {
  $traceStarted=$true
  $etwCalibrationName='audit-etw-calibration-' + [Guid]::NewGuid().ToString('N') + '.bin'
  [IO.File]::WriteAllBytes((Join-Path $root $etwCalibrationName),[Text.Encoding]::UTF8.GetBytes('Kernel file ETW calibration ' + [Guid]::NewGuid().ToString('N')))
- $etwCalibrationRemote="$remoteShare/$etwCalibrationName"
+ $etwCalibrationRemote="$remoteShare\$etwCalibrationName"
  $etwCalibrationBytes=[IO.File]::ReadAllBytes($etwCalibrationRemote)
  if($etwCalibrationBytes.Length -lt 16){throw 'ETW SMB calibration read returned too few bytes.'}
  $calibrationBytes=[IO.File]::ReadAllBytes("$remoteShare\audit-calibration.bin")
@@ -175,6 +175,10 @@ try {
    $operationEnds[$data['Irp']]=$data['Status']
   }
  }
+ $clientText=Get-Content -LiteralPath $clientReport -Raw
+ $runMatch=[regex]::Match($clientText,'XPS_HYPERLINK_DISPATCH=allowed-control uri=[^?]+\?run=([a-f0-9]+)')
+ if(-not $runMatch.Success){throw 'Could not recover XPS run ID from client report.'}
+ $runId=$runMatch.Groups[1].Value
  $etwSummary=[System.Collections.Generic.List[string]]::new()
  $etwSummary.Add("ETW_PROVIDER=Microsoft-Windows-Kernel-File; RUN_ID=$runId")
  $etwSummary.Add("ETW_READ_EVENTS=$($readOps.Count); ETW_FILE_NAME_EVENTS=$($fileNames.Count); ETW_OPERATION_ENDS=$($operationEnds.Count)")
@@ -183,9 +187,37 @@ try {
   $successful=@()
   foreach($op in $assetReads){
    $status=$operationEnds[$op.Irp]
-   $statusValue=$null
-   if($status -match '^0x'){[void][uint32]::TryParse($status.Substring(2),[Globalization.NumberStyles]::HexNumber,[Globalization.CultureInfo]::InvariantCulture,[ref]$statusValue)}
-   elseif($status -match '^\d+
+   [uint32]$statusValue=0
+   $hasStatus=-not [string]::IsNullOrEmpty([string]$status)
+   if($status -match '^0x([0-9a-fA-F]+)$'){
+    [void][uint32]::TryParse($Matches[1],[Globalization.NumberStyles]::HexNumber,[Globalization.CultureInfo]::InvariantCulture,[ref]$statusValue)
+   } elseif($status -match '^\d+$'){
+    $statusValue=[uint32]$status
+   }
+   if($hasStatus -and $statusValue -eq 0){$successful += $op}
+   $etwSummary.Add("ETW_READ file=$($fileNames[$op.FileKey]) fileKey=$($op.FileKey) irp=$($op.Irp) requestedBytes=$($op.IOSize) status=$status processId=$($op.ProcessId)")
+  }
+  $totalBytes=0L
+  foreach($op in $successful){$totalBytes += [int64]$op.IOSize}
+  $etwSummary.Add("ETW_FILE=$asset; READ_EVENTS=$($assetReads.Count); SUCCESSFUL_READS=$($successful.Count); REQUESTED_BYTES=$totalBytes")
+ }
+ $etwReport=Join-Path $work 'kernel-file-read-evidence.txt'
+ $etwSummary | Set-Content -LiteralPath $etwReport -Encoding UTF8
+ Get-Content -LiteralPath $etwReport
+ $calibrationEtw=($etwSummary | Where-Object {$_ -match "ETW_FILE=$([regex]::Escape($etwCalibrationName));"})
+ if($calibrationEtw -notmatch 'SUCCESSFUL_READS=([1-9][0-9]*)'){throw 'Kernel-File ETW calibration did not record a successful read for a known SMB read. Cannot claim ETW file-read proof.'}
+ $successfulByAsset=@{}
+ foreach($asset in 'probe.cur','arial.ttf','profile.icm','uri-control.png'){
+  $line=$etwSummary | Where-Object {$_ -match "ETW_FILE=$([regex]::Escape($asset));"}
+  $count=0
+  if($line -match 'SUCCESSFUL_READS=(\d+)'){$count=[int]$Matches[1]}
+  $successfulByAsset[$asset]=$count
+ }
+ if(($successfulByAsset['probe.cur'] -lt 1) -or ($successfulByAsset['arial.ttf'] -lt 1) -or ($successfulByAsset['profile.icm'] -lt 1)){
+  throw 'Kernel-File ETW did not observe successful reads for all three suspected TypeConverter resources.'
+ }
+ if($successfulByAsset['uri-control.png'] -gt 0){throw 'Kernel-File ETW unexpectedly observed an ImageSource negative-control file read.'}
+
  $httpText=Get-Content -LiteralPath $httpLog -Raw
  foreach($case in 'allowed-control','disallowed-control','uri-control','cursor','font','color'){
   if($httpText -notmatch "case=$case run="){throw "Missing HTTP request for XPS route $case"}

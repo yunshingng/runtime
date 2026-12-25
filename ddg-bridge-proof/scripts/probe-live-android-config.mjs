@@ -17,8 +17,77 @@ const result = {
   topLevelKeys: [],
   messageBridge: null,
   navigatorInterface: null,
+  evaluatedHostPolicy: [],
   error: null,
 };
+
+// Mirrors Content Scope Scripts matchHostname semantics:
+// exact host or a child separated by a dot.
+function matchesHost(host, configuredDomain) {
+  return typeof configuredDomain === "string" &&
+    (host === configuredDomain || host.endsWith("." + configuredDomain));
+}
+
+// Mirrors isUnprotectedDomain: walk from the full host toward its registrable
+// parents and check the feature exception list at every level.
+function isExcepted(host, exceptions) {
+  const parts = host.split(".");
+  if (parts.length === 1) {
+    return exceptions.some((entry) => entry.domain === host);
+  }
+  while (parts.length > 1) {
+    const candidate = parts.join(".");
+    if (exceptions.some((entry) => entry.domain === candidate)) return true;
+    parts.shift();
+  }
+  return false;
+}
+
+// Mirrors ConfigFeature domain-rule matching and ordered JSON patch application.
+function evaluateSubscriptions(host, feature) {
+  const settings = feature?.settings ?? {};
+  const rules = Array.isArray(settings.domains) ? settings.domains : [];
+  const matched = rules.filter((rule) => {
+    const domainValues = Array.isArray(rule.domain) ? rule.domain : [rule.domain];
+    return domainValues.some((domain) => matchesHost(host, domain));
+  });
+  let value = settings.subscriptions ?? null;
+
+  for (const rule of matched) {
+    for (const patch of rule.patchSettings ?? []) {
+      if (patch.path === "/subscriptions" &&
+          (patch.op === "replace" || patch.op === "add")) {
+        value = patch.value;
+      }
+    }
+  }
+
+  return {
+    defaultValue: settings.subscriptions ?? null,
+    matchedRules: matched.map((rule) => rule.domain ?? null),
+    finalValue: value,
+    enabled: value === "enabled",
+  };
+}
+
+function evaluateNavigatorInterface(host, feature) {
+  const settings = feature?.settings ?? {};
+  const domains = Array.isArray(settings.privilegedDomains)
+    ? settings.privilegedDomains
+    : [];
+  const matched = domains
+    .filter((entry) => matchesHost(host, entry.domain))
+    .map((entry) => entry.domain);
+  const excepted = isExcepted(host, feature?.exceptions ?? []);
+  const featureEnabled = feature?.state === "enabled" && !excepted;
+  return {
+    featureState: feature?.state ?? null,
+    minSupportedVersion: feature?.minSupportedVersion ?? null,
+    excepted,
+    matchedPrivilegedDomains: matched,
+    privilegedBridgeAvailable: featureEnabled && matched.length > 0,
+  };
+}
 
 try {
   const response = await fetch(url, { headers, redirect: "follow" });
@@ -26,7 +95,7 @@ try {
   result.contentType = response.headers.get("content-type");
   result.etag = response.headers.get("etag");
   result.lastModified = response.headers.get("last-modified");
-  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  if (!response.ok) throw new Error("HTTP " + response.status);
 
   const body = await response.json();
   result.version = body.version ?? null;
@@ -53,8 +122,40 @@ try {
     };
   };
 
-  result.messageBridge = pick(features.messageBridge);
-  result.navigatorInterface = pick(features.navigatorInterface);
+  const messageBridge = features.messageBridge;
+  const navigatorInterface = features.navigatorInterface;
+  result.messageBridge = pick(messageBridge);
+  result.navigatorInterface = pick(navigatorInterface);
+
+  const hosts = [
+    "duckduckgo.com",
+    "sub.duckduckgo.com",
+    "start.duckduckgo.com",
+    "external-content.duckduckgo.com",
+    "internalapps.duckduckgo.com",
+    "nested.internalapps.duckduckgo.com",
+    "duck.ai",
+    "sub.duck.ai",
+    "example.com",
+  ];
+
+  result.evaluatedHostPolicy = hosts.map((host) => {
+    const messageBridgeExcepted = isExcepted(host, messageBridge?.exceptions ?? []);
+    const navigator = evaluateNavigatorInterface(host, navigatorInterface);
+    const subscriptions = evaluateSubscriptions(host, messageBridge);
+    return {
+      host,
+      messageBridgeEnabled:
+        messageBridge?.state === "enabled" && !messageBridgeExcepted,
+      messageBridgeExcepted,
+      subscriptions,
+      navigatorInterface: navigator,
+      nativeDispatcherRegistrableDomain:
+        host === "duckduckgo.com" || host.endsWith(".duckduckgo.com")
+          ? "duckduckgo.com (passes handler eTLD+1 allowlist)"
+          : null,
+    };
+  });
 } catch (error) {
   result.error = String(error);
 }

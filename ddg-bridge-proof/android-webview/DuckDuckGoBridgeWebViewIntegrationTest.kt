@@ -23,7 +23,6 @@ import com.duckduckgo.contentscopescripts.api.ContentScopeJsMessageHandlersPlugi
 import com.duckduckgo.contentscopescripts.impl.ContentScopeScriptsFeature
 import com.duckduckgo.contentscopescripts.impl.CoreContentScopeScripts
 import com.duckduckgo.contentscopescripts.impl.messaging.ContentScopeScriptsJsMessaging
-import com.duckduckgo.di.scopes.ActivityScope
 import com.duckduckgo.duckchat.api.DuckAiHostProvider
 import com.duckduckgo.feature.toggles.api.FakeFeatureToggleFactory
 import com.duckduckgo.feature.toggles.api.Toggle.State
@@ -36,6 +35,7 @@ import com.duckduckgo.subscriptions.impl.SubscriptionsManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -74,7 +74,7 @@ class DuckDuckGoBridgeWebViewIntegrationTest {
             webViews.forEach { it.stopLoading(); it.destroy() }
             webViews.clear()
         }
-        appScope.coroutineContext[SupervisorJob]?.let { /* scope is process-local to this test class */ }
+        appScope.cancel()
     }
 
     @Test

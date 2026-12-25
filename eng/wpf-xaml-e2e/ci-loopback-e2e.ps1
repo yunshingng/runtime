@@ -102,9 +102,11 @@ try {
  & logman.exe start $smbEtwSession -p '{D48CE617-33A2-4BC3-A5C7-11AA4F29619E}' 0x3 5 -o $smbEtw -ets | Out-Null
  if($LASTEXITCODE -ne 0){throw "Could not start SMBServer ETW session: $LASTEXITCODE"}
  $smbEtwStarted=$true
- # Positive control: force one known SMB file read while the server ETW trace is active.
- $etwCalibrationBytes=[IO.File]::ReadAllBytes("\\127.0.0.1\$share\audit-calibration.bin")
- if($etwCalibrationBytes.Length -le 0){throw 'SMB ETW positive-control calibration read returned no bytes.'}
+ # Positive control: create a fresh file after tracing starts, then read it through SMB.
+ $etwCalibrationPath=Join-Path $root 'audit-calibration-etw.bin'
+ [IO.File]::WriteAllBytes($etwCalibrationPath,[byte[]](1..255))
+ $etwCalibrationBytes=[IO.File]::ReadAllBytes("\\127.0.0.1\$share\audit-calibration-etw.bin")
+ if($etwCalibrationBytes.Length -ne 255){throw "SMB ETW positive-control calibration read returned $($etwCalibrationBytes.Length) bytes, expected 255."}
  $assembly=Join-Path $PSScriptRoot 'src\bin\Release\net10.0-windows\WpfXpsUncE2E.dll'
  if(-not (Test-Path $assembly)){throw "Built harness not found: $assembly"}
  & dotnet $assembly --smb-host 127.0.0.1 --share $share --test-user $env:USERNAME --xaml-base-url http://127.0.0.1:8765/ --work-dir $work --report $clientReport --http-log $httpLog --auto-ui --ci-allow-elevated
@@ -137,7 +139,7 @@ try {
  }
  $fileByGuid=@{}
  $etwCounts=@{}
- foreach($name in 'probe.cur','arial.ttf','profile.icm','uri-control.png','audit-calibration.bin'){
+ foreach($name in 'probe.cur','arial.ttf','profile.icm','uri-control.png','audit-calibration-etw.bin'){
   $etwCounts[$name]=[pscustomobject]@{ReadDataOpens=0;ReadResponses=0;Bytes=0}
  }
  foreach($event in ($etwEvents|Where-Object {$_.Id -eq 108})){
@@ -181,7 +183,7 @@ try {
  }
  $etwLines | Set-Content -LiteralPath $smbEtwReport -Encoding UTF8
  Get-Content -LiteralPath $smbEtwReport
- if($etwCounts['audit-calibration.bin'].Bytes -le 0){throw 'SMBServer ETW failed to observe the positive-control calibration READ response.'}
+ if($etwCounts['audit-calibration-etw.bin'].Bytes -le 0){throw 'SMBServer ETW failed to observe the positive-control calibration READ response.'}
  foreach($name in 'probe.cur','arial.ttf','profile.icm'){
   if($etwCounts[$name].ReadDataOpens -le 0){throw "SMBServer ETW did not confirm a successful CREATE requesting FILE_READ_DATA for $name"}
  }

@@ -6,8 +6,9 @@ New-Item -ItemType Directory -Path $work -Force | Out-Null
 $share='WpfRemoteCI'; $user='WpfXamlCI'; $completion=Join-Path $work 'client-complete.signal'
 $httpLog=Join-Path $work 'xaml-http-requests.txt'; $auditBackup=Join-Path $work 'audit-policy-before.csv'
 $start=Get-Date; $sshSmb=$null; $sshHttp=$null; $http=$null; $shareMade=$false; $userMade=$false; $auditSaved=$false
-$bytes=[byte[]]::new(32); [Security.Cryptography.RandomNumberGenerator]::Fill($bytes)
-$password='Wpf!'+[Convert]::ToHexString($bytes)+'aA1!'
+$seed="$env:GITHUB_REPOSITORY|$env:GITHUB_RUN_ID|$env:GITHUB_RUN_ATTEMPT|wpf-xaml-remote-e2e"
+$hash=[Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($seed))
+$password='Wpf!'+[Convert]::ToHexString($hash).Substring(0,24)+'aA1!'
 $secure=ConvertTo-SecureString $password -AsPlainText -Force
 function Start-Tunnel([int]$localPort,[string]$name) {
  $out=Join-Path $work ($name+'.out'); $err=Join-Path $work ($name+'.err')

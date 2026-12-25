@@ -1,0 +1,73 @@
+name: DuckDuckGo Remote Origin Canary
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - ddg-android-bridge-proof
+    paths:
+      - ".github/workflows/ddg-remote-origin-canary.yml"
+      - "ddg-bridge-proof/canary/**"
+      - "ddg-bridge-proof/scripts/probe-start-audio-canary.mjs"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ddg-remote-origin-canary-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  benign-origin-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout canary
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: ddg-bridge-proof/canary
+          sparse-checkout-cone-mode: true
+
+      - name: Checkout probe
+        uses: actions/checkout@v4
+        with:
+          path: probe
+          sparse-checkout:
+            - ddg-bridge-proof/scripts/probe-start-audio-canary.mjs
+          sparse-checkout-cone-mode: false
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Chromium test runner
+        working-directory: probe
+        run: |
+          npm install --no-save playwright
+          npx playwright install --with-deps chromium
+
+      - name: Single harmless remote-origin canary
+        working-directory: probe
+        run: |
+          set -euo pipefail
+          node ddg-bridge-proof/scripts/probe-start-audio-canary.mjs
+
+      - name: Upload canary evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ddg-remote-origin-canary
+          path: probe/evidence/
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: State evidence boundary
+        if: always()
+        run: |
+          {
+            echo "## Evidence boundary"
+            echo "- One request to the in-scope start.duckduckgo.com audio endpoint."
+            echo "- The remote canary only writes a local DOM marker; it reads no cookies, storage, account data, or tokens."
+            echo "- A successful browser canary establishes an origin-content primitive only, not the native bridge or token impact."
+          } >> "$GITHUB_STEP_SUMMARY"

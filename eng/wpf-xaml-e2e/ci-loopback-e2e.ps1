@@ -19,12 +19,14 @@ $start=Get-Date
 $testUser='WpfXpsCIUser'
 $account="$env:COMPUTERNAME\$testUser"
 $testPassword=$null
+$plainPassword=$null
 $pngBase64='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/XwAAAABJRU5ErkJggg=='
 New-Item -ItemType Directory -Path $work -Force | Out-Null
 if(Get-SmbShare -Name $share -ErrorAction SilentlyContinue){throw "Unexpected pre-existing share $share"}
 if(Get-LocalUser -Name $testUser -ErrorAction SilentlyContinue){throw "Unexpected pre-existing local user $testUser"}
 try {
- $testPassword=ConvertTo-SecureString ("WpfXps-" + [Guid]::NewGuid().ToString('N') + "-Aa1!") -AsPlainText -Force
+ $plainPassword="WpfXps-" + [Guid]::NewGuid().ToString('N') + "-Aa1!"
+ $testPassword=ConvertTo-SecureString $plainPassword -AsPlainText -Force
  New-LocalUser -Name $testUser -Password $testPassword -PasswordNeverExpires -AccountNeverExpires -Description 'Disposable CI SMB authentication identity' | Out-Null
  $userCreated=$true
  New-Item -ItemType Directory -Path $root -Force | Out-Null
@@ -80,8 +82,9 @@ try {
  $localUser=Get-LocalUser -Name $testUser
  "CI_SMB_TEST_ACCOUNT=$account; Enabled=$($localUser.Enabled); PasswordRequired=$($localUser.PasswordRequired); SID=$($localUser.SID.Value)"
  try {
-  $null=New-SmbMapping -RemotePath $remoteShare -UserName $account -Password $testPassword -Persistent:$false -ErrorAction Stop
+  $null=New-SmbMapping -RemotePath $remoteShare -UserName $account -Password $plainPassword -Persistent:$false -ErrorAction Stop
   $mappingCreated=$true
+  $plainPassword=$null
  } catch {
   "CI_SMB_MAPPING_ERROR=$($_.Exception.Message)"
   $failed=@(Get-WinEvent -FilterHashtable @{LogName='Security';Id=4625;StartTime=(Get-Date).AddMinutes(-2)} -ErrorAction SilentlyContinue | Select-Object -First 10)
@@ -92,6 +95,7 @@ try {
     "CI_SMB_4625=Target=$($d.TargetDomainName)\\$($d.TargetUserName); Status=$($d.Status); SubStatus=$($d.SubStatus); FailureReason=$($d.FailureReason); LogonType=$($d.LogonType); Ip=$($d.IpAddress); Process=$($d.LogonProcessName); Package=$($d.AuthenticationPackageName)"
    }
   }
+  $plainPassword=$null
   throw
  }
  "CI_SMB_MAPPING=ESTABLISHED; RemotePath=$remoteShare; Identity=$account"

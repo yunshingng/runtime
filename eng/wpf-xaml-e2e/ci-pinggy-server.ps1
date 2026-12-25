@@ -14,6 +14,10 @@ $smbConfigBefore=Get-SmbServerConfiguration
 $strictNameCheckingBefore=[bool]$smbConfigBefore.EnableStrictNameChecking
 $nameHardeningBefore=[uint32]$smbConfigBefore.SmbServerNameHardeningLevel
 $smbNameConfigChanged=$false
+$serverParamPath='HKLM:\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters'
+$registryAliasChanged=$false
+$hadDisableStrictRegistry=$false; $oldDisableStrictRegistry=$null
+$hadOptionalNames=$false; $oldOptionalNames=@()
 $askpassCandidates=@(
  (Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'),
  (Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe')
@@ -143,6 +147,27 @@ try {
  if(-not $ready){throw 'Local XAML HTTP listener failed.'}
  Write-Host 'Opening SMB TCP tunnel through Pinggy.'
  $sshSmb=Start-Tunnel 445 'pinggy-smb'
+ $serverParams=Get-ItemProperty -Path $serverParamPath
+ $hadDisableStrictRegistry=$null -ne $serverParams.PSObject.Properties['DisableStrictNameChecking']
+ $hadOptionalNames=$null -ne $serverParams.PSObject.Properties['OptionalNames']
+ if($hadDisableStrictRegistry){$oldDisableStrictRegistry=[int]$serverParams.DisableStrictNameChecking}
+ if($hadOptionalNames){$oldOptionalNames=@($serverParams.OptionalNames | Where-Object {$_})}
+ $optionalNames=@($oldOptionalNames)
+ if($optionalNames -notcontains [string]$sshSmb.host){$optionalNames+= [string]$sshSmb.host}
+ New-ItemProperty -Path $serverParamPath -Name DisableStrictNameChecking -PropertyType DWord -Value 1 -Force | Out-Null
+ New-ItemProperty -Path $serverParamPath -Name OptionalNames -PropertyType MultiString -Value ([string[]]$optionalNames) -Force | Out-Null
+ $registryAliasChanged=$true
+ Restart-Service -Name LanmanServer -Force -ErrorAction Stop
+ (Get-Service LanmanServer).WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Running,[TimeSpan]::FromSeconds(30))
+ Get-SmbShare -Name $share -ErrorAction Stop | Out-Null
+ "SMB_ALIAS_REGISTRATION=PASS; Alias=$($sshSmb.host); OptionalNames=$($optionalNames -join ','); DisableStrictNameChecking=1" | Tee-Object "$work\smb-alias-registry-proof.txt"
+ $localAliasMapped=$false
+ try{
+  New-SmbMapping -LocalPath 'Y:' -RemotePath "\\127.0.0.1\$share" -UserName "$env:COMPUTERNAME\$user" -Password $password -RequirePrivacy $true -Persistent $false -ErrorAction Stop | Out-Null
+  $localAliasMapped=$true
+  $localAliasHash=Get-FileHash 'Y:\audit-calibration.bin' -Algorithm SHA256
+  "POST_RESTART_LOCAL_SMB_CALIBRATION=PASS; SHA256=$($localAliasHash.Hash)" | Add-Content -LiteralPath "$work\local-smb-proof.txt"
+ } finally {if($localAliasMapped){Remove-SmbMapping -LocalPath 'Y:' -Force -UpdateProfile -ErrorAction SilentlyContinue}}
  $finger=(& ssh-keygen.exe -lf $known 2>&1 | Out-String)
  if($finger -notmatch 'SHA256:nFd5rfJMGuZXvfeRzJ/BtT3TfksAxTWMajcrHRcI7AM'){throw "Pinggy SSH host fingerprint mismatch after first handshake: $finger"}
  Write-Host 'Opening XAML HTTP TCP tunnel through Pinggy.'
@@ -215,6 +240,11 @@ try {
   Set-SmbServerConfiguration -EnableStrictNameChecking $strictNameCheckingBefore -SmbServerNameHardeningLevel $nameHardeningBefore -Force -ErrorAction SilentlyContinue
  }
  if($shareMade){Remove-SmbShare -Name $share -Force -ErrorAction SilentlyContinue}
+ if($registryAliasChanged){
+  if($hadDisableStrictRegistry){New-ItemProperty -Path $serverParamPath -Name DisableStrictNameChecking -PropertyType DWord -Value $oldDisableStrictRegistry -Force -ErrorAction SilentlyContinue|Out-Null}else{Remove-ItemProperty -Path $serverParamPath -Name DisableStrictNameChecking -ErrorAction SilentlyContinue}
+  if($hadOptionalNames){New-ItemProperty -Path $serverParamPath -Name OptionalNames -PropertyType MultiString -Value ([string[]]$oldOptionalNames) -Force -ErrorAction SilentlyContinue|Out-Null}else{Remove-ItemProperty -Path $serverParamPath -Name OptionalNames -ErrorAction SilentlyContinue}
+  Restart-Service -Name LanmanServer -Force -ErrorAction SilentlyContinue
+ }
  if($userMade){Remove-LocalUser -Name $user -ErrorAction SilentlyContinue}
  if(Test-Path $root){Remove-Item $root -Recurse -Force -ErrorAction SilentlyContinue}
  if($auditSaved){& auditpol.exe /restore /file:$auditBackup | Out-Null}

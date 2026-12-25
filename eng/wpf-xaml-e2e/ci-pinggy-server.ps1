@@ -10,26 +10,50 @@ $seed="$env:GITHUB_REPOSITORY|$env:GITHUB_RUN_ID|$env:GITHUB_RUN_ATTEMPT|wpf-xam
 $hash=[Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($seed))
 $password='Wpf!'+[Convert]::ToHexString($hash).Substring(0,24)+'aA1!'
 $secure=ConvertTo-SecureString $password -AsPlainText -Force
+$askpassCandidates=@(
+ (Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'),
+ (Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe')
+)
+$csc=$askpassCandidates|Where-Object {Test-Path -LiteralPath $_}|Select-Object -First 1
+if(-not $csc){throw 'Could not locate the .NET Framework C# compiler required for SSH_ASKPASS.'}
+$askpassSource=Join-Path $work 'pinggy-askpass.cs'
+$askpassExe=Join-Path $work 'pinggy-askpass.exe'
+@'
+using System;
+using System.IO;
+public static class PinggyAskPass {
+ public static int Main(string[] args) {
+  try {
+   string log = Environment.GetEnvironmentVariable("WPF_ASKPASS_LOG");
+   if (!String.IsNullOrEmpty(log)) File.AppendAllText(log, DateTime.UtcNow.ToString("o") + Environment.NewLine);
+  } catch { }
+  Console.WriteLine(String.Empty);
+  return 0;
+ }
+}
+'@ | Set-Content -LiteralPath $askpassSource -Encoding ASCII
+& $csc /nologo /target:exe "/out:$askpassExe" $askpassSource
+if($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $askpassExe)){throw 'Failed to compile the SSH_ASKPASS helper.'}
 function Start-Tunnel([int]$localPort,[string]$name) {
  $out=Join-Path $work ($name+'.out'); $err=Join-Path $work ($name+'.err')
  $psi=[System.Diagnostics.ProcessStartInfo]::new()
  $psi.FileName=(Get-Command ssh.exe).Source
  $psi.UseShellExecute=$false; $psi.CreateNoWindow=$true
  $psi.RedirectStandardInput=$true; $psi.RedirectStandardOutput=$true; $psi.RedirectStandardError=$true
+ $psi.Environment['SSH_ASKPASS']=$askpassExe
+ $psi.Environment['SSH_ASKPASS_REQUIRE']='force'
+ $psi.Environment['DISPLAY']='1'
+ $psi.Environment['WPF_ASKPASS_LOG']=Join-Path $work ($name+'-askpass.log')
  $known=Join-Path $work 'known_hosts'
- $arguments=@('-tt','-v','-p','443','-o','ServerAliveInterval=20','-o','ConnectTimeout=20','-o','ExitOnForwardFailure=yes','-o','StrictHostKeyChecking=accept-new',('-o',"UserKnownHostsFile=$known"),'-R',"0:127.0.0.1:$localPort",'tcp@free.pinggy.io')
+ $arguments=@('-v','-p','443','-o','ServerAliveInterval=20','-o','ConnectTimeout=20','-o','ExitOnForwardFailure=yes','-o','PreferredAuthentications=password','-o','PubkeyAuthentication=no','-o','StrictHostKeyChecking=accept-new',('-o',"UserKnownHostsFile=$known"),'-R',"0:127.0.0.1:$localPort",'tcp@free.pinggy.io')
  foreach($arg in $arguments){$psi.ArgumentList.Add($arg)}
  Write-Host "Starting Pinggy SSH reverse tunnel $name -> 127.0.0.1:$localPort"
  $p=[System.Diagnostics.Process]::new(); $p.StartInfo=$psi
  if(-not $p.Start()){throw "Could not start ssh.exe for $name"}
  $outTask=$p.StandardOutput.ReadLineAsync(); $errTask=$p.StandardError.ReadLineAsync()
  $outText=[System.Text.StringBuilder]::new(); $errText=[System.Text.StringBuilder]::new()
- $sentPasswordEnter=$false; $passwordAt=(Get-Date).AddSeconds(2); $until=(Get-Date).AddSeconds(75); $ep=$null
+ $until=(Get-Date).AddSeconds(75); $ep=$null
  while((Get-Date)-lt $until){
-  if(-not $sentPasswordEnter -and (Get-Date)-ge $passwordAt){
-   $p.StandardInput.WriteLine(''); $p.StandardInput.Flush(); $sentPasswordEnter=$true
-   Write-Host 'Sent the documented blank password response to Pinggy SSH.'
-  }
   if($outTask.IsCompleted){
    $line=$outTask.GetAwaiter().GetResult()
    if($null -ne $line){[void]$outText.AppendLine($line);Add-Content -LiteralPath $out -Value $line;$outTask=$p.StandardOutput.ReadLineAsync()}

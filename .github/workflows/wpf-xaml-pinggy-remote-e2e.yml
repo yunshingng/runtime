@@ -28,9 +28,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $ErrorActionPreference='Stop'
-          $seed="$env:GITHUB_REPOSITORY|$env:GITHUB_RUN_ID|$env:GITHUB_RUN_ATTEMPT|wpf-xaml-remote-e2e-token"
-          $hash=[Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($seed))
-          $token=[Convert]::ToHexString($hash).Substring(0,32)
+$token=[Guid]::NewGuid().ToString('N')
           & .\eng\wpf-xaml-e2e\ci-pinggy-server.ps1 -Token $token -TimeoutSeconds 600
           if($LASTEXITCODE -ne 0){throw "Remote server E2E failed: $LASTEXITCODE"}
       - name: Upload server-side audit evidence

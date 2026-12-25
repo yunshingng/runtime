@@ -100,29 +100,10 @@ try {
  $http=Start-Process pwsh -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',$serve,'-SmbHost',$sshSmb.host,'-ShareName',$share,'-Port','8765','-LogPath',$httpLog,'-CompletionToken',$Token,'-CompletionPath',$completion) -PassThru -WindowStyle Hidden
  Start-Sleep 2; if($http.HasExited){throw 'XAML listener restart failed.'}
  $marker="WPF-REMOTE-E2E-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
- $headers=@{Authorization="Bearer $env:GITHUB_TOKEN";Accept='application/vnd.github+json';'X-GitHub-Api-Version'='2022-11-28'}
- $keyComment=$null; $keyDeadline=(Get-Date).AddMinutes(5)
- while((Get-Date)-lt $keyDeadline -and -not $keyComment){
-  $comments=Invoke-RestMethod -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/issues/9/comments?per_page=100" -Headers $headers
-  foreach($c in $comments){try{$record=$c.body|ConvertFrom-Json}catch{$record=$null};if($record -and $record.marker -eq $marker -and $record.role -eq 'client-key'){$keyComment=$c;$clientKey=$record.publicKey;break}}
-  if(-not $keyComment){Start-Sleep 2}
- }
- if(-not $keyComment){throw 'Timed out waiting for the client ephemeral public key.'}
- $rsa=[Security.Cryptography.RSA]::Create()
- try {
-  $read=0; $rsa.ImportSubjectPublicKeyInfo([Convert]::FromBase64String($clientKey),[ref]$read)
-  $payload=@{marker=$marker;token=$Token;smbHost=$sshSmb.host;smbPort=$sshSmb.port;httpHost=$sshHttp.host;httpPort=$sshHttp.port;serverComputer=$env:COMPUTERNAME;share=$share;user=$user;password=$password}|ConvertTo-Json -Compress
-  $aesKey=[byte[]]::new(32); [Security.Cryptography.RandomNumberGenerator]::Fill($aesKey)
-  $nonce=[byte[]]::new(12); [Security.Cryptography.RandomNumberGenerator]::Fill($nonce)
-  $plain=[Text.Encoding]::UTF8.GetBytes($payload); $cipher=[byte[]]::new($plain.Length); $tag=[byte[]]::new(16)
-  $aes=[Security.Cryptography.AesGcm]::new($aesKey,16)
-  try{$aes.Encrypt($nonce,$plain,$cipher,$tag)}finally{$aes.Dispose()}
-  $wrapped=$rsa.Encrypt($aesKey,[Security.Cryptography.RSAEncryptionPadding]::OaepSHA256)
-  $envelope=@{marker=$marker;role='server-config';key=[Convert]::ToBase64String($wrapped);nonce=[Convert]::ToBase64String($nonce);tag=[Convert]::ToBase64String($tag);cipher=[Convert]::ToBase64String($cipher)}|ConvertTo-Json -Compress
-  $comment=Invoke-RestMethod -Method Post -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/issues/9/comments" -Headers $headers -ContentType 'application/json' -Body (@{body=$envelope}|ConvertTo-Json)
-  "PINGGY_ENDPOINTS allocated; encrypted_rendezvous_comment=$($comment.id)" | Tee-Object "$work\server-ready.txt"
- } finally {$rsa.Dispose()}
- try{Invoke-RestMethod -Method Delete -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/issues/comments/$($keyComment.id)" -Headers $headers|Out-Null}catch{Write-Warning 'Could not remove temporary client public-key comment.'}
+ $config=@{marker=$marker;token=$Token;smbHost=$sshSmb.host;smbPort=$sshSmb.port;httpHost=$sshHttp.host;httpPort=$sshHttp.port;serverComputer=$env:COMPUTERNAME;share=$share;user=$user}|ConvertTo-Json -Compress
+ $configPath=Join-Path $work 'client-config.json'
+ Set-Content -LiteralPath $configPath -Value $config -Encoding UTF8
+ "PINGGY_ENDPOINTS allocated; client config artifact ready." | Tee-Object "$work\server-ready.txt"
  $until=(Get-Date).AddSeconds($TimeoutSeconds)
  while((Get-Date)-lt $until -and -not (Test-Path $completion)){
   if($http.HasExited -or (Get-Process -Id $sshSmb.process.Id -ErrorAction SilentlyContinue) -eq $null -or (Get-Process -Id $sshHttp.process.Id -ErrorAction SilentlyContinue) -eq $null){throw 'A server or tunnel process exited.'}

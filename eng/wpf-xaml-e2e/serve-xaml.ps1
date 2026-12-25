@@ -3,7 +3,9 @@ param(
     [Parameter(Mandatory=$true)][string]$SmbHost,
     [string]$ShareName='WpfAudit',
     [int]$Port=8765,
-    [string]$LogPath='C:\WpfXpsUncLab\xaml-http-requests.txt'
+    [string]$LogPath='C:\WpfXpsUncLab\xaml-http-requests.txt',
+    [string]$CompletionToken='',
+    [string]$CompletionPath=''
 )
 $ErrorActionPreference='Stop'
 $p=New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
@@ -54,12 +56,24 @@ try {
    $case=[IO.Path]::GetFileNameWithoutExtension($path)
    $run=$ctx.Request.QueryString['run']
    "[$((Get-Date).ToString('o'))] REQUEST remote=$remote method=$($ctx.Request.HttpMethod) case=$case run=$run" | Tee-Object -FilePath $LogPath -Append
-   $body=Get-CaseXaml $case
-   if(-not $body -or $ctx.Request.HttpMethod -ne 'GET'){
-    $bytes=[Text.Encoding]::UTF8.GetBytes('Not Found'); $ctx.Response.StatusCode=404; $ctx.Response.ContentType='text/plain'
+   $run=$ctx.Request.QueryString['run']
+   if($path -eq '__metadata' -and $ctx.Request.HttpMethod -eq 'GET' -and $CompletionToken -and $ctx.Request.QueryString['token'] -ceq $CompletionToken){
+    $body=ConvertTo-Json -Compress @{computerName=$env:COMPUTERNAME;shareName=$ShareName}
+    $bytes=[Text.Encoding]::UTF8.GetBytes($body)
+    $ctx.Response.StatusCode=200; $ctx.Response.ContentType='application/json; charset=utf-8'
+   } elseif($path -eq '__complete' -and $ctx.Request.HttpMethod -eq 'POST' -and $CompletionToken -and $ctx.Request.QueryString['token'] -ceq $CompletionToken){
+    if(-not $CompletionPath){throw 'CompletionPath is required for the remote CI completion endpoint.'}
+    [IO.File]::WriteAllText($CompletionPath,"completed=$((Get-Date).ToString('o'))")
+    $bytes=[byte[]]@()
+    $ctx.Response.StatusCode=204; $ctx.Response.ContentType='text/plain'
    } else {
-    $bytes=[Text.Encoding]::UTF8.GetBytes($body); $ctx.Response.StatusCode=200; $ctx.Response.ContentType='application/xaml+xml; charset=utf-8'
-    "[$((Get-Date).ToString('o'))] SERVED case=$case run=$run bytes=$($bytes.Length)" | Add-Content -LiteralPath $LogPath
+    $body=Get-CaseXaml $case
+    if(-not $body -or $ctx.Request.HttpMethod -ne 'GET'){
+     $bytes=[Text.Encoding]::UTF8.GetBytes('Not Found'); $ctx.Response.StatusCode=404; $ctx.Response.ContentType='text/plain'
+    } else {
+     $bytes=[Text.Encoding]::UTF8.GetBytes($body); $ctx.Response.StatusCode=200; $ctx.Response.ContentType='application/xaml+xml; charset=utf-8'
+     "[$((Get-Date).ToString('o'))] SERVED case=$case run=$run bytes=$($bytes.Length)" | Add-Content -LiteralPath $LogPath
+    }
    }
    $ctx.Response.Headers['Cache-Control']='no-store'
    $ctx.Response.Headers['X-Content-Type-Options']='nosniff'

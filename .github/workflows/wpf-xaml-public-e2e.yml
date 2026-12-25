@@ -59,7 +59,11 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          dotnet run --no-build -c Release --project eng/wpf-xaml-e2e/src/WpfXpsUncE2E.csproj -- --validate-xps-only --xaml-base-url http://127.0.0.1:8765/ --work-dir "$env:RUNNER_TEMP\WpfXpsE2E" --report "$env:RUNNER_TEMP\WpfXpsE2E\xps-validation.txt"
+          $harness = Join-Path $env:RUNNER_TEMP 'WpfXamlHarness'
+          $assembly = Join-Path $harness 'src\bin\Release\net10.0-windows\WpfXpsUncE2E.dll'
+          if (-not (Test-Path -LiteralPath $assembly)) { throw "Built harness not found: $assembly" }
+          dotnet $assembly --validate-xps-only --xaml-base-url http://127.0.0.1:8765/ --work-dir "$env:RUNNER_TEMP\WpfXpsE2E" --report "$env:RUNNER_TEMP\WpfXpsE2E\xps-validation.txt"
+          if ($LASTEXITCODE -ne 0) { throw "XPS validation failed: $LASTEXITCODE" }
 
       - name: Upload build and XPS validation evidence
         if: always()

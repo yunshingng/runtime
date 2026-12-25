@@ -10,6 +10,10 @@ $seed="$env:GITHUB_REPOSITORY|$env:GITHUB_RUN_ID|$env:GITHUB_RUN_ATTEMPT|wpf-xam
 $hash=[Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($seed))
 $password='Wpf!'+[Convert]::ToHexString($hash).Substring(0,24)+'aA1!'
 $secure=ConvertTo-SecureString $password -AsPlainText -Force
+$smbConfigBefore=Get-SmbServerConfiguration
+$strictNameCheckingBefore=[bool]$smbConfigBefore.EnableStrictNameChecking
+$nameHardeningBefore=[uint32]$smbConfigBefore.SmbServerNameHardeningLevel
+$smbNameConfigChanged=$false
 $askpassCandidates=@(
  (Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'),
  (Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe')
@@ -97,6 +101,10 @@ try {
  $acct="$env:COMPUTERNAME\$user"
  & icacls.exe $root /grant ($acct+':(OI)(CI)R') /T /C | Out-Null
  if($LASTEXITCODE -ne 0){throw 'icacls failed.'}
+ Set-SmbServerConfiguration -EnableStrictNameChecking $false -SmbServerNameHardeningLevel 0 -Force -ErrorAction Stop
+ $smbNameConfigChanged=$true
+ $smbNameConfigNow=Get-SmbServerConfiguration | Select-Object EnableStrictNameChecking,SmbServerNameHardeningLevel
+ $smbNameConfigNow | Format-List | Out-String | Set-Content -LiteralPath "$work\smb-name-hardening-before-after.txt"
  New-SmbShare -Name $share -Path $root -ReadAccess $acct -CachingMode None -EncryptData $true | Out-Null; $shareMade=$true
  $fwRuleName='WpfRemoteE2E-SMB-445'
  if(-not (Get-NetFirewallRule -DisplayName $fwRuleName -ErrorAction SilentlyContinue)){
@@ -166,6 +174,9 @@ try {
 } finally {
  foreach($p in @($sshSmb.process,$sshHttp.process,$http)){if($p -and -not $p.HasExited){try{$p.Kill($true);$null=$p.WaitForExit(5000)}catch{}}}
  Remove-NetFirewallRule -DisplayName 'WpfRemoteE2E-SMB-445' -ErrorAction SilentlyContinue
+ if($smbNameConfigChanged){
+  Set-SmbServerConfiguration -EnableStrictNameChecking $strictNameCheckingBefore -SmbServerNameHardeningLevel $nameHardeningBefore -Force -ErrorAction SilentlyContinue
+ }
  if($shareMade){Remove-SmbShare -Name $share -Force -ErrorAction SilentlyContinue}
  if($userMade){Remove-LocalUser -Name $user -ErrorAction SilentlyContinue}
  if(Test-Path $root){Remove-Item $root -Recurse -Force -ErrorAction SilentlyContinue}

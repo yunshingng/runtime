@@ -170,9 +170,12 @@ try {
     $execution=$sys.SelectSingleNode("./*[local-name()='Execution']")
     $processId=''
     if($execution){$processId=$execution.GetAttribute('ProcessID')}
+    $timeNode=$sys.SelectSingleNode("./*[local-name()='TimeCreated']")
+    $eventTime=''
+    if($timeNode){$eventTime=$timeNode.GetAttribute('SystemTime')}
    $readOps.Add([pscustomobject]@{
     FileKey=$data['FileKey']; Irp=$data['Irp']; IOSize=$data['IOSize']; FileObject=$data['FileObject'];
-    ProcessId=$processId
+    ProcessId=$processId; Time=$eventTime
    })
   } elseif($eventId -eq 24 -and $data.ContainsKey('Irp')){
    $operationEnds[$data['Irp']]=$data['Status']

@@ -9,6 +9,12 @@ on:
     paths:
       - 'eng/wpf-xaml-e2e/**'
       - '.github/workflows/wpf-xaml-remote-smb-e2e.yml'
+  pull_request:
+    branches:
+      - wpf-xaml-smbserver-etw-proof
+    paths:
+      - 'eng/wpf-xaml-e2e/**'
+      - '.github/workflows/wpf-xaml-public-e2e.yml'
 
 permissions:
   contents: read
@@ -25,7 +31,7 @@ jobs:
       - name: Checkout harness
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.ref_name }}
+          ref: ${{ github.sha }}
           fetch-depth: 1
           sparse-checkout: |
             eng/wpf-xaml-e2e
@@ -59,7 +65,7 @@ jobs:
       - name: Checkout harness
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.ref_name }}
+          ref: ${{ github.sha }}
           fetch-depth: 1
           sparse-checkout: |
             eng/wpf-xaml-e2e

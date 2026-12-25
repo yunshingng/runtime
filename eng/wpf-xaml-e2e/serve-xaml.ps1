@@ -57,7 +57,14 @@ try {
    $run=$ctx.Request.QueryString['run']
    "[$((Get-Date).ToString('o'))] REQUEST remote=$remote method=$($ctx.Request.HttpMethod) case=$case run=$run" | Tee-Object -FilePath $LogPath -Append
    $run=$ctx.Request.QueryString['run']
-   if($path -eq '__metadata' -and $ctx.Request.HttpMethod -eq 'GET' -and $CompletionToken -and $ctx.Request.QueryString['token'] -ceq $CompletionToken){
+   if($path -eq '__status' -and $ctx.Request.HttpMethod -eq 'GET' -and $CompletionToken -and $ctx.Request.QueryString['token'] -ceq $CompletionToken){
+    $caseQuery=$ctx.Request.QueryString['case']; $runQuery=$ctx.Request.QueryString['run']
+    $logText=if(Test-Path -LiteralPath $LogPath){Get-Content -LiteralPath $LogPath -Raw}else{''}
+    $seen=($caseQuery -and $runQuery -and $logText.Contains("case=$caseQuery run=$runQuery",[StringComparison]::OrdinalIgnoreCase))
+    $body=ConvertTo-Json -Compress @{seen=[bool]$seen}
+    $bytes=[Text.Encoding]::UTF8.GetBytes($body)
+    $ctx.Response.StatusCode=200; $ctx.Response.ContentType='application/json; charset=utf-8'
+   } elseif($path -eq '__metadata' -and $ctx.Request.HttpMethod -eq 'GET' -and $CompletionToken -and $ctx.Request.QueryString['token'] -ceq $CompletionToken){
     $body=ConvertTo-Json -Compress @{computerName=$env:COMPUTERNAME;shareName=$ShareName}
     $bytes=[Text.Encoding]::UTF8.GetBytes($body)
     $ctx.Response.StatusCode=200; $ctx.Response.ContentType='application/json; charset=utf-8'

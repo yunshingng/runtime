@@ -7,8 +7,8 @@ name: DuckDuckGo Remote Origin Canary
       - ddg-android-bridge-proof
     paths:
       - ".github/workflows/ddg-remote-origin-canary.yml"
-      - "ddg-bridge-proof/canary/**"
-      - "ddg-bridge-proof/scripts/probe-start-audio-canary.mjs"
+      - "ddg-bridge-proof/canary/external-content-svg-canary.svg"
+      - "ddg-bridge-proof/scripts/probe-external-content-svg.mjs"
 
 permissions:
   contents: read
@@ -40,10 +40,10 @@ jobs:
           npm install --no-save playwright
           npx playwright install --with-deps chromium
 
-      - name: Single harmless remote-origin canary
+      - name: Single harmless external-content SVG canary
         run: |
           set -euo pipefail
-          node ddg-bridge-proof/scripts/probe-start-audio-canary.mjs
+          node ddg-bridge-proof/scripts/probe-external-content-svg.mjs
 
       - name: Upload canary evidence
         if: always()
@@ -59,7 +59,7 @@ jobs:
         run: |
           {
             echo "## Evidence boundary"
-            echo "- One request to the in-scope start.duckduckgo.com audio endpoint."
-            echo "- The remote canary only writes a local DOM marker; it reads no cookies, storage, account data, or tokens."
+            echo "- One request to the in-scope external-content.duckduckgo.com image proxy."
+            echo "- The remote SVG only writes a local DOM marker; it reads no cookies, storage, account data, or tokens."
             echo "- A successful browser canary establishes an origin-content primitive only, not the native bridge or token impact."
           } >> "$GITHUB_STEP_SUMMARY"

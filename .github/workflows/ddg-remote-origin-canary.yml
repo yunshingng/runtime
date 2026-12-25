@@ -1,6 +1,6 @@
 name: DuckDuckGo Remote Origin Canary
 
-on:
+"on":
   workflow_dispatch:
   push:
     branches:
@@ -22,18 +22,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - name: Checkout canary
+      - name: Checkout harness
         uses: actions/checkout@v4
         with:
-          sparse-checkout: ddg-bridge-proof/canary
-          sparse-checkout-cone-mode: true
-
-      - name: Checkout probe
-        uses: actions/checkout@v4
-        with:
-          path: probe
-          sparse-checkout:
-            - ddg-bridge-proof/scripts/probe-start-audio-canary.mjs
+          sparse-checkout: |
+            ddg-bridge-proof/canary
+            ddg-bridge-proof/scripts
           sparse-checkout-cone-mode: false
 
       - name: Set up Node
@@ -42,13 +36,11 @@ jobs:
           node-version: "22"
 
       - name: Install Chromium test runner
-        working-directory: probe
         run: |
           npm install --no-save playwright
           npx playwright install --with-deps chromium
 
       - name: Single harmless remote-origin canary
-        working-directory: probe
         run: |
           set -euo pipefail
           node ddg-bridge-proof/scripts/probe-start-audio-canary.mjs
@@ -58,7 +50,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ddg-remote-origin-canary
-          path: probe/evidence/
+          path: evidence/
           if-no-files-found: warn
           retention-days: 7
 

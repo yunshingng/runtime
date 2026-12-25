@@ -11,7 +11,7 @@ permissions:
   issues: write
 concurrency:
   group: wpf-xaml-pinggy-e2e-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 jobs:
   remote-smb-server:
     runs-on: windows-latest

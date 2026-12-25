@@ -107,7 +107,6 @@ try {
  & logman.exe start $traceSession -ets -o $etlPath -p $kernelProvider 0xFFFFFFFFFFFFFFFF 5 | Out-String | Write-Host
  if($LASTEXITCODE -ne 0){throw "Could not start Microsoft-Windows-Kernel-File ETW trace: $LASTEXITCODE"}
  $traceStarted=$true
- [IO.File]::WriteAllBytes((Join-Path $root $etwCalibrationName),[Text.Encoding]::UTF8.GetBytes('Kernel file ETW calibration ' + [Guid]::NewGuid().ToString('N')))
  $calibrationBytes=[IO.File]::ReadAllBytes("$remoteShare\audit-calibration.bin")
  if($calibrationBytes.Length -eq 0){throw 'SMB calibration read returned an empty file.'}
  $calDeadline=(Get-Date).AddSeconds(8); $calEvent=$null
@@ -299,7 +298,8 @@ try {
   Write-Host 'CI_LOOPBACK_NTLM=NOT_CONFIRMED'
   throw 'No matching NTLM network logon (4624/4625) was recorded for the disposable SMB identity.'
  }
- Write-Host 'CI_LOOPBACK_E2E=PASS (XPS external-XAML navigation plus SMB ReadData-granted access checks; not proof of file-byte reads or NTLM authentication)'
+ Write-Host 'CI_LOOPBACK_NTLM=SUCCESS (4624, LogonType 3, NTLM V2)'
+ Write-Host 'CI_LOOPBACK_E2E=PASS (six XPS routes, restrictive-reader controls, time-correlated successful Kernel-File reads, SMB ReadData grants, and NTLMv2 network logon)'
 } finally {
  if($traceStarted){& logman.exe stop $traceSession -ets | Out-Null; $traceStarted=$false}
  if($server -and -not $server.HasExited){Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue}

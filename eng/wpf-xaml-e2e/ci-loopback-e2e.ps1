@@ -150,6 +150,11 @@ try {
  $etwLines=[System.Collections.Generic.List[string]]::new()
  $etwLines.Add('SMBServer ETW evidence; provider-side successful SMB2 READ responses only.')
  $etwLines.Add("Provider=Microsoft-Windows-SMBServer; Trace=$smbEtw; Events=$($etwEvents.Count)")
+ foreach($event in $etwEvents){
+  $d=Get-EtwFields $event
+  $pairs=@($d.Keys | Sort-Object | ForEach-Object {"$_=$($d[$_])"})
+  $etwLines.Add("RAW_EVENT_ID=$($event.Id); "+($pairs -join '; '))
+ }
  foreach($name in $etwCounts.Keys){
   $v=$etwCounts[$name]
   $etwLines.Add("FILE=$name; READ_RESPONSES=$($v.Responses); BYTES_RETURNED=$($v.Bytes)")

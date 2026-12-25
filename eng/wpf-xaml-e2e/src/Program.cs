@@ -76,7 +76,10 @@ internal static class Program
             };
             window.Navigating += (_, e) => Log("NAVIGATING=" + (e.Uri?.ToString() ?? "(object)"));
             window.Navigated += (_, e) => Log("NAVIGATED=" + (e.Uri?.ToString() ?? "(object)"));
-            window.LoadCompleted += (_, e) => Log("LOAD_COMPLETED=" + (e.Uri?.ToString() ?? "(object)"));
+            window.LoadCompleted += (_, e) => {
+                Log("LOAD_COMPLETED=" + (e.Uri?.ToString() ?? "(object)"));
+                Log("RESTRICTIVE_READER_SENTINEL_INSTANCES=" + WpfXpsUncE2E.ProbeDisallowedSentinel.CreatedCount);
+            };
             window.NavigationFailed += (_, e) => { Log("NAVIGATION_FAILED=" + e.Uri + " EXCEPTION=" + e.Exception); e.Handled = true; };
             window.Closed += (_, _) => { Log("WINDOW_CLOSED"); xps.Close(); };
             window.Navigate(new Page { Content = dock, Title = "WPF XPS E2E validation" });
@@ -182,5 +185,17 @@ internal static class Program
         string line="["+DateTimeOffset.Now.ToString("O")+"] "+message;
         Console.WriteLine(line);
         if(!string.IsNullOrWhiteSpace(report)) File.AppendAllText(report,line+Environment.NewLine,Encoding.UTF8);
+    }
+}
+
+
+namespace WpfXpsUncE2E
+{
+    // Benign sentinel used only to determine whether externally served XAML was instantiated.
+    public sealed class ProbeDisallowedSentinel
+    {
+        private static int _createdCount;
+        public static int CreatedCount => System.Threading.Volatile.Read(ref _createdCount);
+        public ProbeDisallowedSentinel() => System.Threading.Interlocked.Increment(ref _createdCount);
     }
 }

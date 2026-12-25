@@ -15,8 +15,9 @@ if(-not $configArtifact){throw 'Timed out waiting for the encrypted-free Pinggy 
 $zip=Join-Path $work 'client-config.zip'; $extract=Join-Path $work 'client-config'
 Invoke-WebRequest -Uri "$apiBase/actions/artifacts/$($configArtifact.id)/zip" -Headers $headers -OutFile $zip
 Expand-Archive -LiteralPath $zip -DestinationPath $extract -Force
-$configPath=Join-Path $extract 'client-config.json'
-if(-not (Test-Path $configPath)){throw 'Pinggy endpoint artifact did not contain client-config.json.'}
+$configFile=Get-ChildItem -LiteralPath $extract -Filter 'client-config.json' -File -Recurse|Select-Object -First 1
+if(-not $configFile){throw 'Pinggy endpoint artifact did not contain client-config.json.'}
+$configPath=$configFile.FullName
 $settings=Get-Content -LiteralPath $configPath -Raw|ConvertFrom-Json
 if($settings.marker -ne $marker){throw 'Pinggy endpoint artifact belongs to another workflow run.'}
 $server=[string]$settings.smbHost; $port=[int]$settings.smbPort; $httpHost=[string]$settings.httpHost; $httpPort=[int]$settings.httpPort

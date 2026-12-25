@@ -98,6 +98,25 @@ try {
  & icacls.exe $root /grant ($acct+':(OI)(CI)R') /T /C | Out-Null
  if($LASTEXITCODE -ne 0){throw 'icacls failed.'}
  New-SmbShare -Name $share -Path $root -ReadAccess $acct -CachingMode None -EncryptData $true | Out-Null; $shareMade=$true
+ $fwRuleName='WpfRemoteE2E-SMB-445'
+ if(-not (Get-NetFirewallRule -DisplayName $fwRuleName -ErrorAction SilentlyContinue)){
+  New-NetFirewallRule -DisplayName $fwRuleName -Direction Inbound -Protocol TCP -LocalPort 445 -RemoteAddress '127.0.0.1','::1' -Action Allow -Profile Any | Out-Null
+ }
+ $listening=$false
+ for($i=0;$i -lt 20;$i++){
+  if(Get-NetTCPConnection -State Listen -LocalPort 445 -ErrorAction SilentlyContinue){$listening=$true;break}
+  Start-Sleep -Milliseconds 500
+ }
+ if(-not $listening){throw 'LanmanServer is not listening on TCP/445.'}
+ $localMapped=$false
+ try{
+  New-SmbMapping -LocalPath 'Y:' -RemotePath "\\127.0.0.1\$share" -UserName $acct -Password $password -RequirePrivacy $true -Persistent $false -ErrorAction Stop | Out-Null
+  $localMapped=$true
+  $localHash=Get-FileHash 'Y:\audit-calibration.bin' -Algorithm SHA256
+  "LOCAL_SMB_CALIBRATION=PASS; SHA256=$($localHash.Hash)" | Tee-Object "$work\local-smb-proof.txt"
+ } finally {
+  if($localMapped){Remove-SmbMapping -LocalPath 'Y:' -Force -UpdateProfile -ErrorAction SilentlyContinue}
+ }
  foreach($f in 'probe.cur','arial.ttf','profile.icm','uri-control.png','audit-calibration.bin'){
   $a=Get-Acl "$root\$f" -Audit
   $rule=[Security.AccessControl.FileSystemAuditRule]::new($acct,[Security.AccessControl.FileSystemRights]::ReadData,[Security.AccessControl.AuditFlags]::Success)
@@ -146,6 +165,7 @@ try {
  Get-Content "$work\smb-server-evidence.txt"
 } finally {
  foreach($p in @($sshSmb.process,$sshHttp.process,$http)){if($p -and -not $p.HasExited){try{$p.Kill($true);$null=$p.WaitForExit(5000)}catch{}}}
+ Remove-NetFirewallRule -DisplayName 'WpfRemoteE2E-SMB-445' -ErrorAction SilentlyContinue
  if($shareMade){Remove-SmbShare -Name $share -Force -ErrorAction SilentlyContinue}
  if($userMade){Remove-LocalUser -Name $user -ErrorAction SilentlyContinue}
  if(Test-Path $root){Remove-Item $root -Recurse -Force -ErrorAction SilentlyContinue}

@@ -36,7 +36,7 @@ $lines.Add("MATCHING_EVENTS=$($selected.Count)")
 foreach($e in ($selected|Sort-Object Time)){
  $d=$e.Data
  $lines.Add("--- Event $($e.Id) $($e.Time) ---")
- $lines.Add("User=$($d.SubjectDomainName)\$($d.SubjectUserName); TargetUser=$($d.TargetUserName); Ip=$($d.IpAddress); LogonType=$($d.LogonType); LogonProcess=$($d.LogonProcessName); AuthPackage=$($d.AuthenticationPackageName); LmPackage=$($d.LmPackageName)")
+ $lines.Add("User=$($d.SubjectDomainName)\$($d.SubjectUserName); TargetUser=$($d.TargetUserName); TargetDomain=$($d.TargetDomainName); Ip=$($d.IpAddress); IpPort=$($d.IpPort); Workstation=$($d.WorkstationName); LogonType=$($d.LogonType); LogonProcess=$($d.LogonProcessName); AuthPackage=$($d.AuthenticationPackageName); LmPackage=$($d.LmPackageName); Status=$($d.Status); SubStatus=$($d.SubStatus); FailureReason=$($d.FailureReason); KeyLength=$($d.KeyLength)")
  if($e.Id -eq 5145){
   $mask=0; $maskText=[string]$d.AccessMask
   if($maskText -match '^0x'){[void][int]::TryParse($maskText.Substring(2),[Globalization.NumberStyles]::HexNumber,[Globalization.CultureInfo]::InvariantCulture,[ref]$mask)}

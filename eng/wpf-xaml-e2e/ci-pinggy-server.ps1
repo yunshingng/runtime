@@ -39,7 +39,7 @@ public static class PinggyAskPass {
 & $csc /nologo /target:exe "/out:$askpassExe" $askpassSource
 if($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $askpassExe)){throw 'Failed to compile the SSH_ASKPASS helper.'}
 function Start-Tunnel([int]$localPort,[string]$name) {
- $out=Join-Path $work ($name+'.out'); $err=Join-Path $work ($name+'.err')
+ $out=Join-Path $work ($name+'.out'); $err=Join-Path $work ($name+'.err'); $sshLog=Join-Path $work ($name+'-ssh-debug.log')
  $psi=[System.Diagnostics.ProcessStartInfo]::new()
  $psi.FileName=(Get-Command ssh.exe).Source
  $psi.UseShellExecute=$false; $psi.CreateNoWindow=$true
@@ -49,7 +49,7 @@ function Start-Tunnel([int]$localPort,[string]$name) {
  $psi.Environment['DISPLAY']='1'
  $psi.Environment['WPF_ASKPASS_LOG']=Join-Path $work ($name+'-askpass.log')
  $known=Join-Path $work 'known_hosts'
- $arguments=@('-v','-p','443','-o','ServerAliveInterval=20','-o','ConnectTimeout=20','-o','ExitOnForwardFailure=yes','-o','PreferredAuthentications=password','-o','PubkeyAuthentication=no','-o','StrictHostKeyChecking=accept-new',('-o',"UserKnownHostsFile=$known"),'-R',"0:127.0.0.1:$localPort",'tcp@free.pinggy.io')
+ $arguments=@('-vvv','-E',$sshLog,'-p','443','-o','LogLevel=DEBUG3','-o','ServerAliveInterval=20','-o','ConnectTimeout=20','-o','ExitOnForwardFailure=yes','-o','PreferredAuthentications=password','-o','PubkeyAuthentication=no','-o','StrictHostKeyChecking=accept-new',('-o',"UserKnownHostsFile=$known"),'-R',"0:127.0.0.1:$localPort",'tcp@free.pinggy.io')
  foreach($arg in $arguments){$psi.ArgumentList.Add($arg)}
  Write-Host "Starting Pinggy SSH reverse tunnel $name -> 127.0.0.1:$localPort"
  $p=[System.Diagnostics.Process]::new(); $p.StartInfo=$psi
@@ -68,7 +68,7 @@ function Start-Tunnel([int]$localPort,[string]$name) {
   }
   $combined=$outText.ToString()+[Environment]::NewLine+$errText.ToString()
   if($combined -match '(?i)tcp://(?<host>[a-z0-9.-]*pinggy[a-z0-9.-]*):(?<port>\d{2,5})'){
-   $ep=[pscustomobject]@{host=$Matches.host;port=[int]$Matches.port;process=$p;outTask=$outTask;errTask=$errTask;outPath=$out;errPath=$err}; break
+   $ep=[pscustomobject]@{host=$Matches.host;port=[int]$Matches.port;process=$p;outTask=$outTask;errTask=$errTask;outPath=$out;errPath=$err;sshLog=$sshLog}; break
   }
   if($p.HasExited){break}
   Start-Sleep -Milliseconds 150

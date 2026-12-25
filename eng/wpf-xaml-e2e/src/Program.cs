@@ -99,7 +99,13 @@ internal static class Program
     {
         var result = new System.Collections.Generic.Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
         for (int i=0;i<args.Length;i++) {
-            if (!args[i].StartsWith("--", StringComparison.Ordinal) || i+1>=args.Length) throw new ArgumentException("Invalid option near " + args[i]);
+            if (!args[i].StartsWith("--", StringComparison.Ordinal)) throw new ArgumentException("Invalid option near " + args[i]);
+            if (string.Equals(args[i], "--validate-xps-only", StringComparison.OrdinalIgnoreCase))
+            {
+                result[args[i]] = "true";
+                continue;
+            }
+            if (i+1>=args.Length) throw new ArgumentException("Missing value for " + args[i]);
             result[args[i]] = args[++i];
         }
         return result;

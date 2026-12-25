@@ -2,25 +2,34 @@
 
 This is a lab-only harness for the WPF restrictive-XAML URI-filtering report.
 
-## Public CI scope
+## Public Windows CI
 
-The Windows Actions job builds the WPF project and verifies the generated XPS package contains the three expected absolute `FixedPage.NavigateUri` targets (Cursor, FontFamily, ContextColor), each carrying the same unique run ID. This is a package/build validation, **not** proof that a user clicked the links, that external XAML was parsed, or that SMB/NTLM was reached.
+The public GitHub Actions job builds the WPF application on Windows and checks that the generated XPS package contains six absolute `FixedPage.NavigateUri` targets, each with the same unique run ID. It does not claim to simulate clicking links or prove SMB/NTLM behavior.
 
-## Full two-machine validation
+## Two-machine full E2E
 
-The interactive client and server scripts are intended for two Windows machines that you control:
-- the client runs the WPF viewer as a dedicated standard local account;
-- the server hosts the controlled HTTP XAML endpoints and a read-only SMB share;
-- correlate the client navigation log, HTTP request log, and server Security events.
+Use two Windows machines that you control, isolated from production:
+1. On the SMB/XAML server, run elevated `setup-smb-target.ps1 -ClientIp <client-ip>`. Use a disposable password.
+2. On the client, run elevated `setup-client-user.ps1` with the same disposable password.
+3. On the server, start elevated `serve-xaml.ps1 -SmbHost <server-ip>`.
+4. In a non-elevated shell running as the dedicated client test user, run `run-xps-e2e.ps1 -SmbHost <server-ip> -XamlBaseUrl http://<server-ip>:8765/`.
+5. Click all six links in order, pressing Back after each one. Preserve the client report and server HTTP log.
+6. On the SMB server, run `collect-smb-evidence.ps1 -ClientIp <client-ip> -Since <test-start-time>`.
+7. After preserving evidence, run `cleanup-smb-target.ps1 -RestoreAuditPolicy` and optionally `-DeleteTestUser`. Use cleanup only on the isolated server: auditpol restore replaces the full local audit policy.
 
-Do not use production credentials, production file shares, or third-party SMB hosts. Use a disposable lab account and isolated machines. The setup changes audit policy and firewall rules; cleanup is provided. Run cleanup only on the dedicated lab server.
+The six routes are:
+- `allowed-control`: ordinary external XAML should load.
+- `disallowed-control`: the custom sentinel type should be rejected by the restrictive reader.
+- `uri-control`: an ImageSource URI is the negative control and should be blocked.
+- `cursor`, `font`, `color`: the three TypeConverter paths under investigation.
 
 ## Evidence interpretation
 
-- HTTP request log: proves the XPS navigation reached the controlled XAML endpoint.
-- Security Event 5145: share-level access check metadata; by itself it does **not** prove a file read.
+- Client `NAVIGATED` / `LOAD_COMPLETED` / `NAVIGATION_FAILED`: WPF navigation result.
+- HTTP server log: proves the XPS link reached the controlled XAML endpoint.
+- Security Event 5145: share-level access-check metadata; by itself it does **not** prove a file read.
 - Security Event 4663 with ReadData: audited object access, stronger evidence of an actual file read.
 - Security Event 4624, LogonType 3, AuthenticationPackageName NTLM: successful NTLM network logon. It does **not** prove plaintext password or NTLM response disclosure.
 - Event 4625: failed network logon / authentication attempt.
 
-Record the exact Windows build, .NET runtime, and WPF assembly file versions. Do not claim full E2E success unless each link, corresponding HTTP request, and matching SMB evidence are correlated by run ID, source IP, account, and time window.
+Correlate route, run ID, source IP, test account, file name, and time window. Do not claim full E2E success unless the navigation, HTTP request, and matching SMB evidence are all present. Do not use production credentials, shares, or third-party hosts.

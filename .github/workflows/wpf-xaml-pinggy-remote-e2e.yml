@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
-  issues: write
+  actions: read
 concurrency:
   group: wpf-xaml-pinggy-e2e-${{ github.ref }}
   cancel-in-progress: true

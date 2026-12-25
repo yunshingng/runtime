@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - wpf-xaml-public-e2e
+      - wpf-xaml-smbserver-etw-proof
     paths:
       - 'eng/wpf-xaml-e2e/**'
       - '.github/workflows/wpf-xaml-public-e2e.yml'
@@ -24,7 +25,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          ref: wpf-xaml-public-e2e
+          ref: ${{ github.ref_name }}
           fetch-depth: 1
           filter: blob:none
           sparse-checkout: |

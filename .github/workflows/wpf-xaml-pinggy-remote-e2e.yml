@@ -18,6 +18,10 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          sparse-checkout: eng/wpf-xaml-e2e
       - name: Start remote SMB and Pinggy TCP tunnels
         shell: pwsh
         env:
@@ -40,6 +44,10 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          sparse-checkout: eng/wpf-xaml-e2e
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'

@@ -116,7 +116,7 @@ try {
   foreach($node in $xml.Event.EventData.Data){$map[[string]$node.Name]=[string]$node.InnerText}
   return $map
  }
- $etwEvents=@(Get-WinEvent -Path $smbEtw -ErrorAction Stop | Where-Object {$_.ProviderName -eq 'Microsoft-Windows-SMBServer' -and $_.Id -in 8,108,11,111})
+ $etwEvents=@(Get-WinEvent -Path $smbEtw -Oldest -ErrorAction Stop | Where-Object {$_.ProviderName -eq 'Microsoft-Windows-SMBServer' -and $_.Id -in 8,108,11,111})
  $createNames=@{}
  foreach($event in ($etwEvents|Where-Object {$_.Id -eq 8})){
   $d=Get-EtwFields $event

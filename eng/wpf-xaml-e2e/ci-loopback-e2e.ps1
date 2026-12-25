@@ -13,20 +13,12 @@ $backup=Join-Path $work 'audit-policy-before.csv'
 $server=$null
 $shareCreated=$false
 $auditChanged=$false
-$userCreated=$false
-$mappingCreated=$false
 $start=Get-Date
-$testUser='WpfAuditCIUser'
-$account="$env:COMPUTERNAME\$testUser"
-$testPassword=$null
+$account="$env:COMPUTERNAME\$env:USERNAME"
 $pngBase64='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/XwAAAABJRU5ErkJggg=='
 New-Item -ItemType Directory -Path $work -Force | Out-Null
 if(Get-SmbShare -Name $share -ErrorAction SilentlyContinue){throw "Unexpected pre-existing share $share"}
-if(Get-LocalUser -Name $testUser -ErrorAction SilentlyContinue){throw "Unexpected pre-existing local user $testUser"}
 try {
- $testPassword=ConvertTo-SecureString ("WpfXps-" + [Guid]::NewGuid().ToString('N') + "Aa1!") -AsPlainText -Force
- New-LocalUser -Name $testUser -Password $testPassword -PasswordNeverExpires -AccountNeverExpires -Description 'Disposable CI SMB audit identity' | Out-Null
- $userCreated=$true
  New-Item -ItemType Directory -Path $root -Force | Out-Null
  $cursor=Get-ChildItem (Join-Path $env:WINDIR 'Cursors') -Filter '*.cur' -File | Select-Object -First 1
  $font=Join-Path $env:WINDIR 'Fonts\arial.ttf'
@@ -72,9 +64,10 @@ try {
  $localCalAcl=Get-Acl -LiteralPath $localCalibrationPath -Audit
  $null=$localCalAcl.AddAuditRule($calRule); Set-Acl -LiteralPath $localCalibrationPath -AclObject $localCalAcl
  $null=[IO.File]::ReadAllBytes($localCalibrationPath)
- $mapping=New-SmbMapping -RemotePath ("\\127.0.0.1\" + $share) -UserName $account -Password $testPassword -Persistent $false -ErrorAction Stop
- $mappingCreated=$true
- Write-Host "CI_SMB_MAPPED_IDENTITY=$account"
+ $localCalEvent=Get-WinEvent -FilterHashtable @{LogName='Security';Id=4663;StartTime=$start} -ErrorAction SilentlyContinue |
+  Where-Object { $_.Message -match '(?i)audit-calibration-local\.bin' -and $_.Message -match '(?i)ReadData' } |
+  Select-Object -First 1
+ if($localCalEvent){"CI_LOCAL_4663_CALIBRATION=PASS; EventRecordId=$($localCalEvent.RecordId)"}else{"CI_LOCAL_4663_CALIBRATION=NOT_OBSERVED"}
  $calibrationBytes=[IO.File]::ReadAllBytes("\\127.0.0.1\$share\audit-calibration.bin")
  if($calibrationBytes.Length -eq 0){throw 'SMB calibration read returned an empty file.'}
  $calDeadline=(Get-Date).AddSeconds(8); $calEvent=$null
@@ -84,10 +77,6 @@ try {
    Select-Object -First 1
   if(-not $calEvent){Start-Sleep -Milliseconds 250}
  } while(-not $calEvent -and (Get-Date) -lt $calDeadline)
-  $localCalEvent=Get-WinEvent -FilterHashtable @{LogName='Security';Id=4663;StartTime=$start} -ErrorAction SilentlyContinue |
-   Where-Object { $_.Message -match '(?i)audit-calibration-local\.bin' -and $_.Message -match '(?i)ReadData' } |
-   Select-Object -First 1
-  if($localCalEvent){"CI_LOCAL_4663_CALIBRATION=PASS; EventRecordId=$($localCalEvent.RecordId)"}else{"CI_LOCAL_4663_CALIBRATION=NOT_OBSERVED"}
  $calibrationPassed=[bool]$calEvent
  if($calibrationPassed){
   "CI_4663_CALIBRATION=PASS; EventRecordId=$($calEvent.RecordId); Time=$($calEvent.TimeCreated.ToString('o'))"
@@ -109,7 +98,7 @@ try {
  if(-not (Test-Path $assembly)){throw "Built harness not found: $assembly"}
  & dotnet $assembly --smb-host 127.0.0.1 --share $share --test-user $env:USERNAME --xaml-base-url http://127.0.0.1:8765/ --work-dir $work --report $clientReport --http-log $httpLog --auto-ui --ci-allow-elevated
  if($LASTEXITCODE -ne 0){throw "Automated WPF XPS navigation failed with exit code $LASTEXITCODE"}
- & (Join-Path $PSScriptRoot 'collect-smb-evidence.ps1') -ClientIp 127.0.0.1 -ShareName $share -TestUser $testUser -Since $start -OutputPath $evidence | Out-Null
+ & (Join-Path $PSScriptRoot 'collect-smb-evidence.ps1') -ClientIp 127.0.0.1 -ShareName $share -TestUser $env:USERNAME -Since $start -OutputPath $evidence | Out-Null
  $httpText=Get-Content -LiteralPath $httpLog -Raw
  foreach($case in 'allowed-control','disallowed-control','uri-control','cursor','font','color'){
   if($httpText -notmatch "case=$case run="){throw "Missing HTTP request for XPS route $case"}
@@ -124,7 +113,7 @@ try {
  }
  $uriLine=($evidenceText -split "\r?\n" | Where-Object {$_ -match 'FILE=uri-control\.png;'})
  $uriRead=0
- if($uriLine -match 'READ_AUDITED=(\d+)'){$uriRead=[int]$Matches[1]}
+ if($uriLine -match 'READ_GRANTED=(\d+)'){$uriRead=[int]$Matches[1]}
  "CI_LOOPBACK_HTTP_ROUTES=PASS (6/6)"
  "CI_LOOPBACK_TARGET_READDATA_GRANTS=$($readCounts | ConvertTo-Json -Compress)"
  "CI_LOOPBACK_URI_CONTROL_READS=$uriRead"
@@ -138,9 +127,7 @@ try {
  Write-Host 'CI_LOOPBACK_E2E=PASS (XPS external-XAML navigation plus SMB ReadData-granted access checks; not proof of file-byte reads or NTLM authentication)'
 } finally {
  if($server -and -not $server.HasExited){Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue}
- if($mappingCreated){Remove-SmbMapping -RemotePath ("\\127.0.0.1\" + $share) -Force -UpdateProfile:$false -ErrorAction SilentlyContinue}
  if($shareCreated){Remove-SmbShare -Name $share -Force -ErrorAction SilentlyContinue}
- if($userCreated){Remove-LocalUser -Name $testUser -ErrorAction SilentlyContinue}
  if($auditChanged -and (Test-Path $backup)){& auditpol.exe /restore /file:$backup | Out-Null}
  if(Test-Path $root){Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue}
 }

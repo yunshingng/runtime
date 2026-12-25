@@ -85,9 +85,28 @@ jobs:
         env:
           GRADLE_OPTS: -Dorg.gradle.daemon=false -Dorg.gradle.parallel=true
         run: |
-          set -o pipefail
+          set -euo pipefail
           chmod +x ./gradlew
-          ./gradlew --no-daemon --stacktrace             :content-scope-scripts-impl:testDebugUnitTest             :subscriptions-impl:testDebugUnitTest             2>&1 | tee ../evidence/gradle-tests.log
+          INIT_SCRIPT="../ddg-bridge-proof/scripts/maven-central-mirror.init.gradle"
+          TASKS=(
+            :content-scope-scripts-impl:testDebugUnitTest
+            :subscriptions-impl:testDebugUnitTest
+          )
+          for attempt in 1 2 3; do
+            echo "Gradle test attempt $attempt" | tee -a ../evidence/gradle-tests.log
+            if ./gradlew --init-script "$INIT_SCRIPT" --no-daemon --stacktrace "${TASKS[@]}" 2>&1 | tee -a ../evidence/gradle-tests.log; then
+              exit 0
+            fi
+            if ! grep -Eqi '429|Too Many Requests|Could not GET' ../evidence/gradle-tests.log; then
+              echo "Gradle failed for a reason other than Maven Central rate limiting."
+              exit 1
+            fi
+            if [[ "$attempt" -lt 3 ]]; then
+              sleep $((attempt * 20))
+            fi
+          done
+          echo "Gradle dependencies remained rate-limited after three attempts."
+          exit 1
 
       - name: Upload evidence
         if: always()

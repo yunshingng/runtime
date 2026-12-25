@@ -102,6 +102,9 @@ try {
  & logman.exe start $smbEtwSession -p '{D48CE617-33A2-4BC3-A5C7-11AA4F29619E}' 0x3 5 -o $smbEtw -ets | Out-Null
  if($LASTEXITCODE -ne 0){throw "Could not start SMBServer ETW session: $LASTEXITCODE"}
  $smbEtwStarted=$true
+ # Positive control: force one known SMB file read while the server ETW trace is active.
+ $etwCalibrationBytes=[IO.File]::ReadAllBytes("\\127.0.0.1\$share\audit-calibration.bin")
+ if($etwCalibrationBytes.Length -le 0){throw 'SMB ETW positive-control calibration read returned no bytes.'}
  $assembly=Join-Path $PSScriptRoot 'src\bin\Release\net10.0-windows\WpfXpsUncE2E.dll'
  if(-not (Test-Path $assembly)){throw "Built harness not found: $assembly"}
  & dotnet $assembly --smb-host 127.0.0.1 --share $share --test-user $env:USERNAME --xaml-base-url http://127.0.0.1:8765/ --work-dir $work --report $clientReport --http-log $httpLog --auto-ui --ci-allow-elevated
@@ -124,55 +127,65 @@ try {
   return $map
  }
  $etwEvents=@(Get-WinEvent -Path $smbEtw -Oldest -ErrorAction Stop | Where-Object {$_.ProviderName -eq 'Microsoft-Windows-SMBServer' -and $_.Id -in 8,108,11,111})
- $createNames=@{}
+ $createRequests=@{}
  foreach($event in ($etwEvents|Where-Object {$_.Id -eq 8})){
   $d=Get-EtwFields $event
   $key="$($d.SessionId):$($d.MessageId)"
-  if($d.FileName){$createNames[$key]=[string]$d.FileName}
+  $desired=[uint32]0
+  [void][uint32]::TryParse([string]$d.DesiredAccess,[ref]$desired)
+  if($d.FileName){$createRequests[$key]=[pscustomobject]@{FileName=[IO.Path]::GetFileName([string]$d.FileName);DesiredAccess=$desired}}
  }
  $fileByGuid=@{}
+ $etwCounts=@{}
+ foreach($name in 'probe.cur','arial.ttf','profile.icm','uri-control.png','audit-calibration.bin'){
+  $etwCounts[$name]=[pscustomobject]@{ReadDataOpens=0;ReadResponses=0;Bytes=0}
+ }
  foreach($event in ($etwEvents|Where-Object {$_.Id -eq 108})){
   $d=Get-EtwFields $event
   $key="$($d.SessionId):$($d.MessageId)"
-  $name=$createNames[$key]
-  if($name -and $d.FileGUID){$fileByGuid[[string]$d.FileGUID.ToLowerInvariant()]=[IO.Path]::GetFileName($name)}
+  $request=$createRequests[$key]
+  $name=$null
+  if($request){$name=$request.FileName}
+  if($name -and $d.FileGUID){$fileByGuid[[string]$d.FileGUID.ToLowerInvariant()]=$name}
+  $status=[uint32]1
+  [void][uint32]::TryParse([string]$d.Status,[ref]$status)
+  if($request -and $status -eq 0 -and (($request.DesiredAccess -band 1) -ne 0) -and $etwCounts.ContainsKey($name)){
+   $etwCounts[$name].ReadDataOpens++
+  }
  }
- $etwCounts=@{}
- foreach($name in 'probe.cur','arial.ttf','profile.icm','uri-control.png'){$etwCounts[$name]=[pscustomobject]@{Responses=0;Bytes=0}}
  foreach($event in ($etwEvents|Where-Object {$_.Id -eq 111})){
   $d=Get-EtwFields $event
   $guid=([string]$d.FileGUID).ToLowerInvariant()
   $name=$fileByGuid[$guid]
   if(-not $name -or -not $etwCounts.ContainsKey($name)){continue}
-  $status=1
-  if($d.Status -match '^0x'){ $status=[Convert]::ToUInt32($d.Status.Substring(2),16) }
-  else { $parsedStatus=[uint32]0; if([uint32]::TryParse([string]$d.Status,[ref]$parsedStatus)){$status=$parsedStatus} }
+  $status=[uint32]1
+  [void][uint32]::TryParse([string]$d.Status,[ref]$status)
   $length=[int64]0
   [void][int64]::TryParse([string]$d.LengthRead,[ref]$length)
   if($status -eq 0 -and $length -gt 0){
-   $etwCounts[$name].Responses++
+   $etwCounts[$name].ReadResponses++
    $etwCounts[$name].Bytes+=$length
   }
  }
  $etwLines=[System.Collections.Generic.List[string]]::new()
- $etwLines.Add('SMBServer ETW evidence; provider-side successful SMB2 READ responses only.')
- $etwLines.Add("Provider=Microsoft-Windows-SMBServer; Trace=$smbEtw; Events=$($etwEvents.Count)")
+ $etwLines.Add('SMBServer ETW evidence; successful SMB2 CREATE requests and READ responses.')
+ $etwLines.Add("Provider=Microsoft-Windows-SMBServer; Trace=$smbEtw; Events=$($etwEvents.Count); ReadRequestEvents=$(@($etwEvents|Where-Object {$_.Id -eq 11}).Count); ReadResponseEvents=$(@($etwEvents|Where-Object {$_.Id -eq 111}).Count)")
  foreach($event in ($etwEvents | Where-Object {$_.Id -in 8,108,11,111})){
-  $etwLines.Add("RAW_XML_EVENT_ID=$($event.Id); "+$event.ToXml())
   $d=Get-EtwFields $event
   $pairs=@($d.Keys | Sort-Object | ForEach-Object {"$_=$($d[$_])"})
-  $etwLines.Add("RAW_EVENT_ID=$($event.Id); "+($pairs -join '; '))
+  $etwLines.Add("EVENT_ID=$($event.Id); "+($pairs -join '; '))
  }
  foreach($name in $etwCounts.Keys){
   $v=$etwCounts[$name]
-  $etwLines.Add("FILE=$name; READ_RESPONSES=$($v.Responses); BYTES_RETURNED=$($v.Bytes)")
+  $etwLines.Add("FILE=$name; SUCCESSFUL_READDATA_OPENS=$($v.ReadDataOpens); READ_RESPONSES=$($v.ReadResponses); BYTES_RETURNED=$($v.Bytes)")
  }
  $etwLines | Set-Content -LiteralPath $smbEtwReport -Encoding UTF8
  Get-Content -LiteralPath $smbEtwReport
+ if($etwCounts['audit-calibration.bin'].Bytes -le 0){throw 'SMBServer ETW failed to observe the positive-control calibration READ response.'}
  foreach($name in 'probe.cur','arial.ttf','profile.icm'){
-  if($etwCounts[$name].Bytes -le 0){throw "SMBServer ETW did not confirm a successful nonzero-byte SMB2 READ response for $name"}
+  if($etwCounts[$name].ReadDataOpens -le 0){throw "SMBServer ETW did not confirm a successful CREATE requesting FILE_READ_DATA for $name"}
  }
- if($etwCounts['uri-control.png'].Bytes -gt 0){throw 'SMBServer ETW observed unexpected SMB2 READ response bytes for the ImageSource negative control.'}
+ if($etwCounts['uri-control.png'].ReadDataOpens -gt 0 -or $etwCounts['uri-control.png'].Bytes -gt 0){throw 'SMBServer ETW observed unexpected read access for the ImageSource negative control.'}
  & (Join-Path $PSScriptRoot 'collect-smb-evidence.ps1') -ClientIp 127.0.0.1 -ShareName $share -TestUser $env:USERNAME -Since $start -OutputPath $evidence | Out-Null
  $httpText=Get-Content -LiteralPath $httpLog -Raw
  foreach($case in 'allowed-control','disallowed-control','uri-control','cursor','font','color'){

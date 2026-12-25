@@ -38,9 +38,21 @@ $metadata=$null
 for($i=0;$i -lt 30 -and -not $metadata;$i++){try{$metadata=Invoke-RestMethod -Uri $metadataUrl -TimeoutSec 5}catch{Start-Sleep 2}}
 if(-not $metadata -or $metadata.computerName -ne $serverComputer){throw 'Remote HTTP endpoint identity check failed.'}
 $completeUrl="http://$($httpHost):$httpPort/__complete?token=$([Uri]::EscapeDataString($token))"
-function Send-ServerCompletionSignal {
- try { Invoke-WebRequest -Uri $completeUrl -Method Post -TimeoutSec 10 | Out-Null; "SERVER_COMPLETION_SIGNAL=SENT" | Add-Content -LiteralPath "$work\failure-notification.txt" }
- catch { "SERVER_COMPLETION_SIGNAL=FAILED: $($_.Exception.Message)" | Add-Content -LiteralPath "$work\failure-notification.txt" }
+function Send-ServerCompletionSignal([string]$State='failure') {
+ try {
+  $description=if($State -eq 'success'){'Remote WPF E2E client completed'}else{'Remote WPF E2E client failed; see client evidence artifact'}
+  $body=@{state=$State;description=$description;context='wpf-xaml-pinggy-client-result';target_url="https://github.com/$env:GITHUB_REPOSITORY/actions/runs/$RunId"}|ConvertTo-Json -Compress
+  Invoke-RestMethod -Method Post -Uri "$apiBase/statuses/$env:GITHUB_SHA" -Headers $headers -ContentType 'application/json' -Body $body -TimeoutSec 15 | Out-Null
+  "CLIENT_RESULT_STATUS=$State; SENT" | Add-Content -LiteralPath "$work\failure-notification.txt"
+ } catch {
+  "CLIENT_RESULT_STATUS=$State; FAILED: $($_.Exception.Message)" | Add-Content -LiteralPath "$work\failure-notification.txt"
+ }
+ try {
+  Invoke-WebRequest -Uri $completeUrl -Method Post -TimeoutSec 8 | Out-Null
+  "HTTP_COMPLETION_SIGNAL=$State; SENT" | Add-Content -LiteralPath "$work\failure-notification.txt"
+ } catch {
+  "HTTP_COMPLETION_SIGNAL=$State; FAILED: $($_.Exception.Message)" | Add-Content -LiteralPath "$work\failure-notification.txt"
+ }
 }
 $pinggyIps=@(Resolve-DnsName -Name $server -Type A -ErrorAction Stop | Where-Object {$_.Type -eq 'A'} | Select-Object -ExpandProperty IPAddress -Unique)
 if($pinggyIps.Count -eq 0){throw "Could not resolve Pinggy endpoint A records for $server."}
@@ -139,8 +151,7 @@ try{
  if($LASTEXITCODE -ne 0){throw "WPF E2E harness exit code $LASTEXITCODE"}
  $text=Get-Content $report -Raw
  if($text -notmatch 'AUTO_UI_RESULT=ALL_SIX_XPS_LINKS_REACHED_HTTP_SERVER'){throw 'The harness did not verify all six XPS routes.'}
- $complete="http://$($httpHost):$httpPort/__complete?token=$([Uri]::EscapeDataString($token))"
- $null=Invoke-WebRequest -Uri $complete -Method Post -TimeoutSec 10
+ Send-ServerCompletionSignal 'success'
  'REMOTE_WPF_CLIENT=PASS'; Get-Content $report
 }finally{
  if($mapped){Remove-SmbMapping -LocalPath 'Z:' -Force -UpdateProfile -ErrorAction SilentlyContinue}

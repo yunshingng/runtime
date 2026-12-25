@@ -43,9 +43,11 @@ try {
  Copy-Item $icc.FullName (Join-Path $root 'profile.icm') -Force
  [IO.File]::WriteAllBytes((Join-Path $root 'uri-control.png'),[Convert]::FromBase64String($pngBase64))
  & icacls.exe $root /inheritance:e | Out-Null
- & icacls.exe $root /grant "${account}:(OI)(CI)R" /T /C | Out-Null
+  $authenticatedUsers='NT AUTHORITY\Authenticated Users'
+  & icacls.exe $root /grant "${account}:(OI)(CI)R" /grant "$($authenticatedUsers):(OI)(CI)R" /T /C | Out-Null
  if($LASTEXITCODE -ne 0){throw 'Could not grant runner account read access to SMB fixtures.'}
- New-SmbShare -Name $share -Path $root -ReadAccess $account -CachingMode None | Out-Null
+  New-SmbShare -Name $share -Path $root -ReadAccess @($account,$authenticatedUsers) -CachingMode None | Out-Null
+  "CI_SHARE_READ_IDENTITIES=$account; $authenticatedUsers"
  $shareCreated=$true
  foreach($asset in 'probe.cur','arial.ttf','profile.icm','uri-control.png'){
   $path=Join-Path $root $asset
@@ -364,6 +366,34 @@ public static class WpfXpsNetOnlyLauncher {
  }
  Write-Host 'CI_LOOPBACK_NTLM=SUCCESS_AFTER_WPF_LAUNCH; NTLMV2; 4624_TARGET_LOGON_ID_MATCHED_TO_5145_ASSET_REQUESTS'
  Write-Host "CI_LOOPBACK_E2E=PASS; WPF_PID=$wpfClientPid; XPS_ROUTES=6/6; MUP_READS=$($timedReadCounts | ConvertTo-Json -Compress); NTLM_LOGON_ID_CORRELATED=TRUE"
+} catch {
+  $diagnosticPath=Join-Path $work 'security-auth-failure-diagnostics.txt'
+  $diagnostics=[System.Collections.Generic.List[string]]::new()
+  $diagnostics.Add("FAILURE=$($_.Exception.ToString())")
+  $diagnostics.Add("WPF_START=$($wpfStart.ToUniversalTime().ToString('o'))")
+  $diagnostics.Add("TEST_ACCOUNT=$account")
+  $events=@(Get-WinEvent -FilterHashtable @{LogName='Security';Id=@(4624,4625,5145,4663);StartTime=$start} -ErrorAction SilentlyContinue)
+  foreach($event in ($events|Sort-Object TimeCreated)){
+   $xml=[xml]$event.ToXml()
+   $d=@{}
+   foreach($node in $xml.Event.EventData.Data){$d[[string]$node.Name]=[string]$node.InnerText}
+   if($event.Id -in 4624,4625){
+    if($d.TargetUserName -eq $testUser){
+     $diagnostics.Add("EVENT=$($event.Id); TIME=$($event.TimeCreated.ToUniversalTime().ToString('o')); USER=$($d.TargetDomainName)\$($d.TargetUserName); LOGON_TYPE=$($d.LogonType); PROCESS=$($d.LogonProcessName); PACKAGE=$($d.AuthenticationPackageName); LM_PACKAGE=$($d.LmPackageName); STATUS=$($d.Status); SUBSTATUS=$($d.SubStatus); TARGET_LOGON_ID=$($d.TargetLogonId); IP=$($d.IpAddress)")
+    }
+   } elseif($event.Id -eq 5145){
+    if($d.SubjectUserName -eq $testUser){
+     $diagnostics.Add("EVENT=5145; TIME=$($event.TimeCreated.ToUniversalTime().ToString('o')); USER=$($d.SubjectDomainName)\$($d.SubjectUserName); SUBJECT_LOGON_ID=$($d.SubjectLogonId); IP=$($d.IpAddress); RELATIVE_TARGET=$($d.RelativeTargetName); ACCESS_MASK=$($d.AccessMask)")
+    }
+   } elseif($event.Id -eq 4663){
+    if($d.SubjectUserName -eq $testUser){
+     $diagnostics.Add("EVENT=4663; TIME=$($event.TimeCreated.ToUniversalTime().ToString('o')); USER=$($d.SubjectDomainName)\$($d.SubjectUserName); SUBJECT_LOGON_ID=$($d.SubjectLogonId); OBJECT=$($d.ObjectName); ACCESS_MASK=$($d.AccessMask)")
+    }
+   }
+  }
+  $diagnostics | Set-Content -LiteralPath $diagnosticPath -Encoding UTF8
+  Get-Content -LiteralPath $diagnosticPath
+  throw
 } finally {
  if($traceStarted){& logman.exe stop $traceSession -ets | Out-Null; $traceStarted=$false}
  if($server -and -not $server.HasExited){Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue}

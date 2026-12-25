@@ -100,7 +100,7 @@ try {
  New-SmbShare -Name $share -Path $root -ReadAccess $acct -CachingMode None -EncryptData $true | Out-Null; $shareMade=$true
  $fwRuleName='WpfRemoteE2E-SMB-445'
  if(-not (Get-NetFirewallRule -DisplayName $fwRuleName -ErrorAction SilentlyContinue)){
-  New-NetFirewallRule -DisplayName $fwRuleName -Direction Inbound -Protocol TCP -LocalPort 445 -RemoteAddress '127.0.0.1','::1' -Action Allow -Profile Any | Out-Null
+  New-NetFirewallRule -DisplayName $fwRuleName -Direction Inbound -Protocol TCP -LocalPort 445 -RemoteAddress '127.0.0.1' -Action Allow -Profile Any | Out-Null
  }
  $listening=$false
  for($i=0;$i -lt 20;$i++){

@@ -167,9 +167,12 @@ try {
   if($eventId -eq 10 -and $data.ContainsKey('FileKey') -and $data.ContainsKey('FileName')){
    $fileNames[$data['FileKey']]=$data['FileName']
   } elseif($eventId -eq 15 -and $data.ContainsKey('FileKey')){
+    $execution=$sys.SelectSingleNode("./*[local-name()='Execution']")
+    $processId=''
+    if($execution){$processId=$execution.GetAttribute('ProcessID')}
    $readOps.Add([pscustomobject]@{
     FileKey=$data['FileKey']; Irp=$data['Irp']; IOSize=$data['IOSize']; FileObject=$data['FileObject'];
-    ProcessId=[string]$sys.SelectSingleNode("./*[local-name()='Execution']").GetAttribute('ProcessID')
+    ProcessId=$processId
    })
   } elseif($eventId -eq 24 -and $data.ContainsKey('Irp')){
    $operationEnds[$data['Irp']]=$data['Status']
@@ -218,6 +221,7 @@ try {
  }
  if($successfulByAsset['uri-control.png'] -gt 0){throw 'Kernel-File ETW unexpectedly observed an ImageSource negative-control file read.'}
 
+  & (Join-Path $PSScriptRoot 'collect-smb-evidence.ps1') -ClientIp 127.0.0.1 -ShareName $share -TestUser $testUser -Since $start -OutputPath $evidence | Out-Null
  $httpText=Get-Content -LiteralPath $httpLog -Raw
  foreach($case in 'allowed-control','disallowed-control','uri-control','cursor','font','color'){
   if($httpText -notmatch "case=$case run="){throw "Missing HTTP request for XPS route $case"}

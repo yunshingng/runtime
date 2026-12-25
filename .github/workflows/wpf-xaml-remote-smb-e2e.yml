@@ -13,7 +13,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: wpf-xaml-remote-smb-e2e-\${{ github.ref }}
+  group: wpf-xaml-remote-smb-e2e-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -24,7 +24,7 @@ jobs:
       - name: Checkout harness
         uses: actions/checkout@v4
         with:
-          ref: \${{ github.ref_name }}
+          ref: ${{ github.ref_name }}
           fetch-depth: 1
           sparse-checkout: |
             eng/wpf-xaml-e2e
@@ -47,7 +47,7 @@ jobs:
         with:
           name: wpf-xaml-remote-smb-server-evidence
           path: |
-            \${{ runner.temp }}/WpfRemoteSMB-Work/
+            ${{ runner.temp }}/WpfRemoteSMB-Work/
           if-no-files-found: warn
           retention-days: 7
 
@@ -58,7 +58,7 @@ jobs:
       - name: Checkout harness
         uses: actions/checkout@v4
         with:
-          ref: \${{ github.ref_name }}
+          ref: ${{ github.ref_name }}
           fetch-depth: 1
           sparse-checkout: |
             eng/wpf-xaml-e2e
@@ -143,8 +143,8 @@ jobs:
         with:
           name: wpf-xaml-remote-smb-client-evidence
           path: |
-            \${{ runner.temp }}/WpfRemoteSMB-Client/
-            \${{ runner.temp }}/WpfRemoteXpsValidation/
-            \${{ runner.temp }}/WpfXamlHarness/src/bin/Release/
+            ${{ runner.temp }}/WpfRemoteSMB-Client/
+            ${{ runner.temp }}/WpfRemoteXpsValidation/
+            ${{ runner.temp }}/WpfXamlHarness/src/bin/Release/
           if-no-files-found: warn
           retention-days: 7

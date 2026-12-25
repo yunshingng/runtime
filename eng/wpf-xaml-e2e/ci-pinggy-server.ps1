@@ -68,7 +68,7 @@ function Start-Tunnel([int]$localPort,[string]$name) {
   }
   $combined=$outText.ToString()+[Environment]::NewLine+$errText.ToString()
   if($combined -match '(?i)tcp://(?<host>[a-z0-9.-]*pinggy[a-z0-9.-]*):(?<port>\d{2,5})'){
-   $ep=[pscustomobject]@{host=$Matches.host;port=[int]$Matches.port;process=$p}; break
+   $ep=[pscustomobject]@{host=$Matches.host;port=[int]$Matches.port;process=$p;outTask=$outTask;errTask=$errTask;outPath=$out;errPath=$err}; break
   }
   if($p.HasExited){break}
   Start-Sleep -Milliseconds 150
@@ -158,8 +158,29 @@ try {
  $null=Invoke-RestMethod -Method Post -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/statuses/$env:GITHUB_SHA" -Headers $headers -ContentType 'application/json' -Body $body
  "PINGGY_ENDPOINTS allocated; non-secret endpoint status published." | Tee-Object "$work\server-ready.txt"
  $until=(Get-Date).AddSeconds($TimeoutSeconds)
- while((Get-Date)-lt $until -and -not (Test-Path $completion)){
+ $clientStatus=$null
+ $apiBase="https://api.github.com/repos/$env:GITHUB_REPOSITORY"
+ $statusHeaders=@{Authorization="Bearer $env:GITHUB_TOKEN";Accept='application/vnd.github+json';'X-GitHub-Api-Version'='2022-11-28'}
+ while((Get-Date)-lt $until -and -not (Test-Path $completion) -and -not $clientStatus){
   if($http.HasExited -or (Get-Process -Id $sshSmb.process.Id -ErrorAction SilentlyContinue) -eq $null -or (Get-Process -Id $sshHttp.process.Id -ErrorAction SilentlyContinue) -eq $null){throw 'A server or tunnel process exited.'}
+  foreach($tunnel in @($sshSmb,$sshHttp)){
+   if($tunnel.outTask -and $tunnel.outTask.IsCompleted){
+    $line=$tunnel.outTask.GetAwaiter().GetResult()
+    if($null -ne $line){Add-Content -LiteralPath $tunnel.outPath -Value $line;$tunnel.outTask=$tunnel.process.StandardOutput.ReadLineAsync()}else{$tunnel.outTask=$null}
+   }
+   if($tunnel.errTask -and $tunnel.errTask.IsCompleted){
+    $line=$tunnel.errTask.GetAwaiter().GetResult()
+    if($null -ne $line){Add-Content -LiteralPath $tunnel.errPath -Value $line;$tunnel.errTask=$tunnel.process.StandardError.ReadLineAsync()}else{$tunnel.errTask=$null}
+   }
+  }
+  try{
+   $statusList=Invoke-RestMethod -Uri "$apiBase/commits/$env:GITHUB_SHA/statuses?per_page=100" -Headers $statusHeaders -TimeoutSec 5
+   $clientStatus=$statusList|Where-Object {$_.context -eq 'wpf-xaml-pinggy-client-result'}|Select-Object -First 1
+   if($clientStatus){
+    "CLIENT_STATUS=$($clientStatus.state); DESCRIPTION=$($clientStatus.description); TIME=$($clientStatus.created_at)"|Set-Content -LiteralPath "$work\client-result-status.txt"
+    [IO.File]::WriteAllText($completion,"state=$($clientStatus.state); time=$((Get-Date).ToString('o'))")
+   }
+  }catch{}
   Start-Sleep 2
  }
  if(-not (Test-Path $completion)){throw 'Client completion timeout.'}
@@ -179,6 +200,7 @@ try {
   }catch{$diag.Add("EVENTLOG=$logName UNAVAILABLE: $($_.Exception.Message)")}
  }
  $diag | Set-Content -LiteralPath "$work\smb-server-diagnostics.txt" -Encoding UTF8
+ if($clientStatus -and $clientStatus.state -eq 'failure'){throw "Client reported E2E failure: $($clientStatus.description)"}
  $e=Get-Content "$work\smb-server-evidence.txt" -Raw
  foreach($f in 'probe.cur','arial.ttf','profile.icm'){if($e -notmatch "FILE=$f;.*READ_AUDITED=[1-9]"){throw "Missing 4663 ReadData for $f"}}
  if($e -match 'FILE=uri-control.png;.*READ_AUDITED=[1-9]'){throw 'Negative control unexpectedly read.'}

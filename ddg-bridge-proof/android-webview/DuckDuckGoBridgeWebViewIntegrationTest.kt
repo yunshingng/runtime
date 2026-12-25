@@ -257,7 +257,7 @@ class DuckDuckGoBridgeWebViewIntegrationTest {
             }
         }
         webViews += webView
-        messaging.register(webView, callback)
+        onMain { messaging.register(webView, callback) }
         onMain { webView.loadUrl(pageUrl) }
 
         return Fixture(webView, intercepted, pageFinished, accessTokenCalls)

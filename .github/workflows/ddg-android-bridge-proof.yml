@@ -67,7 +67,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 ddg-bridge-proof/scripts/prove.py             --android ddg-android             --css ddg-content-scope-scripts             --config ddg-privacy-configuration             --out evidence
+          python3 ddg-bridge-proof/scripts/prove.py \
+            --android ddg-android \
+            --css ddg-content-scope-scripts \
+            --config ddg-privacy-configuration \
+            --out evidence
           cat evidence/source-audit.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Set up Java 21
@@ -92,21 +96,28 @@ jobs:
             :content-scope-scripts-impl:testDebugUnitTest
             :subscriptions-impl:testDebugUnitTest
           )
+          # DuckDuckGo enables Develocity Predictive Test Selection by default.
+          # Disable it here so every test class in both requested suites executes.
           for attempt in 1 2 3; do
-            echo "Gradle test attempt $attempt" | tee -a ../evidence/gradle-tests.log
-            if ./gradlew --init-script "$INIT_SCRIPT" --no-daemon --stacktrace "${TASKS[@]}" 2>&1 | tee -a ../evidence/gradle-tests.log; then
-              exit 0
+            echo "Gradle full-test attempt $attempt (pts.enabled=false)" | tee -a ../evidence/gradle-tests.log
+            if ./gradlew --init-script "$INIT_SCRIPT" --no-daemon -Dpts.enabled=false --stacktrace "${TASKS[@]}" 2>&1 | tee -a ../evidence/gradle-tests.log; then
+              break
             fi
             if ! grep -Eqi '429|Too Many Requests|Could not GET' ../evidence/gradle-tests.log; then
               echo "Gradle failed for a reason other than Maven Central rate limiting."
               exit 1
             fi
-            if [[ "$attempt" -lt 3 ]]; then
-              sleep $((attempt * 20))
+            if [[ "$attempt" -eq 3 ]]; then
+              echo "Gradle dependencies remained rate-limited after three attempts."
+              exit 1
             fi
+            sleep $((attempt * 20))
           done
-          echo "Gradle dependencies remained rate-limited after three attempts."
-          exit 1
+          # A successful Gradle task is not enough: require non-empty JUnit reports
+          # from both modules and fail if any test fails or errors.
+          python3 ../ddg-bridge-proof/scripts/verify-gradle-tests.py \
+            --root . \
+            --out ../evidence
 
       - name: Upload evidence
         if: always()
@@ -123,6 +134,9 @@ jobs:
         run: |
           {
             echo "## Evidence boundary"
+            if [[ -f evidence/unit-test-summary.md ]]; then
+              cat evidence/unit-test-summary.md
+            fi
             echo "- The source audit and repository unit tests are implementation evidence."
             echo "- They do not prove an attacker controls a production DuckDuckGo subdomain."
             echo "- This harness never reads, prints, persists, or transmits a real user's access token."

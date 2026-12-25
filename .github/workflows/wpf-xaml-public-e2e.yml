@@ -1,49 +1,94 @@
-name: WPF restrictive XAML E2E harness
+name: WPF restrictive XAML remote SMB E2E (two Windows runners)
 
 on:
   workflow_dispatch:
   push:
     branches:
-      - wpf-xaml-public-e2e
+      - wpf-xaml-remote-smb-two-runner
       - wpf-xaml-smbserver-etw-proof
     paths:
       - 'eng/wpf-xaml-e2e/**'
-      - '.github/workflows/wpf-xaml-public-e2e.yml'
-
-concurrency:
-  group: wpf-xaml-public-e2e-${{ github.ref }}
-  cancel-in-progress: false
+      - '.github/workflows/wpf-xaml-remote-smb-e2e.yml'
 
 permissions:
   contents: read
 
+concurrency:
+  group: wpf-xaml-remote-smb-e2e-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  windows-build-and-xps-validation:
+  remote-smb-server:
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 12
     steps:
-      - name: Checkout
+      - name: Checkout harness
         uses: actions/checkout@v4
         with:
           ref: ${{ github.ref_name }}
           fetch-depth: 1
-          filter: blob:none
           sparse-checkout: |
             eng/wpf-xaml-e2e
 
-      - name: Install .NET 10 SDK
+      - name: Start isolated SMB and XAML servers through bore.pub
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $basePort = 42000 + ( [int]($env:GITHUB_RUN_ID % 6000) * 2 )
+          $seed = "$env:GITHUB_REPOSITORY|$env:GITHUB_RUN_ID|$env:GITHUB_RUN_ATTEMPT|wpf-xaml-remote-e2e"
+          $bytes = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($seed))
+          $token = [Convert]::ToHexString($bytes).Substring(0, 32)
+          "REMOTE_SMB_PORT=$basePort"
+          "REMOTE_HTTP_PORT=$($basePort + 1)"
+          & .\eng\wpf-xaml-e2e\ci-remote-smb-server.ps1 -SmbPort $basePort -HttpTunnelPort ($basePort + 1) -CompletionToken $token -TimeoutSeconds 480
+
+      - name: Upload remote SMB server evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wpf-xaml-remote-smb-server-evidence
+          path: |
+            ${{ runner.temp }}/WpfRemoteSMB-Work/
+          if-no-files-found: warn
+          retention-days: 7
+
+  remote-wpf-client:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - name: Checkout harness
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 1
+          sparse-checkout: |
+            eng/wpf-xaml-e2e
+
+      - name: Install .NET SDK
         uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
 
-      - name: Record runner and SDK
+      - name: Install exact .NET 10.0.15 runtimes
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          Get-ComputerInfo | Select-Object WindowsProductName, WindowsVersion, OsBuildNumber
-          dotnet --info
+          $dotnetRoot = Join-Path $env:RUNNER_TEMP 'dotnet-10.0.15'
+          $installer = Join-Path $env:RUNNER_TEMP 'dotnet-install.ps1'
+          Invoke-WebRequest -Uri 'https://dot.net/v1/dotnet-install.ps1' -OutFile $installer
+          & $installer -Runtime dotnet -Version 10.0.15 -InstallDir $dotnetRoot -NoPath
+          if (-not $?) { throw 'Installing .NET runtime 10.0.15 failed.' }
+          & $installer -Runtime windowsdesktop -Version 10.0.15 -InstallDir $dotnetRoot -NoPath
+          if (-not $?) { throw 'Installing Windows Desktop runtime 10.0.15 failed.' }
+          Add-Content -Path $env:GITHUB_ENV -Value "DOTNET_ROOT=$dotnetRoot"
+          Add-Content -Path $env:GITHUB_PATH -Value $dotnetRoot
+          $runtimes = & (Join-Path $dotnetRoot 'dotnet.exe') --list-runtimes | Out-String
+          if ($runtimes -notmatch 'Microsoft.NETCore.App 10\.0\.15' -or $runtimes -notmatch 'Microsoft.WindowsDesktop.App 10\.0\.15') {
+            throw 'The exact .NETCore.App and WindowsDesktop.App 10.0.15 runtimes were not installed.'
+          }
+          $runtimes
 
-      - name: Parse PowerShell lab scripts
+      - name: Parse PowerShell harness scripts
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -59,10 +104,9 @@ jobs:
           }
           Write-Host "Parsed $($files.Count) PowerShell scripts successfully."
 
-      - name: Build WPF harness
+      - name: Build WPF XPS harness
         shell: pwsh
         run: |
-          $ErrorActionPreference = 'Stop'
           $ErrorActionPreference = 'Stop'
           $harness = Join-Path $env:RUNNER_TEMP 'WpfXamlHarness'
           Copy-Item -Path (Join-Path $env:GITHUB_WORKSPACE 'eng/wpf-xaml-e2e') -Destination $harness -Recurse -Force
@@ -72,53 +116,36 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "dotnet build failed: $LASTEXITCODE" }
           } finally { Pop-Location }
 
-      - name: Install exact .NET 10.0.15 runtimes for report-version reproduction
+      - name: Validate generated XPS navigation package
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $dotnetRoot = Join-Path $env:RUNNER_TEMP 'dotnet-10.0.15'
-          $installer = Join-Path $env:RUNNER_TEMP 'dotnet-install.ps1'
-          Invoke-WebRequest -Uri 'https://dot.net/v1/dotnet-install.ps1' -OutFile $installer
-          & $installer -Runtime dotnet -Version 10.0.15 -InstallDir $dotnetRoot -NoPath
-          if (-not $?) { throw "Installing .NET runtime 10.0.15 failed." }
-          & $installer -Runtime windowsdesktop -Version 10.0.15 -InstallDir $dotnetRoot -NoPath
-          if (-not $?) { throw "Installing Windows Desktop runtime 10.0.15 failed." }
-          Add-Content -Path $env:GITHUB_ENV -Value "DOTNET_ROOT=$dotnetRoot"
-          Add-Content -Path $env:GITHUB_PATH -Value $dotnetRoot
-          & (Join-Path $dotnetRoot 'dotnet.exe') --list-runtimes
-          $runtimes = & (Join-Path $dotnetRoot 'dotnet.exe') --list-runtimes | Out-String
-          if ($runtimes -notmatch 'Microsoft.NETCore.App 10\.0\.15' -or $runtimes -notmatch 'Microsoft.WindowsDesktop.App 10\.0\.15') {
-            throw 'The exact .NETCore.App and WindowsDesktop.App 10.0.15 runtimes were not installed.'
-          }
-
-      - name: Validate generated XPS navigation targets
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
+          $basePort = 42000 + ( [int]($env:GITHUB_RUN_ID % 6000) * 2 )
           $harness = Join-Path $env:RUNNER_TEMP 'WpfXamlHarness'
           $assembly = Join-Path $harness 'src\bin\Release\net10.0-windows\WpfXpsUncE2E.dll'
-          if (-not (Test-Path -LiteralPath $assembly)) { throw "Built harness not found: $assembly" }
-          dotnet $assembly --validate-xps-only --xaml-base-url http://127.0.0.1:8765/ --work-dir "$env:RUNNER_TEMP\WpfXpsE2E" --report "$env:RUNNER_TEMP\WpfXpsE2E\xps-validation.txt"
-          if ($LASTEXITCODE -ne 0) { throw "XPS validation failed: $LASTEXITCODE" }
+          $work = Join-Path $env:RUNNER_TEMP 'WpfRemoteXpsValidation'
+          dotnet $assembly --validate-xps-only --xaml-base-url ("http://bore.pub:"+($basePort+1)+"/") --work-dir $work --report (Join-Path $work 'xps-validation.txt')
+          if ($LASTEXITCODE -ne 0) { throw "XPS package validation failed: $LASTEXITCODE" }
 
-      - name: Run local XPS to external XAML to SMB loopback E2E
+      - name: Run remote WPF XPS to SMB E2E
         shell: pwsh
         run: |
-          $harness = Join-Path $env:RUNNER_TEMP 'WpfXamlHarness'
-          Push-Location $harness
-          try {
-            & .\ci-loopback-e2e.ps1
-            if ($LASTEXITCODE -ne 0) { throw "Loopback E2E failed: $LASTEXITCODE" }
-          } finally { Pop-Location }
+          $ErrorActionPreference = 'Stop'
+          $basePort = 42000 + ( [int]($env:GITHUB_RUN_ID % 6000) * 2 )
+          $seed = "$env:GITHUB_REPOSITORY|$env:GITHUB_RUN_ID|$env:GITHUB_RUN_ATTEMPT|wpf-xaml-remote-e2e"
+          $bytes = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($seed))
+          $token = [Convert]::ToHexString($bytes).Substring(0, 32)
+          & .\eng\wpf-xaml-e2e\ci-remote-smb-client.ps1 -SmbPort $basePort -HttpTunnelPort ($basePort + 1) -CompletionToken $token
+          if ($LASTEXITCODE -ne 0) { throw "Remote WPF client failed: $LASTEXITCODE" }
 
-      - name: Upload build and XPS validation evidence
+      - name: Upload remote WPF client evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: wpf-xaml-public-ci-evidence
+          name: wpf-xaml-remote-smb-client-evidence
           path: |
-            ${{ runner.temp }}/WpfXpsE2E/
-            ${{ runner.temp }}/WpfAuditCI-Work/
+            ${{ runner.temp }}/WpfRemoteSMB-Client/
+            ${{ runner.temp }}/WpfRemoteXpsValidation/
             ${{ runner.temp }}/WpfXamlHarness/src/bin/Release/
           if-no-files-found: warn
           retention-days: 7

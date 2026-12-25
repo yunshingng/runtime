@@ -13,12 +13,20 @@ $backup=Join-Path $work 'audit-policy-before.csv'
 $server=$null
 $shareCreated=$false
 $auditChanged=$false
+$userCreated=$false
+$mappingCreated=$false
 $start=Get-Date
-$account="$env:COMPUTERNAME\$env:USERNAME"
+$testUser='WpfXpsCIUser'
+$account="$env:COMPUTERNAME\$testUser"
+$testPassword=$null
 $pngBase64='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/XwAAAABJRU5ErkJggg=='
 New-Item -ItemType Directory -Path $work -Force | Out-Null
 if(Get-SmbShare -Name $share -ErrorAction SilentlyContinue){throw "Unexpected pre-existing share $share"}
+if(Get-LocalUser -Name $testUser -ErrorAction SilentlyContinue){throw "Unexpected pre-existing local user $testUser"}
 try {
+ $testPassword=ConvertTo-SecureString ("WpfXps-" + [Guid]::NewGuid().ToString('N') + "-Aa1!") -AsPlainText -Force
+ New-LocalUser -Name $testUser -Password $testPassword -PasswordNeverExpires -AccountNeverExpires -Description 'Disposable CI SMB authentication identity' | Out-Null
+ $userCreated=$true
  New-Item -ItemType Directory -Path $root -Force | Out-Null
  $cursor=Get-ChildItem (Join-Path $env:WINDIR 'Cursors') -Filter '*.cur' -File | Select-Object -First 1
  $font=Join-Path $env:WINDIR 'Fonts\arial.ttf'
@@ -68,7 +76,11 @@ try {
   Where-Object { $_.Message -match '(?i)audit-calibration-local\.bin' -and $_.Message -match '(?i)ReadData' } |
   Select-Object -First 1
  if($localCalEvent){"CI_LOCAL_4663_CALIBRATION=PASS; EventRecordId=$($localCalEvent.RecordId)"}else{"CI_LOCAL_4663_CALIBRATION=NOT_OBSERVED"}
- $calibrationBytes=[IO.File]::ReadAllBytes("\\127.0.0.1\$share\audit-calibration.bin")
+ $remoteShare="\\127.0.0.1\$share"
+ $null=New-SmbMapping -RemotePath $remoteShare -UserName $account -Password $testPassword -Persistent:$false -ErrorAction Stop
+ $mappingCreated=$true
+ "CI_SMB_MAPPING=ESTABLISHED; RemotePath=$remoteShare; Identity=$account"
+ $calibrationBytes=[IO.File]::ReadAllBytes("$remoteShare\audit-calibration.bin")
  if($calibrationBytes.Length -eq 0){throw 'SMB calibration read returned an empty file.'}
  $calDeadline=(Get-Date).AddSeconds(8); $calEvent=$null
  do {
@@ -96,9 +108,9 @@ try {
  if(-not $ready){throw 'XAML HTTP listener did not become ready.'}
  $assembly=Join-Path $PSScriptRoot 'src\bin\Release\net10.0-windows\WpfXpsUncE2E.dll'
  if(-not (Test-Path $assembly)){throw "Built harness not found: $assembly"}
- & dotnet $assembly --smb-host 127.0.0.1 --share $share --test-user $env:USERNAME --xaml-base-url http://127.0.0.1:8765/ --work-dir $work --report $clientReport --http-log $httpLog --auto-ui --ci-allow-elevated
+ & dotnet $assembly --smb-host 127.0.0.1 --share $share --test-user $testUser --xaml-base-url http://127.0.0.1:8765/ --work-dir $work --report $clientReport --http-log $httpLog --auto-ui --ci-allow-elevated
  if($LASTEXITCODE -ne 0){throw "Automated WPF XPS navigation failed with exit code $LASTEXITCODE"}
- & (Join-Path $PSScriptRoot 'collect-smb-evidence.ps1') -ClientIp 127.0.0.1 -ShareName $share -TestUser $env:USERNAME -Since $start -OutputPath $evidence | Out-Null
+ & (Join-Path $PSScriptRoot 'collect-smb-evidence.ps1') -ClientIp 127.0.0.1 -ShareName $share -TestUser $testUser -Since $start -OutputPath $evidence | Out-Null
  $httpText=Get-Content -LiteralPath $httpLog -Raw
  foreach($case in 'allowed-control','disallowed-control','uri-control','cursor','font','color'){
   if($httpText -notmatch "case=$case run="){throw "Missing HTTP request for XPS route $case"}
@@ -123,11 +135,21 @@ try {
  if(-not $calibrationPassed){Write-Warning '4663 file-system audit calibration unavailable on this hosted runner; do not interpret 5145 as proof that file bytes were read.'}
  if(($readCounts.Values | Where-Object {$_ -gt 0}).Count -ne 3){throw 'Not all three suspected TypeConverter resources had 5145 ReadData-granted access checks.'}
  if($uriRead -gt 0){throw 'ImageSource URI negative control unexpectedly received a ReadData-granted access check.'}
- if($evidenceText -match 'NTLM_AUTHENTICATION=SUCCESS'){Write-Host 'CI_LOOPBACK_NTLM=SUCCESS'}elseif($evidenceText -match 'NTLM_AUTHENTICATION=ATTEMPT_ONLY'){Write-Host 'CI_LOOPBACK_NTLM=ATTEMPT_ONLY'}else{Write-Host 'CI_LOOPBACK_NTLM=NOT_CONFIRMED'}
+ if($evidenceText -match 'NTLM_AUTHENTICATION=SUCCESS'){
+  Write-Host 'CI_LOOPBACK_NTLM=SUCCESS'
+ }elseif($evidenceText -match 'NTLM_AUTHENTICATION=ATTEMPT_ONLY'){
+  Write-Host 'CI_LOOPBACK_NTLM=ATTEMPT_ONLY'
+  throw 'SMB NTLM authentication failed (4625 only).'
+ }else{
+  Write-Host 'CI_LOOPBACK_NTLM=NOT_CONFIRMED'
+  throw 'No matching NTLM network logon (4624/4625) was recorded for the disposable SMB identity.'
+ }
  Write-Host 'CI_LOOPBACK_E2E=PASS (XPS external-XAML navigation plus SMB ReadData-granted access checks; not proof of file-byte reads or NTLM authentication)'
 } finally {
  if($server -and -not $server.HasExited){Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue}
+ if($mappingCreated){Remove-SmbMapping -RemotePath ("\\127.0.0.1\" + $share) -Force -UpdateProfile:$false -ErrorAction SilentlyContinue}
  if($shareCreated){Remove-SmbShare -Name $share -Force -ErrorAction SilentlyContinue}
+ if($userCreated){Remove-LocalUser -Name $testUser -ErrorAction SilentlyContinue}
  if($auditChanged -and (Test-Path $backup)){& auditpol.exe /restore /file:$backup | Out-Null}
  if(Test-Path $root){Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue}
 }

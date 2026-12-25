@@ -1,0 +1,58 @@
+name: WPF restrictive XAML E2E harness
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - wpf-xaml-public-e2e
+    paths:
+      - 'eng/wpf-xaml-e2e/**'
+      - '.github/workflows/wpf-xaml-public-e2e.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  windows-build-and-xps-validation:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: wpf-xaml-public-e2e
+
+      - name: Install .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Record runner and SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Get-ComputerInfo | Select-Object WindowsProductName, WindowsVersion, OsBuildNumber
+          dotnet --info
+
+      - name: Build WPF harness
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet build eng/wpf-xaml-e2e/src/WpfXpsUncE2E.csproj -c Release --verbosity minimal
+
+      - name: Validate generated XPS navigation targets
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet run --no-build -c Release --project eng/wpf-xaml-e2e/src/WpfXpsUncE2E.csproj -- --validate-xps-only --xaml-base-url http://127.0.0.1:8765/ --work-dir "$env:RUNNER_TEMP\WpfXpsE2E" --report "$env:RUNNER_TEMP\WpfXpsE2E\xps-validation.txt"
+
+      - name: Upload build and XPS validation evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wpf-xaml-public-ci-evidence
+          path: |
+            ${{ runner.temp }}/WpfXpsE2E/
+            eng/wpf-xaml-e2e/src/bin/Release/
+          if-no-files-found: warn
+          retention-days: 7

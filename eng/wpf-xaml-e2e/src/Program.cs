@@ -117,7 +117,7 @@ internal static class Program
     }
     private static void VerifySentinelUnrestrictedControl()
     {
-        const string xaml = "<probe:ProbeDisallowedSentinel xmlns:probe=\\"clr-namespace:WpfXpsUncE2E;assembly=WpfXpsUncE2E\\" />";
+        const string xaml = """<probe:ProbeDisallowedSentinel xmlns:probe="clr-namespace:WpfXpsUncE2E;assembly=WpfXpsUncE2E" />""";
         int before = WpfXpsUncE2E.ProbeDisallowedSentinel.CreatedCount;
         _ = XamlReader.Parse(xaml);
         int created = WpfXpsUncE2E.ProbeDisallowedSentinel.CreatedCount - before;

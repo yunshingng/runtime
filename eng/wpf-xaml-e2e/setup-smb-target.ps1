@@ -50,11 +50,11 @@ try {
  }
  & auditpol.exe /backup /file:$backup | Out-Null
  if($LASTEXITCODE -ne 0 -or -not (Test-Path $backup)){throw 'Could not back up audit policy.'}
+ $auditChanged=$true
  foreach($subcategory in 'Detailed File Share','Logon','File System'){
   & auditpol.exe /set /subcategory:$subcategory /success:enable /failure:enable | Out-Null
   if($LASTEXITCODE -ne 0){throw "Could not enable audit subcategory $subcategory."}
  }
- $auditChanged=$true
  New-NetFirewallRule -DisplayName $rules[0] -Direction Inbound -Action Allow -Protocol TCP -LocalPort 445 -RemoteAddress $ClientIp | Out-Null
  $createdRules += $rules[0]
  New-NetFirewallRule -DisplayName $rules[1] -Direction Inbound -Action Allow -Protocol TCP -LocalPort $HttpPort -RemoteAddress $ClientIp | Out-Null

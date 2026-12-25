@@ -39,7 +39,7 @@ function Get-CaseXaml([string]$case){
 <Page xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="FontFamilyConverter"><Grid Background="White"><TextBlock Text="FontFamilyConverter remote font source" FontFamily="$font" FontSize="32" Margin="30"/></Grid></Page>
 "@ }
     'color' { return @"
-<Page xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="ContextColor"><Grid><Border Width="760" Height="260" Margin="30" Background="#FFF0F0F0"><TextBlock Text="ContextColor remote ICC/ICM profile" FontSize="22" Margin="24"/></Border><Grid.Resources><SolidColorBrush x:Key="RemoteProfile" Color="ContextColor $icc 1.0,0,0,0"/></Grid.Resources></Grid></Page>
+<Page xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Title="ContextColor"><Grid><Grid.Resources><SolidColorBrush x:Key="RemoteProfile" Color="ContextColor $icc 1.0,0,0,0"/></Grid.Resources><Border Width="760" Height="260" Margin="30" Background="{StaticResource RemoteProfile}"><TextBlock Text="ContextColor remote ICC/ICM profile" FontSize="22" Margin="24"/></Border></Grid></Page>
 "@ }
     default { return $null }
   }

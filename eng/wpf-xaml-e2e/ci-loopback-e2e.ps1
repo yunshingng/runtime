@@ -80,10 +80,14 @@ try {
  $calDeadline=(Get-Date).AddSeconds(8); $calEvent=$null
  do {
   $calEvent=Get-WinEvent -FilterHashtable @{LogName='Security';Id=4663;StartTime=$start} -ErrorAction SilentlyContinue |
-   Where-Object { $_.Message -match '(?i)audit-calibration\\.bin' -and $_.Message -match '(?i)ReadData' } |
+   Where-Object { $_.Message -match '(?i)audit-calibration\.bin' -and $_.Message -match '(?i)ReadData' } |
    Select-Object -First 1
   if(-not $calEvent){Start-Sleep -Milliseconds 250}
  } while(-not $calEvent -and (Get-Date) -lt $calDeadline)
+  $localCalEvent=Get-WinEvent -FilterHashtable @{LogName='Security';Id=4663;StartTime=$start} -ErrorAction SilentlyContinue |
+   Where-Object { $_.Message -match '(?i)audit-calibration-local\.bin' -and $_.Message -match '(?i)ReadData' } |
+   Select-Object -First 1
+  if($localCalEvent){"CI_LOCAL_4663_CALIBRATION=PASS; EventRecordId=$($localCalEvent.RecordId)"}else{"CI_LOCAL_4663_CALIBRATION=NOT_OBSERVED"}
  $calibrationPassed=[bool]$calEvent
  if($calibrationPassed){
   "CI_4663_CALIBRATION=PASS; EventRecordId=$($calEvent.RecordId); Time=$($calEvent.TimeCreated.ToString('o'))"
@@ -91,7 +95,6 @@ try {
   "CI_4663_CALIBRATION=FAIL; direct SMB read returned $($calibrationBytes.Length) bytes but no 4663 was observed."
   $calAcl | Format-List Path,Owner,Audit | Out-String | Set-Content -LiteralPath (Join-Path $work 'calibration-sacl.txt')
  }
- $start=Get-Date
  $serverScript=Join-Path $PSScriptRoot 'serve-xaml.ps1'
  $pwsh=(Get-Command pwsh).Source
  $server=Start-Process -FilePath $pwsh -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',$serverScript,'-SmbHost','127.0.0.1','-ShareName',$share,'-Port','8765','-LogPath',$httpLog) -PassThru -WindowStyle Hidden
@@ -104,7 +107,6 @@ try {
  if(-not $ready){throw 'XAML HTTP listener did not become ready.'}
  $assembly=Join-Path $PSScriptRoot 'src\bin\Release\net10.0-windows\WpfXpsUncE2E.dll'
  if(-not (Test-Path $assembly)){throw "Built harness not found: $assembly"}
- $start=Get-Date
  & dotnet $assembly --smb-host 127.0.0.1 --share $share --test-user $env:USERNAME --xaml-base-url http://127.0.0.1:8765/ --work-dir $work --report $clientReport --http-log $httpLog --auto-ui --ci-allow-elevated
  if($LASTEXITCODE -ne 0){throw "Automated WPF XPS navigation failed with exit code $LASTEXITCODE"}
  & (Join-Path $PSScriptRoot 'collect-smb-evidence.ps1') -ClientIp 127.0.0.1 -ShareName $share -TestUser $testUser -Since $start -OutputPath $evidence | Out-Null

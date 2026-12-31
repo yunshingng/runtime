@@ -13,6 +13,11 @@ on:
     paths:
       - .github/workflows/mongodb-tenant-applyops-e2e.yml
       - security-labs/mongodb-tenant-applyops-e2e.py
+  workflow_run:
+    workflows:
+      - DuckDuckGo Android Native Bridge Validation
+    types:
+      - completed
   workflow_dispatch:
 
 permissions:
@@ -24,6 +29,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: lab/mongodb-tenant-applyops-e2e
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'

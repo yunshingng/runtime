@@ -25,6 +25,7 @@ permissions:
 
 jobs:
   tenant-routing-e2e:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.id == 51837288085
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:

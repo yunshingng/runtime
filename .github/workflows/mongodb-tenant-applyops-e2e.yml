@@ -52,3 +52,5 @@ jobs:
           retention-days: 7
 
 # Explicit workflow revision to trigger the isolated branch push run.
+
+# Push trigger after registration on the repository default branch.

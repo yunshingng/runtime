@@ -41,7 +41,7 @@ class MongoWire:
     def __init__(self, port):
         self.port, self.request_id = port, 0
 
-    def command(self, database, command, tenant=None):
+    def exchange(self, sock, database, command, tenant=None):
         self.request_id += 1
         body = dict(command)
         body["$db"] = database
@@ -50,15 +50,14 @@ class MongoWire:
             sections.extend(b"\x02" + tenant_token(tenant).encode("ascii") + b"\x00")
         sections.extend(b"\x00" + BSON.encode(body))
         payload = struct.pack("<I", 0) + sections
-        packet = struct.pack("<iiii", 16 + len(payload), self.request_id, 0, OP_MSG) + payload
-        with socket.create_connection(("127.0.0.1", self.port), timeout=10) as sock:
-            sock.settimeout(10)
-            sock.sendall(packet)
-            header = read_exact(sock, 16)
-            size, _, response_to, opcode = struct.unpack("<iiii", header)
-            if opcode != OP_MSG or response_to != self.request_id or size < 21:
-                raise RuntimeError(f"invalid Mongo response header: {size}/{response_to}/{opcode}")
-            response = read_exact(sock, size - 16)
+        request_id = self.request_id
+        packet = struct.pack("<iiii", 16 + len(payload), request_id, 0, OP_MSG) + payload
+        sock.sendall(packet)
+        header = read_exact(sock, 16)
+        size, _, response_to, opcode = struct.unpack("<iiii", header)
+        if opcode != OP_MSG or response_to != request_id or size < 21:
+            raise RuntimeError(f"invalid Mongo response header: {size}/{response_to}/{opcode}")
+        response = read_exact(sock, size - 16)
         offset = 4
         while offset < len(response):
             section_kind = response[offset]
@@ -72,6 +71,13 @@ class MongoWire:
                 continue
             raise RuntimeError(f"unsupported response section {section_kind}")
         raise RuntimeError("Mongo response has no body")
+
+    def command(self, database, command, tenant=None):
+        with socket.create_connection(("127.0.0.1", self.port), timeout=10) as sock:
+            sock.settimeout(10)
+            # Negotiate the wire protocol on each short-lived connection before the test command.
+            self.exchange(sock, "admin", {"hello": 1, "helloOk": True})
+            return self.exchange(sock, database, command, tenant)
 
     def ok(self, database, command, tenant=None):
         result = self.command(database, command, tenant)

@@ -1,0 +1,27 @@
+name: MongoDB CMC cursor privilege-revocation E2E
+
+on:
+  push:
+    branches:
+      - lab/mongodb-cmc-cursor-privilege-revocation-e2e
+    paths:
+      - security/mongodb-cmc-cursor-privilege-revocation-e2e.sh
+      - .github/workflows/mongodb-cmc-cursor-privilege-revocation-e2e.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  authenticated-sharded-cursor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Docker environment
+        run: docker version
+
+      - name: Run MongoDB 9.0.9 cursor privilege revocation E2E
+        run: bash security/mongodb-cmc-cursor-privilege-revocation-e2e.sh

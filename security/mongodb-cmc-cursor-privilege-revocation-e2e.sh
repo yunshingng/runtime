@@ -5,7 +5,7 @@ IMAGE=mongo:9.0.9
 NETWORK=mongo-cmc-revocation-e2e
 KEY_VOLUME=mongo-cmc-revocation-key
 NAMES=(cfg shard0 shard1 shard2 mongos)
-ROOT_PASS="RootPass-$(openssl rand -hex 12)"
+ROOT_PASS=$(openssl rand -hex 20)
 READER_PASS="ReaderPass-$(openssl rand -hex 12)"
 WORK="$(mktemp -d)"
 
@@ -83,7 +83,8 @@ for (const shard of ["s0/shard0:27018", "s1/shard1:27018", "s2/shard2:27018"]) {
   const result = admin.runCommand({addShard: shard});
   if (result.ok !== 1) throw new Error("addShard failed: " + EJSON.stringify(result));
 }
-admin.createUser({user:"root",pwd:"$ROOT_PASS",roles:[{role:"root",db:"admin"}]});
+const createRoot = admin.runCommand({createUser:"root",pwd:"$ROOT_PASS",roles:[{role:"root",db:"admin"}]});
+if (createRoot.ok !== 1) throw new Error("create root: " + EJSON.stringify(createRoot));
 print("AUTH_BOOTSTRAP=PASS");
 MONGO
 
@@ -104,7 +105,7 @@ ok(admin.runCommand({
 ok(admin.runCommand({
   createUser:"cmcReader",
   pwd:"$READER_PASS",
-  roles:[{role:"cmcReaderRole",db:"admin"}]
+  roles:[{role:"cmcReaderRole",db:"admin"},{role:"read",db:"auth_placeholder"}]
 }), "create restricted CMC user");
 print("AUTHZ_FIXTURE=READER_HAS_ONLY_CHECK_METADATA_CONSISTENCY");
 MONGO

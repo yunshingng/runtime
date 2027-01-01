@@ -194,7 +194,7 @@ print("NEW_COMMAND=BLOCKED_UNAUTHORIZED");
 // Reuse the same explicit session id to retrieve the pre-existing router cursor.
 const getMore = readerAdmin.runCommand({
   getMore: initial.cursor.id,
-  collection: "$cmd.aggregate",
+  collection: "\$cmd.aggregate",
   batchSize: 1
 });
 print("GETMORE_RESULT=" + EJSON.stringify(getMore));

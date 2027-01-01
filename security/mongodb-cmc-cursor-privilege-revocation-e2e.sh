@@ -6,6 +6,7 @@ NETWORK=mongo-cmc-revocation-e2e
 KEY_VOLUME=mongo-cmc-revocation-key
 NAMES=(cfg shard0 shard1 shard2 mongos)
 ROOT_PASS=$(openssl rand -hex 20)
+SHARD1_PASS=$(openssl rand -hex 20)
 READER_PASS="ReaderPass-$(openssl rand -hex 12)"
 WORK="$(mktemp -d)"
 
@@ -72,6 +73,17 @@ for spec in "shard0:s0" "shard1:s1" "shard2:s2"; do
   init_rs "$name" 27018 "$rs" no
 done
 
+# Create a shard-local fixture administrator before adding the shard to mongos.
+docker exec -i shard1 mongosh --quiet --host localhost:27018 <<MONGO
+const result = db.getSiblingDB("admin").runCommand({
+  createUser:"shardFixtureAdmin",
+  pwd:"$SHARD1_PASS",
+  roles:[{role:"root",db:"admin"}]
+});
+if (result.ok !== 1) throw new Error("create shard fixture admin: " + EJSON.stringify(result));
+print("SHARD_LOCAL_ADMIN=PASS");
+MONGO
+
 docker run -d --name mongos --network "$NETWORK" -v "$KEY_VOLUME:/keydir:ro" "$IMAGE" \
   mongos --configdb cfg/cfg:27019 --port 27017 --bind_ip_all --keyFile /keydir/key
 wait_for mongos 27017 'db.adminCommand({ping:1}).ok'
@@ -125,7 +137,7 @@ for (let i = 0; i < 12; i++) {
 print("MISPLACED_COLLECTIONS=12_CREATED_ON_NON_PRIMARY_SHARD");
 MONGO
 docker exec -i shard1 mongosh --quiet --host localhost:27018 \
-  -u root -p "$ROOT_PASS" --authenticationDatabase admin < "$WORK/misplaced.js"
+  -u shardFixtureAdmin -p "$SHARD1_PASS" --authenticationDatabase admin < "$WORK/misplaced.js"
 
 # Open a cluster-level cursor with batchSize=1 and record its first cursor id.
 FIRST_OUTPUT=$(docker exec mongos mongosh --quiet --host localhost:27017 \

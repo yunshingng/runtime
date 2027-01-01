@@ -1,0 +1,57 @@
+name: MongoDB tenant applyOps E2E
+
+on:
+  workflow_dispatch:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+
+jobs:
+  tenant-routing-e2e:
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'issue_comment' && github.event.issue.number == 10 && github.event.issue.pull_request && github.event.comment.body == '/run-mongodb-tenant-e2e')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: lab/mongodb-tenant-applyops-e2e
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install BSON codec
+        run: python -m pip install --disable-pip-version-check 'pymongo==4.10.1'
+      - name: Download MongoDB 9.0.9
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 --retry-delay 2 \
+            https://fastdl.mongodb.org/linux/mongodb-linux-x86_64-ubuntu2404-9.0.9.tgz \
+            --output "$RUNNER_TEMP/mongodb.tgz"
+          mkdir -p "$RUNNER_TEMP/mongodb"
+          tar -xzf "$RUNNER_TEMP/mongodb.tgz" -C "$RUNNER_TEMP/mongodb" --strip-components=1
+          "$RUNNER_TEMP/mongodb/bin/mongod" --version
+      - name: Run real mongod tenant E2E
+        shell: bash
+        run: |
+          set -euo pipefail
+          python security-labs/mongodb-tenant-applyops-e2e.py \
+            --mongod "$RUNNER_TEMP/mongodb/bin/mongod" \
+            --work-dir "$RUNNER_TEMP/mongodb-e2e-data"
+      - name: Stage mongod log
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p mongodb-e2e-data
+          if [ -f "$RUNNER_TEMP/mongodb-e2e-data/mongod.log" ]; then
+            cp "$RUNNER_TEMP/mongodb-e2e-data/mongod.log" mongodb-e2e-data/mongod.log
+          fi
+      - name: Upload mongod log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mongodb-tenant-applyops-e2e-log
+          path: mongodb-e2e-data/mongod.log
+          if-no-files-found: warn
+          retention-days: 7

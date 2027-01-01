@@ -51,7 +51,7 @@ def unsigned_tenant_token(tid):
     )
 
 
-def signed_user_token(tid, subject):
+def signed_user_token(tid, subject, expect_prefix=False):
     # Mirrors ValidatedTenancyScopeFactory::parseToken() test-token contract.
     header = {"typ": "JWT", "alg": "HS256", "kid": "test-only-kid"}
     claims = {
@@ -60,7 +60,7 @@ def signed_user_token(tid, subject):
         "aud": "mongod-testing",
         "mongodb/tenantId": str(tid),
         "exp": int(time.time()) + 600,
-        "mongodb/expectPrefix": False,
+        "mongodb/expectPrefix": expect_prefix,
     }
     payload = ".".join(
         [
@@ -385,72 +385,120 @@ def main():
         assert auth_before_a and auth_before_a["owner"] == "tenant-A-original"
         assert auth_before_b and auth_before_b["owner"] == "tenant-B-original"
 
-        # Control: tenant A's authenticated user can applyOps to an A entry.
-        control_reply = apply_insert(
-            mongo, None, tenant_a, database, collection,
-            auth_control_probe, "same-tenant-A-control",
-            security_token=token_a,
+        # Ordinary tenant-scoped writes derive their oplog tenant from the parsed namespace.
+        # With Atlas Proxy prefix mode, the server must reject a B-prefixed database under A's
+        # signed token before executing the write.
+        token_a_prefix = signed_user_token(tenant_a, "admin.tenantAOperator", expect_prefix=True)
+        token_b_prefix = signed_user_token(tenant_b, "admin.tenantBReader", expect_prefix=True)
+        prefix_db_a = f"{tenant_a}_{database}"
+        prefix_db_b = f"{tenant_b}_{database}"
+        prefix_probe = "authenticated-prefix-control"
+        prefix_ok = mongo.ok(
+            prefix_db_a,
+            {"insert": collection, "documents": [{"_id": prefix_probe, "owner": "tenant-A-prefix"}]},
+            security_token=token_a_prefix,
         )
-        print("AUTH_CONTROL_REPLY", json.dumps(control_reply, default=str, sort_keys=True), flush=True)
-        if control_reply.get("ok") != 1:
-            raise RuntimeError(
-                "authenticated same-tenant applyOps control failed; cross-tenant result is inconclusive: "
-                + json.dumps(control_reply, default=str, sort_keys=True)
-            )
-        control_after_a = mongo.find_one(
-            database, collection, security_token=token_a, doc_id=auth_control_probe
+        print("PREFIX_A_INSERT_REPLY", json.dumps(prefix_ok, default=str, sort_keys=True), flush=True)
+        prefix_after_a = mongo.find_one(
+            prefix_db_a, collection, security_token=token_a_prefix, doc_id=prefix_probe
         )
-        control_after_b = mongo.find_one(
-            database, collection, security_token=token_b, doc_id=auth_control_probe
+        prefix_after_b = mongo.find_one(
+            prefix_db_b, collection, security_token=token_b_prefix, doc_id=prefix_probe
         )
-        print("AUTH_CONTROL_AFTER_A", control_after_a, flush=True)
-        print("AUTH_CONTROL_AFTER_B", control_after_b, flush=True)
-        assert control_after_a and control_after_a.get("owner") == "same-tenant-A-control"
-        assert control_after_b is None
+        print("PREFIX_AFTER_A", prefix_after_a, flush=True)
+        print("PREFIX_AFTER_B", prefix_after_b, flush=True)
+        assert prefix_after_a and prefix_after_a.get("owner") == "tenant-A-prefix"
+        assert prefix_after_b is None
 
-        # Test: same authenticated tenant-A principal, but the entry asks for tenant B.
-        cross_reply = apply_insert(
-            mongo, None, tenant_b, database, collection,
-            auth_cross_probe, "inserted-by-tenant-A-user-entry-B",
-            security_token=token_a,
+        # A tenant-A token must not be able to name tenant B by supplying a prefixed $db.
+        prefix_mismatch_probe = "cross-tenant-prefix-mismatch-probe"
+        prefix_mismatch_reply = mongo.command(
+            prefix_db_b,
+            {"insert": collection, "documents": [{"_id": prefix_mismatch_probe, "owner": "wrong-prefix"}]},
+            security_token=token_a_prefix,
         )
-        print("AUTH_CROSS_APPLYOPS_REPLY", json.dumps(cross_reply, default=str, sort_keys=True), flush=True)
-        cross_after_a = mongo.find_one(
-            database, collection, security_token=token_a, doc_id=auth_cross_probe
+        print(
+            "PREFIX_MISMATCH_REPLY",
+            json.dumps(prefix_mismatch_reply, default=str, sort_keys=True),
+            flush=True,
         )
-        cross_after_b = mongo.find_one(
-            database, collection, security_token=token_b, doc_id=auth_cross_probe
+        mismatch_after_a = mongo.find_one(
+            prefix_db_a, collection, security_token=token_a_prefix, doc_id=prefix_mismatch_probe
         )
-        print("AUTH_CROSS_AFTER_A", cross_after_a, flush=True)
-        print("AUTH_CROSS_AFTER_B", cross_after_b, flush=True)
-
-        if (
-            cross_reply.get("ok") == 1
-            and cross_after_a
-            and cross_after_a.get("owner") == "inserted-by-tenant-A-user-entry-B"
-            and cross_after_b is None
+        mismatch_after_b = mongo.find_one(
+            prefix_db_b, collection, security_token=token_b_prefix, doc_id=prefix_mismatch_probe
+        )
+        print("PREFIX_MISMATCH_AFTER_A", mismatch_after_a, flush=True)
+        print("PREFIX_MISMATCH_AFTER_B", mismatch_after_b, flush=True)
+        if not (
+            prefix_mismatch_reply.get("ok") == 0
+            and prefix_mismatch_reply.get("code") == 8423384
+            and mismatch_after_a is None
+            and mismatch_after_b is None
         ):
-            print("AUTH_RESULT=CONFIRMED_AUTHENTICATED_CROSS_TENANT_WRITE", flush=True)
-        elif (
-            cross_reply.get("ok") != 1
-            and cross_reply.get("codeName") == "Unauthorized"
-            and cross_after_a is None
-            and cross_after_b is None
-        ):
-            print("AUTH_RESULT=TENANT_SCOPED_AUTHORIZATION_BLOCKED_CROSS_TENANT_INSERT", flush=True)
-        else:
             raise RuntimeError(
-                "authenticated cross-tenant postcondition unexpected: "
+                "tenant-prefix mismatch was not rejected as expected: "
                 + json.dumps(
                     {
-                        "reply": cross_reply,
-                        "afterA": cross_after_a,
-                        "afterB": cross_after_b,
+                        "reply": prefix_mismatch_reply,
+                        "afterA": mismatch_after_a,
+                        "afterB": mismatch_after_b,
                     },
                     default=str,
                     sort_keys=True,
                 )
             )
+        print("PREFIX_RESULT=TENANT_A_TOKEN_CANNOT_ADDRESS_TENANT_B", flush=True)
+
+        # The only user-supplied per-entry tid path is applyOps. A signed tenant principal is
+        # explicitly blocked by the command's default allowedWithSecurityToken=false guard.
+        blocked_applyops = apply_insert(
+            mongo,
+            None,
+            tenant_b,
+            database,
+            collection,
+            "authenticated-applyops-must-be-blocked",
+            "must-not-be-written",
+            security_token=token_a,
+        )
+        print(
+            "AUTH_APPLYOPS_REPLY",
+            json.dumps(blocked_applyops, default=str, sort_keys=True),
+            flush=True,
+        )
+        blocked_after_a = mongo.find_one(
+            database, collection, security_token=token_a,
+            doc_id="authenticated-applyops-must-be-blocked"
+        )
+        blocked_after_b = mongo.find_one(
+            database, collection, security_token=token_b,
+            doc_id="authenticated-applyops-must-be-blocked"
+        )
+        print("AUTH_APPLYOPS_AFTER_A", blocked_after_a, flush=True)
+        print("AUTH_APPLYOPS_AFTER_B", blocked_after_b, flush=True)
+        if not (
+            blocked_applyops.get("ok") == 0
+            and blocked_applyops.get("codeName") == "Unauthorized"
+            and blocked_after_a is None
+            and blocked_after_b is None
+        ):
+            raise RuntimeError(
+                "authenticated applyOps command was not blocked as expected: "
+                + json.dumps(
+                    {
+                        "reply": blocked_applyops,
+                        "afterA": blocked_after_a,
+                        "afterB": blocked_after_b,
+                    },
+                    default=str,
+                    sort_keys=True,
+                )
+            )
+        print(
+            "AUTH_RESULT=APPLYOPS_BLOCKED_AND_CROSS_TENANT_NAMESPACE_PREFIX_REJECTED",
+            flush=True,
+        )
     finally:
         stop_mongod(process)
         if log.exists():

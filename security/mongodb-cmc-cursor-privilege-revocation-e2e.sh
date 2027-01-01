@@ -101,7 +101,7 @@ print("AUTH_BOOTSTRAP=PASS");
 MONGO
 
 # Configure two database primaries so shard1 participates in the cluster-level check.
-docker exec mongos mongosh --quiet --host localhost:27017 \
+docker exec -i mongos mongosh --quiet --host localhost:27017 \
   -u root -p "$ROOT_PASS" --authenticationDatabase admin <<MONGO
 function ok(r, name) {
   if (!r || r.ok !== 1) throw new Error(name + ": " + EJSON.stringify(r));

@@ -275,3 +275,5 @@ if __name__ == "__main__":
     except Exception as error:
         print(f"E2E_FAILURE: {error}", file=sys.stderr, flush=True)
         raise
+
+# 2027-01-01: Trigger the public Actions push workflow for the real-mongod E2E.

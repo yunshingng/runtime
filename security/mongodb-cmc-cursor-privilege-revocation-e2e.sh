@@ -140,7 +140,7 @@ docker exec -i shard1 mongosh --quiet --host localhost:27018 \
   -u shardFixtureAdmin -p "$SHARD1_PASS" --authenticationDatabase admin < "$WORK/misplaced.js"
 
 # Open a cluster-level cursor with batchSize=1 and record its first cursor id.
-FIRST_OUTPUT=$(docker exec mongos mongosh --quiet --host localhost:27017 \
+FIRST_OUTPUT=$(docker exec -i mongos mongosh --quiet --host localhost:27017 \
   -u cmcReader -p "$READER_PASS" --authenticationDatabase admin <<'MONGO'
 const result = db.getSiblingDB("admin").runCommand({
   checkMetadataConsistency: 1,

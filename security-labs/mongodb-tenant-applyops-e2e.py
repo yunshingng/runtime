@@ -361,28 +361,14 @@ def main():
             },
             tenant_b,
         )
-        # This principal has changeStream + find on any normal namespace of tenant A only.
-        # It must not be able to observe data belonging to tenant B.
-        mongo.ok(
-            "admin",
-            {
-                "createRole": "tenantAClusterStreamReader",
-                "privileges": [
-                    {
-                        "resource": {"db": "", "collection": ""},
-                        "actions": ["find", "changeStream"],
-                    }
-                ],
-                "roles": [],
-            },
-            tenant_a,
-        )
+        # The built-in readAnyDatabase role grants find + changeStream across
+        # normal namespaces of this tenant, not across other tenants.
         mongo.ok(
             "admin",
             {
                 "createUser": "tenantAClusterStreamReader",
                 "pwd": "unused-e2e-password",
-                "roles": [{"role": "tenantAClusterStreamReader", "db": "admin"}],
+                "roles": [{"role": "readAnyDatabase", "db": "admin"}],
             },
             tenant_a,
         )

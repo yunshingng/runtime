@@ -3,6 +3,7 @@
 
 Reuses the raw OP_MSG/security-token helpers from mongodb-tenant-applyops-e2e.py.
 Runs against the real mongod binary supplied by the workflow.
+The Atlas-proxy prefix protocol is required in this run to test the production tenant-routing path.
 """
 import argparse
 import importlib.util

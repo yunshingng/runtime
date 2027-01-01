@@ -160,8 +160,8 @@ print("CURSOR_NS=" + result.cursor.ns);
 MONGO
 )
 echo "$FIRST_OUTPUT"
-CURSOR_ID=$(sed -n 's/^CURSOR_ID=//p' <<<"$FIRST_OUTPUT" | tail -n1)
-CURSOR_NS=$(sed -n 's/^CURSOR_NS=//p' <<<"$FIRST_OUTPUT" | tail -n1)
+CURSOR_ID=$(sed -n 's/.*CURSOR_ID=//p' <<<"$FIRST_OUTPUT" | tail -n1)
+CURSOR_NS=$(sed -n 's/.*CURSOR_NS=//p' <<<"$FIRST_OUTPUT" | tail -n1)
 if [[ -z "$CURSOR_ID" || -z "$CURSOR_NS" || "$CURSOR_ID" == "0" ]]; then
   echo "Failed to capture the live cursor id and namespace"
   exit 1

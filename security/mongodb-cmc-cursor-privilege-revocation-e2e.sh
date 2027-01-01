@@ -89,7 +89,7 @@ MONGO
 
 # Configure two database primaries so shard1 participates in the cluster-level check.
 docker exec mongos mongosh --quiet --host localhost:27017 \
-  -u root -p "$ROOT_PASS" --authenticationDatabase admin <<'MONGO'
+  -u root -p "$ROOT_PASS" --authenticationDatabase admin <<MONGO
 function ok(r, name) {
   if (!r || r.ok !== 1) throw new Error(name + ": " + EJSON.stringify(r));
 }
@@ -103,15 +103,11 @@ ok(admin.runCommand({
 }), "create restricted CMC role");
 ok(admin.runCommand({
   createUser:"cmcReader",
-  pwd:"__READER_PASS__",
+  pwd:"$READER_PASS",
   roles:[{role:"cmcReaderRole",db:"admin"}]
 }), "create restricted CMC user");
 print("AUTHZ_FIXTURE=READER_HAS_ONLY_CHECK_METADATA_CONSISTENCY");
 MONGO
-# Replace the password in the JS file without interpolating user-controlled content.
-# The random password is URL/string-safe (hex plus fixed prefix).
-# shellcheck disable=SC2016
-:
 
 cat > "$WORK/misplaced.js" <<'MONGO'
 const d = db.getSiblingDB("cmclab");

@@ -95,18 +95,23 @@ function ok(r, name) {
   if (!r || r.ok !== 1) throw new Error(name + ": " + EJSON.stringify(r));
 }
 const admin = db.getSiblingDB("admin");
+print("ROOT_LOGIN=PASS");
 ok(admin.runCommand({enableSharding:"cmclab", primaryShard:"s0"}), "enable cmclab on s0");
+print("ENABLE_CMC_DB=PASS");
 ok(admin.runCommand({enableSharding:"s1owner", primaryShard:"s1"}), "enable s1owner on s1");
+print("ENABLE_S1_DB=PASS");
 ok(admin.runCommand({
   createRole:"cmcReaderRole",
   privileges:[{resource:{cluster:true},actions:["checkMetadataConsistency"]}],
   roles:[]
 }), "create restricted CMC role");
+print("CREATE_CMC_ROLE=PASS");
 ok(admin.runCommand({
   createUser:"cmcReader",
   pwd:"$READER_PASS",
   roles:[{role:"cmcReaderRole",db:"admin"},{role:"read",db:"auth_placeholder"}]
 }), "create restricted CMC user");
+print("CREATE_CMC_USER=PASS");
 print("AUTHZ_FIXTURE=READER_HAS_ONLY_CHECK_METADATA_CONSISTENCY");
 MONGO
 

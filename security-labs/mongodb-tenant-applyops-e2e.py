@@ -382,7 +382,7 @@ def main():
             tenant_b,
         )
         print(
-            "AUTH_FIXTURES=TENANT_A_APPLYOPS_READWRITE_CLUSTER_STREAM_READER;"
+            "AUTH_FIXTURES=TENANT_A_BUILTIN_READ_ANY_DATABASE;"
             "TENANT_B_READONLY_AND_WRITER",
             flush=True,
         )

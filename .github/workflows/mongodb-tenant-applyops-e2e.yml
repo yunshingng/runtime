@@ -1,36 +1,23 @@
 name: MongoDB tenant applyOps E2E
 
 on:
-  schedule:
-    - cron: '*/5 * * * *'
   push:
     branches:
       - lab/mongodb-tenant-applyops-e2e
     paths:
       - .github/workflows/mongodb-tenant-applyops-e2e.yml
       - security-labs/mongodb-tenant-applyops-e2e.py
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-    branches:
-      - main
-    paths:
-      - .github/workflows/mongodb-tenant-applyops-e2e.yml
-      - security-labs/mongodb-tenant-applyops-e2e.py
-  issue_comment:
-    types: [created]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   tenant-routing-e2e:
-    if: github.event_name != 'issue_comment' || (github.event.issue.number == 10 && github.event.issue.pull_request && github.event.comment.body == '/run-mongodb-tenant-e2e')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: lab/mongodb-tenant-applyops-e2e
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -53,8 +40,14 @@ jobs:
           python security-labs/mongodb-tenant-applyops-e2e.py \
             --mongod "$RUNNER_TEMP/mongodb/bin/mongod" \
             --work-dir "$RUNNER_TEMP/mongodb-e2e-data"
+      - name: Stage mongod log
+        if: always()
+        shell: bash
+        run: |
           mkdir -p mongodb-e2e-data
-          cp "$RUNNER_TEMP/mongodb-e2e-data/mongod.log" mongodb-e2e-data/mongod.log
+          if [ -f "$RUNNER_TEMP/mongodb-e2e-data/mongod.log" ]; then
+            cp "$RUNNER_TEMP/mongodb-e2e-data/mongod.log" mongodb-e2e-data/mongod.log
+          fi
       - name: Upload mongod log
         if: always()
         uses: actions/upload-artifact@v4

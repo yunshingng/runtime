@@ -1,0 +1,36 @@
+name: MongoDB shard-key regex delete E2E
+
+on:
+  push:
+    branches:
+      - lab/mongodb-shard-key-regex-delete-e2e
+    paths:
+      - "security/mongodb-shard-key-regex-delete-e2e.sh"
+      - ".github/workflows/mongodb-shard-key-regex-delete-e2e.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  three-shard-regex-key-migration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show Docker version
+        run: docker version
+
+      - name: Run MongoDB 9.0.9 three-shard E2E
+        run: bash security/mongodb-shard-key-regex-delete-e2e.sh
+
+      - name: Preserve failure diagnostics
+        if: failure()
+        run: |
+          for name in cfg shard0 shard1 shard2 mongos; do
+            echo "::group::$name logs"
+            docker logs "$name" || true
+            echo "::endgroup::"
+          done

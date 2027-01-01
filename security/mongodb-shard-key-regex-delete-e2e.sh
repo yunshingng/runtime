@@ -121,13 +121,10 @@ checkEq(1, coll.countDocuments({_id: 1, sk: "aaa"}),
 print("SETUP=THREE_SHARD_CHUNKS_READY");
 print("BEFORE=" + dump(before));
 
-// Use an explicit retryable session. MongoDB requires retryWrites or a transaction for
-// a shard-key update that changes the owning shard on 9.0.9.
-const session = db.getMongo().startSession({retryWrites: true});
-const sessionDb = session.getDatabase("regexlab");
-
+// Connect with retryWrites=true so mongos can handle WouldChangeOwningShard using
+// its shard-key migration protocol.
 // Control case: a normal string shard-key move must delete only its pre-image.
-const controlUpdate = sessionDb.docs.updateOne(
+const controlUpdate = coll.updateOne(
     {_id: 2, sk: "a1"},
     {$set: {sk: "n", controlMoved: true}}
 );
@@ -142,7 +139,7 @@ print("CONTROL=PASS_NORMAL_STRING_SHARD_KEY_MIGRATION");
 // Select the Regex-valued shard-key document using an exact Regex-value equality predicate.
 // The migration delete's pre-image includes sk: /^a/. convertDocumentIntoQuery() currently
 // appends Regex values unwrapped, changing this to a pattern match against strings.
-const update = sessionDb.docs.updateOne(
+const update = coll.updateOne(
     {_id: 1, sk: {$eq: /^a/}},
     {$set: {sk: "m", moved: true}}
 );
@@ -157,8 +154,6 @@ const moved = coll.countDocuments({_id: 1, sk: "m", moved: true});
 print("AFTER=" + dump(after));
 print("COUNTS=" + dump({oldRegex, neighbor, moved}));
 
-session.endSession();
-
 if (oldRegex === 1 && neighbor === 0 && moved === 1) {
     print("RESULT=CONFIRMED_WRONG_DOCUMENT_DELETED");
     print("IMPACT=Shard-key update deleted the string-valued neighbour matching the Regex pre-image, left the original BSON-RegExp document behind, and inserted the post-image on the destination shard.");
@@ -172,4 +167,4 @@ if (oldRegex === 1 && neighbor === 0 && moved === 1) {
 MONGO
 
 docker cp "$JS_FILE" mongos:/tmp/mongodb-regex-shard-e2e.js
-docker exec mongos mongosh --quiet --host mongos:27017 --file /tmp/mongodb-regex-shard-e2e.js
+docker exec mongos mongosh --quiet "mongodb://mongos:27017/?retryWrites=true" --file /tmp/mongodb-regex-shard-e2e.js

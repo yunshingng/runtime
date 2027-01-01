@@ -113,9 +113,9 @@ check(inserted.acknowledged === true, "insert fixture docs", inserted);
 
 const before = coll.find({_id: 1}).toArray();
 checkEq(2, before.length, "two same-_id documents must exist on separate shards");
-checkEq(1, before.filter(d => d.sk instanceof RegExp).length,
+checkEq(1, coll.countDocuments({_id: 1, sk: {$type: "regex"}}),
        "one BSON Regex shard-key document must exist");
-checkEq(1, before.filter(d => d.sk === "aaa").length,
+checkEq(1, coll.countDocuments({_id: 1, sk: "aaa"}),
        "one string neighbour must exist");
 print("SETUP=THREE_SHARD_CHUNKS_READY");
 print("BEFORE=" + dump(before));
@@ -150,9 +150,9 @@ checkEq(1, update.matchedCount, "regex update matched");
 checkEq(1, update.modifiedCount, "regex update modified");
 
 const after = coll.find({_id: 1}).toArray();
-const oldRegex = after.filter(d => d.sk instanceof RegExp).length;
-const neighbor = after.filter(d => d.sk === "aaa").length;
-const moved = after.filter(d => d.sk === "m" && d.moved === true).length;
+const oldRegex = coll.countDocuments({_id: 1, sk: {$type: "regex"}});
+const neighbor = coll.countDocuments({_id: 1, sk: "aaa"});
+const moved = coll.countDocuments({_id: 1, sk: "m", moved: true});
 print("AFTER=" + dump(after));
 print("COUNTS=" + dump({oldRegex, neighbor, moved}));
 

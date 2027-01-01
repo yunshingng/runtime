@@ -112,8 +112,9 @@ const inserted = coll.insertMany([
 check(inserted.acknowledged === true, "insert fixture docs", inserted);
 
 const before = coll.find({_id: 1}).toArray();
+print("FIXTURE_BEFORE=" + dump(before));
 checkEq(2, before.length, "two same-_id documents must exist on separate shards");
-checkEq(1, coll.countDocuments({_id: 1, sk: {$type: "regex"}}),
+checkEq(1, coll.countDocuments({_id: 1, sk: {$eq: /^a/}}),
        "one BSON Regex shard-key document must exist");
 checkEq(1, coll.countDocuments({_id: 1, sk: "aaa"}),
        "one string neighbour must exist");
@@ -150,7 +151,7 @@ checkEq(1, update.matchedCount, "regex update matched");
 checkEq(1, update.modifiedCount, "regex update modified");
 
 const after = coll.find({_id: 1}).toArray();
-const oldRegex = coll.countDocuments({_id: 1, sk: {$type: "regex"}});
+const oldRegex = coll.countDocuments({_id: 1, sk: {$eq: /^a/}});
 const neighbor = coll.countDocuments({_id: 1, sk: "aaa"});
 const moved = coll.countDocuments({_id: 1, sk: "m", moved: true});
 print("AFTER=" + dump(after));

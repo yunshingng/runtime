@@ -5,7 +5,7 @@ IMAGE=mongo:9.0.9
 NETWORK=mongo-view-authz-e2e
 NAMES=(cfg shard0 shard1 shard2 mongos)
 TMP=$(mktemp -d)
-KEY="$TMP/key"
+KEY_VOLUME=mongo-view-authz-key
 ROOT_PASS=$(openssl rand -hex 20)
 READER_PASS=$(openssl rand -hex 20)
 
@@ -20,6 +20,7 @@ cleanup() {
   fi
   docker rm -f "${NAMES[@]}" >/dev/null 2>&1 || true
   docker network rm "$NETWORK" >/dev/null 2>&1 || true
+  docker volume rm "$KEY_VOLUME" >/dev/null 2>&1 || true
   rm -rf "$TMP"
   trap - EXIT
   exit "$status"
@@ -51,26 +52,26 @@ init_rs() {
 
 docker network create "$NETWORK"
 docker pull "$IMAGE"
-openssl rand -base64 756 > "$KEY"
-chmod 400 "$KEY"
-chown 999:999 "$KEY"
+docker volume create "$KEY_VOLUME" >/dev/null
+docker run --rm --user root --entrypoint bash -v "$KEY_VOLUME:/keydir" "$IMAGE" \
+  -c 'openssl rand -base64 756 > /keydir/key && chown 999:999 /keydir/key && chmod 400 /keydir/key'
 
-docker run -d --name cfg --network "$NETWORK" -v "$KEY:/key:ro" "$IMAGE" \
-  mongod --configsvr --replSet cfg --port 27019 --bind_ip_all --keyFile /key
+docker run -d --name cfg --network "$NETWORK" -v "$KEY_VOLUME:/keydir:ro" "$IMAGE" \
+  mongod --configsvr --replSet cfg --port 27019 --bind_ip_all --keyFile /keydir/key
 wait_for cfg 27019 'db.adminCommand({ping:1}).ok'
 init_rs cfg 27019 cfg yes
 
 for spec in "shard0:s0" "shard1:s1" "shard2:s2"; do
   name="${spec%%:*}"
   rs="${spec##*:}"
-  docker run -d --name "$name" --network "$NETWORK" -v "$KEY:/key:ro" "$IMAGE" \
-    mongod --shardsvr --replSet "$rs" --port 27018 --bind_ip_all --keyFile /key
+  docker run -d --name "$name" --network "$NETWORK" -v "$KEY_VOLUME:/keydir:ro" "$IMAGE" \
+    mongod --shardsvr --replSet "$rs" --port 27018 --bind_ip_all --keyFile /keydir/key
   wait_for "$name" 27018 'db.adminCommand({ping:1}).ok'
   init_rs "$name" 27018 "$rs" no
 done
 
-docker run -d --name mongos --network "$NETWORK" -v "$KEY:/key:ro" "$IMAGE" \
-  mongos --configdb cfg/cfg:27019 --port 27017 --bind_ip_all --keyFile /key
+docker run -d --name mongos --network "$NETWORK" -v "$KEY_VOLUME:/keydir:ro" "$IMAGE" \
+  mongos --configdb cfg/cfg:27019 --port 27017 --bind_ip_all --keyFile /keydir/key
 wait_for mongos 27017 'db.adminCommand({ping:1}).ok'
 
 docker exec -i mongos mongosh --quiet --host localhost:27017 <<MONGO

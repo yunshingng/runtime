@@ -155,7 +155,7 @@ class MongoWire:
         return batch[0] if batch else None
 
 
-def start_mongod(args, dbpath, log, keyfile, authenticated):
+def start_mongod(args, dbpath, log, keyfile, authenticated, require_tenant_id=False):
     command = [
         args.mongod,
         "--dbpath", str(dbpath),
@@ -166,6 +166,8 @@ def start_mongod(args, dbpath, log, keyfile, authenticated):
         "--logpath", str(log),
         "--logappend",
     ]
+    if require_tenant_id:
+        command.extend(["--setParameter", "featureFlagRequireTenantID=true"])
     if authenticated:
         command.extend([
             "--auth",

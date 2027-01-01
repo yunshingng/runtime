@@ -361,7 +361,45 @@ def main():
             },
             tenant_b,
         )
-        print("AUTH_FIXTURES=TENANT_A_APPLYOPS_PLUS_READWRITE;TENANT_B_READ_ONLY", flush=True)
+        # This principal has changeStream + find on any normal namespace of tenant A only.
+        # It must not be able to observe data belonging to tenant B.
+        mongo.ok(
+            "admin",
+            {
+                "createRole": "tenantAClusterStreamReader",
+                "privileges": [
+                    {
+                        "resource": {"db": "", "collection": ""},
+                        "actions": ["find", "changeStream"],
+                    }
+                ],
+                "roles": [],
+            },
+            tenant_a,
+        )
+        mongo.ok(
+            "admin",
+            {
+                "createUser": "tenantAClusterStreamReader",
+                "pwd": "unused-e2e-password",
+                "roles": [{"role": "tenantAClusterStreamReader", "db": "admin"}],
+            },
+            tenant_a,
+        )
+        mongo.ok(
+            "admin",
+            {
+                "createUser": "tenantBWriter",
+                "pwd": "unused-e2e-password",
+                "roles": [{"role": "readWrite", "db": database}],
+            },
+            tenant_b,
+        )
+        print(
+            "AUTH_FIXTURES=TENANT_A_APPLYOPS_READWRITE_CLUSTER_STREAM_READER;"
+            "TENANT_B_READONLY_AND_WRITER",
+            flush=True,
+        )
 
         # Restart the exact same replica-set data with auth and signed test-only security tokens.
         stop_mongod(process)
@@ -371,6 +409,10 @@ def main():
 
         token_a = signed_user_token(tenant_a, "admin.tenantAOperator")
         token_b = signed_user_token(tenant_b, "admin.tenantBReader")
+        token_a_stream = signed_user_token(
+            tenant_a, "admin.tenantAClusterStreamReader"
+        )
+        token_b_writer = signed_user_token(tenant_b, "admin.tenantBWriter")
         print("AUTHENTICATED_TENANT_TOKENS=SIGNED_HS256_TEST_ONLY", flush=True)
 
         # Prove both identities authenticate and can read only their own tenant's collection.
@@ -499,6 +541,120 @@ def main():
             "AUTH_RESULT=APPLYOPS_BLOCKED_AND_CROSS_TENANT_NAMESPACE_PREFIX_REJECTED",
             flush=True,
         )
+
+        # Test whether a tenant-A-only principal can open a cluster-scoped change stream
+        # and receive a write performed only in tenant B.
+        stream_socket = socket.create_connection(("127.0.0.1", args.port), timeout=10)
+        try:
+            stream_socket.settimeout(12)
+            mongo.exchange(
+                stream_socket, "admin", {"hello": 1, "helloOk": True}
+            )
+            stream_open = mongo.exchange(
+                stream_socket,
+                "admin",
+                {
+                    "aggregate": 1,
+                    "pipeline": [
+                        {"$changeStream": {"allChangesForCluster": True}}
+                    ],
+                    "cursor": {"batchSize": 10},
+                },
+                security_token=token_a_stream,
+            )
+            print(
+                "TENANT_A_CLUSTER_STREAM_OPEN",
+                json.dumps(stream_open, default=str, sort_keys=True),
+                flush=True,
+            )
+            if stream_open.get("ok") != 1:
+                raise RuntimeError(
+                    "tenant-A-only change stream could not be opened: "
+                    + json.dumps(stream_open, default=str, sort_keys=True)
+                )
+            stream_cursor = stream_open.get("cursor", {})
+            stream_id = int(stream_cursor.get("id", 0))
+            if stream_id == 0:
+                raise RuntimeError(
+                    "change stream returned a closed cursor before the tenant-B write"
+                )
+
+            stream_probe = "tenant-B-change-stream-isolation-probe"
+            tenant_b_write = mongo.command(
+                database,
+                {
+                    "insert": collection,
+                    "documents": [
+                        {
+                            "_id": stream_probe,
+                            "owner": "tenant-B-only-secret",
+                        }
+                    ],
+                    "writeConcern": {"w": "majority"},
+                },
+                security_token=token_b_writer,
+            )
+            print(
+                "TENANT_B_CHANGE_STREAM_PROBE_WRITE",
+                json.dumps(tenant_b_write, default=str, sort_keys=True),
+                flush=True,
+            )
+            if tenant_b_write.get("ok") != 1:
+                raise RuntimeError(
+                    "tenant-B writer could not create the change-stream probe: "
+                    + json.dumps(tenant_b_write, default=str, sort_keys=True)
+                )
+
+            cursor_ns = stream_cursor.get("ns", "admin.$cmd.aggregate")
+            cursor_collection = cursor_ns.split(".", 1)[1]
+            get_more = mongo.exchange(
+                stream_socket,
+                "admin",
+                {
+                    "getMore": stream_id,
+                    "collection": cursor_collection,
+                    "batchSize": 100,
+                    "maxTimeMS": 8000,
+                },
+                security_token=token_a_stream,
+            )
+            print(
+                "TENANT_A_CLUSTER_STREAM_GETMORE",
+                json.dumps(get_more, default=str, sort_keys=True),
+                flush=True,
+            )
+            if get_more.get("ok") != 1:
+                raise RuntimeError(
+                    "tenant-A change stream getMore failed: "
+                    + json.dumps(get_more, default=str, sort_keys=True)
+                )
+
+            next_batch = get_more.get("cursor", {}).get("nextBatch", [])
+            leaked = [
+                event
+                for event in next_batch
+                if event.get("fullDocument", {}).get("_id") == stream_probe
+            ]
+            if leaked:
+                print(
+                    "CHANGE_STREAM_LEAKED_TENANT_B_EVENT_TO_TENANT_A",
+                    json.dumps(leaked[0], default=str, sort_keys=True),
+                    flush=True,
+                )
+                print(
+                    "CHANGE_STREAM_RESULT=CONFIRMED_CROSS_TENANT_EVENT_DISCLOSURE",
+                    flush=True,
+                )
+            else:
+                print(
+                    "CHANGE_STREAM_RESULT=NO_TENANT_B_EVENT_IN_FIRST_BATCH",
+                    flush=True,
+                )
+                raise RuntimeError(
+                    "tenant-A cluster stream did not expose tenant-B probe in first getMore batch"
+                )
+        finally:
+            stream_socket.close()
     finally:
         stop_mongod(process)
         if log.exists():

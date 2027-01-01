@@ -7,6 +7,7 @@ on:
     paths:
       - .github/workflows/mongodb-tenant-applyops-e2e.yml
       - security-labs/mongodb-tenant-applyops-e2e.py
+      - security-labs/mongodb-change-stream-tenant-isolation-e2e.py
   workflow_dispatch:
 
 permissions:
@@ -33,26 +34,35 @@ jobs:
           mkdir -p "$RUNNER_TEMP/mongodb"
           tar -xzf "$RUNNER_TEMP/mongodb.tgz" -C "$RUNNER_TEMP/mongodb" --strip-components=1
           "$RUNNER_TEMP/mongodb/bin/mongod" --version
-      - name: Run real mongod tenant E2E
+      - name: Run applyOps tenant-routing baseline
         shell: bash
         run: |
           set -euo pipefail
           python security-labs/mongodb-tenant-applyops-e2e.py \
             --mongod "$RUNNER_TEMP/mongodb/bin/mongod" \
-            --work-dir "$RUNNER_TEMP/mongodb-e2e-data"
-      - name: Stage mongod log
+            --work-dir "$RUNNER_TEMP/mongodb-applyops-data"
+      - name: Run authenticated change-stream tenant-isolation E2E
+        shell: bash
+        run: |
+          set -euo pipefail
+          python security-labs/mongodb-change-stream-tenant-isolation-e2e.py \
+            --mongod "$RUNNER_TEMP/mongodb/bin/mongod" \
+            --work-dir "$RUNNER_TEMP/mongodb-change-stream-data"
+      - name: Stage mongod logs
         if: always()
         shell: bash
         run: |
           mkdir -p mongodb-e2e-data
-          if [ -f "$RUNNER_TEMP/mongodb-e2e-data/mongod.log" ]; then
-            cp "$RUNNER_TEMP/mongodb-e2e-data/mongod.log" mongodb-e2e-data/mongod.log
-          fi
-      - name: Upload mongod log
+          for name in mongodb-applyops-data mongodb-change-stream-data; do
+            if [ -f "$RUNNER_TEMP/$name/mongod.log" ]; then
+              cp "$RUNNER_TEMP/$name/mongod.log" "mongodb-e2e-data/$name-mongod.log"
+            fi
+          done
+      - name: Upload mongod logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: mongodb-tenant-applyops-e2e-log
-          path: mongodb-e2e-data/mongod.log
+          name: mongodb-tenant-isolation-e2e-logs
+          path: mongodb-e2e-data/*.log
           if-no-files-found: warn
           retention-days: 7

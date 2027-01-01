@@ -139,81 +139,77 @@ MONGO
 docker exec -i shard1 mongosh --quiet --host localhost:27018 \
   -u shardFixtureAdmin -p "$SHARD1_PASS" --authenticationDatabase admin < "$WORK/misplaced.js"
 
-# Open a cluster-level cursor with batchSize=1 and record its first cursor id.
-FIRST_OUTPUT=$(docker exec -i mongos mongosh --quiet --host localhost:27017 \
-  -u cmcReader -p "$READER_PASS" --authenticationDatabase admin <<'MONGO'
-const result = db.getSiblingDB("admin").runCommand({
+# Use one explicit reader session for initial CMC, post-revocation command, and getMore.
+# This preserves the same logical session id across cursor operations.
+cat > "$WORK/reader-probe.js" <<MONGO
+function check(condition, message, details) {
+  if (!condition) throw new Error(message + (details === undefined ? "" : ": " + EJSON.stringify(details)));
+}
+const readerSession = db.getMongo().startSession();
+const readerAdmin = readerSession.getDatabase("admin");
+
+const initial = readerAdmin.runCommand({
   checkMetadataConsistency: 1,
   cursor: {batchSize: 1}
 });
-if (result.ok !== 1) throw new Error("initial CMC denied: " + EJSON.stringify(result));
-if (!result.cursor || result.cursor.id.toString() === "0") {
-  throw new Error("fixture did not create a live CMC cursor: " + EJSON.stringify(result));
-}
-if (result.cursor.firstBatch.length !== 1) {
-  throw new Error("expected one initial result: " + EJSON.stringify(result.cursor));
-}
-print("FIRST_BATCH_COUNT=" + result.cursor.firstBatch.length);
-print("FIRST_BATCH_ITEM=" + EJSON.stringify(result.cursor.firstBatch[0]));
-print("CURSOR_ID=" + result.cursor.id.toString());
-print("CURSOR_NS=" + result.cursor.ns);
-MONGO
-)
-echo "$FIRST_OUTPUT"
-CURSOR_ID=$(sed -n 's/.*CURSOR_ID=//p' <<<"$FIRST_OUTPUT" | tail -n1)
-CURSOR_NS=$(sed -n 's/.*CURSOR_NS=//p' <<<"$FIRST_OUTPUT" | tail -n1)
-if [[ -z "$CURSOR_ID" || -z "$CURSOR_NS" || "$CURSOR_ID" == "0" ]]; then
-  echo "Failed to capture the live cursor id and namespace"
-  exit 1
-fi
-CURSOR_COLL="${CURSOR_NS#*.}"
-if [[ -z "$CURSOR_COLL" || "$CURSOR_COLL" == "$CURSOR_NS" ]]; then
-  echo "Unexpected cursor namespace: $CURSOR_NS"
-  exit 1
-fi
+check(initial.ok === 1, "initial CMC command failed", initial);
+check(initial.cursor && initial.cursor.id.toString() !== "0",
+      "CMC command did not return a live cursor", initial);
+check(initial.cursor.firstBatch.length === 1,
+      "expected one item in initial CMC batch", initial.cursor);
+print("FIRST_BATCH_COUNT=" + initial.cursor.firstBatch.length);
+print("FIRST_BATCH_ITEM=" + EJSON.stringify(initial.cursor.firstBatch[0]));
+print("CURSOR_ID=" + initial.cursor.id.toString());
+print("CURSOR_NS=" + initial.cursor.ns);
 
-# Revoke the command privilege and force the auth cache to refresh.
-docker exec -i mongos mongosh --quiet --host localhost:27017 \
-  -u root -p "$ROOT_PASS" --authenticationDatabase admin <<'MONGO'
-function ok(r, name) {
-  if (!r || r.ok !== 1) throw new Error(name + ": " + EJSON.stringify(r));
-}
-const admin = db.getSiblingDB("admin");
-ok(admin.runCommand({
-  revokeRolesFromUser:"cmcReader",
-  roles:[{role:"cmcReaderRole",db:"admin"}]
-}), "revoke CMC role");
-ok(admin.runCommand({invalidateUserCache:1}), "invalidate user cache");
+// Revoke the CMC action from a separate privileged connection.
+const rootConn = new Mongo("mongodb://root:$ROOT_PASS@localhost:27017/admin?authSource=admin");
+const rootAdmin = rootConn.getDB("admin");
+const revoked = rootAdmin.runCommand({
+  revokeRolesFromUser: "cmcReader",
+  roles: [{role: "cmcReaderRole", db: "admin"}]
+});
+check(revoked.ok === 1, "revoke CMC role failed", revoked);
+const invalidated = rootAdmin.runCommand({invalidateUserCache: 1});
+check(invalidated.ok === 1, "invalidate user cache failed", invalidated);
 print("PRIVILEGE_REVOKED=PASS");
-MONGO
 
-# A new CMC command must now be denied, while getMore on the already-issued router cursor
-# should be tested separately.
-docker exec -i mongos mongosh --quiet --host localhost:27017 \
-  -u cmcReader -p "$READER_PASS" --authenticationDatabase admin \
-  --eval '
-const admin = db.getSiblingDB("admin");
-let fresh;
+// A fresh invocation must now be denied for the same authenticated user.
+let freshDenied = false;
 try {
-  fresh = admin.runCommand({checkMetadataConsistency:1,cursor:{batchSize:1}});
+  const fresh = readerAdmin.runCommand({
+    checkMetadataConsistency: 1,
+    cursor: {batchSize: 1}
+  });
+  check(fresh.ok !== 1 && fresh.code === 13,
+        "new CMC invocation should be unauthorized after revoke", fresh);
+  freshDenied = true;
 } catch (error) {
   if (error.code !== 13) throw error;
-  print("NEW_COMMAND=BLOCKED_UNAUTHORIZED");
+  freshDenied = true;
 }
-if (fresh && (fresh.ok === 1 || fresh.code !== 13)) {
-  throw new Error("new CMC request should be Unauthorized after revocation: " + EJSON.stringify(fresh));
-}
-if (!fresh) print("NEW_COMMAND=BLOCKED_UNAUTHORIZED");
-' 
+check(freshDenied, "new CMC invocation was not denied");
+print("NEW_COMMAND=BLOCKED_UNAUTHORIZED");
 
-GETMORE_OUTPUT=$(docker exec -i mongos mongosh --quiet --host localhost:27017 \
+// Reuse the same explicit session id to retrieve the pre-existing router cursor.
+const getMore = readerAdmin.runCommand({
+  getMore: initial.cursor.id,
+  collection: "$cmd.aggregate",
+  batchSize: 1
+});
+print("GETMORE_RESULT=" + EJSON.stringify(getMore));
+check(getMore.ok === 1, "getMore was rejected after privilege revoke", getMore);
+check(getMore.cursor && getMore.cursor.nextBatch.length === 1,
+      "getMore did not return a follow-up metadata result", getMore);
+print("GETMORE_BATCH_COUNT=" + getMore.cursor.nextBatch.length);
+readerSession.endSession();
+rootConn.close();
+MONGO
+
+docker cp "$WORK/reader-probe.js" mongos:/tmp/reader-probe.js
+docker exec mongos mongosh --quiet --host localhost:27017 \
   -u cmcReader -p "$READER_PASS" --authenticationDatabase admin \
-  --eval "const result = db.getSiblingDB('admin').runCommand({getMore: NumberLong('$CURSOR_ID'), collection: '$CURSOR_COLL', batchSize: 1}); print('GETMORE_RESULT=' + EJSON.stringify(result)); if (result.ok !== 1) throw new Error('getMore rejected: ' + EJSON.stringify(result)); if (!result.cursor || result.cursor.nextBatch.length < 1) throw new Error('getMore did not return a follow-up batch: ' + EJSON.stringify(result)); print('GETMORE_BATCH_COUNT=' + result.cursor.nextBatch.length);")
-echo "$GETMORE_OUTPUT"
-if ! grep -q '^GETMORE_BATCH_COUNT=1$' <<<"$GETMORE_OUTPUT"; then
-  echo "Expected getMore to return one result after revocation"
-  exit 1
-fi
+  --file /tmp/reader-probe.js
 
 echo "RESULT=CONFIRMED_GETMORE_AFTER_COMMAND_PRIVILEGE_REVOCATION"
 echo "IMPACT=An authenticated user whose checkMetadataConsistency action was revoked could still read the next batch from the already-created cluster metadata cursor; a new checkMetadataConsistency command was rejected."

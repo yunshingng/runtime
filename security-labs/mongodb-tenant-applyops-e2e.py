@@ -171,6 +171,7 @@ def start_mongod(args, dbpath, log, keyfile, authenticated):
             "--auth",
             "--keyFile", str(keyfile),
             "--setParameter", "featureFlagSecurityToken=true",
+            "--setParameter", "enableTestCommands=true",
             "--setParameter", f"testOnlyValidatedTenancyScopeKey={TEST_TOKEN_SECRET}",
         ])
     # Preserve pre-logger startup diagnostics too (option/auth/keyfile failures

@@ -173,11 +173,15 @@ def start_mongod(args, dbpath, log, keyfile, authenticated):
             "--setParameter", "featureFlagSecurityToken=true",
             "--setParameter", f"testOnlyValidatedTenancyScopeKey={TEST_TOKEN_SECRET}",
         ])
+    # Preserve pre-logger startup diagnostics too (option/auth/keyfile failures
+    # can occur before mongod begins writing through --logpath).
+    startup_output = open(log, "ab", buffering=0)
     process = subprocess.Popen(
         command,
-        stdout=subprocess.DEVNULL,
+        stdout=startup_output,
         stderr=subprocess.STDOUT,
     )
+    startup_output.close()
     mongo = MongoWire(args.port)
     deadline = time.time() + 90
     while True:

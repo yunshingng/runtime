@@ -173,7 +173,7 @@ if [[ -z "$CURSOR_COLL" || "$CURSOR_COLL" == "$CURSOR_NS" ]]; then
 fi
 
 # Revoke the command privilege and force the auth cache to refresh.
-docker exec mongos mongosh --quiet --host localhost:27017 \
+docker exec -i mongos mongosh --quiet --host localhost:27017 \
   -u root -p "$ROOT_PASS" --authenticationDatabase admin <<'MONGO'
 function ok(r, name) {
   if (!r || r.ok !== 1) throw new Error(name + ": " + EJSON.stringify(r));

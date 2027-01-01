@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
-"""Real-mongod tenant applyOps namespace-routing E2E.
+"""MongoDB 9.0.9 applyOps cross-tenant routing proof.
 
-The outer OP_MSG security token is tenant A, while the applyOps entry carries
-tid=B and an unprefixed db.collection namespace. Authorization is disabled to
-isolate the data-path collection acquisition. A misdirected write here does
-not by itself prove a tenant-user authorization bypass.
+Phase 1 (auth disabled) reproduces the raw collection-pointer routing mismatch.
+Phase 2 creates tenant-scoped users, restarts the same replica set with auth and
+signed test-only security tokens, verifies a legitimate same-tenant applyOps
+insert, then tests whether tenant A can route an applyOps entry to tenant B.
+
+The signed token feature and shared key are MongoDB's test-only mechanism;
+they are not production authentication configuration.
 """
 import argparse
 import base64
+import hashlib
+import hmac
 import json
+import os
 import pathlib
 import socket
 import struct
@@ -19,13 +25,14 @@ import time
 from bson import BSON, ObjectId
 
 OP_MSG = 2013
+TEST_TOKEN_SECRET = "tenant-applyops-e2e-test-secret"
 
 
 def b64(value):
     return base64.urlsafe_b64encode(value).decode().rstrip("=")
 
 
-def tenant_token(tid):
+def unsigned_tenant_token(tid):
     header = {"typ": "JWT", "alg": "none", "kid": "none"}
     claims = {
         "iss": "mongodb://testing.localhost",
@@ -44,6 +51,29 @@ def tenant_token(tid):
     )
 
 
+def signed_user_token(tid, subject):
+    # Mirrors ValidatedTenancyScopeFactory::parseToken() test-token contract.
+    header = {"typ": "JWT", "alg": "HS256", "kid": "test-only-kid"}
+    claims = {
+        "iss": "mongodb://test.kernel.localhost",
+        "sub": subject,
+        "aud": "mongod-testing",
+        "mongodb/tenantId": str(tid),
+        "exp": int(time.time()) + 600,
+        "mongodb/expectPrefix": False,
+    }
+    payload = ".".join(
+        [
+            b64(json.dumps(header, separators=(",", ":")).encode()),
+            b64(json.dumps(claims, separators=(",", ":")).encode()),
+        ]
+    )
+    signature = hmac.new(
+        TEST_TOKEN_SECRET.encode(), payload.encode(), hashlib.sha256
+    ).digest()
+    return payload + "." + b64(signature)
+
+
 def read_exact(sock, size):
     data = bytearray()
     while len(data) < size:
@@ -59,13 +89,13 @@ class MongoWire:
         self.port = port
         self.request_id = 0
 
-    def exchange(self, sock, database, command, tenant=None):
+    def exchange(self, sock, database, command, security_token=None):
         self.request_id += 1
         body = dict(command)
         body["$db"] = database
         sections = bytearray()
-        if tenant is not None:
-            sections.extend(b"\x02" + tenant_token(tenant).encode("ascii") + b"\x00")
+        if security_token is not None:
+            sections.extend(b"\x02" + security_token.encode("ascii") + b"\x00")
         sections.extend(b"\x00" + BSON.encode(body))
         payload = struct.pack("<I", 0) + sections
         request_id = self.request_id
@@ -92,19 +122,24 @@ class MongoWire:
             raise RuntimeError(f"unsupported response section {section_kind}")
         raise RuntimeError("Mongo response has no body")
 
-    def command(self, database, command, tenant=None):
+    def command(self, database, command, tenant=None, security_token=None):
+        if tenant is not None and security_token is not None:
+            raise ValueError("specify either tenant or security_token, not both")
+        if tenant is not None:
+            security_token = unsigned_tenant_token(tenant)
         with socket.create_connection(("127.0.0.1", self.port), timeout=10) as sock:
             sock.settimeout(10)
+            # hello is intentionally sent without a tenant token; the command request carries it.
             self.exchange(sock, "admin", {"hello": 1, "helloOk": True})
-            return self.exchange(sock, database, command, tenant)
+            return self.exchange(sock, database, command, security_token)
 
-    def ok(self, database, command, tenant=None):
-        result = self.command(database, command, tenant)
+    def ok(self, database, command, tenant=None, security_token=None):
+        result = self.command(database, command, tenant, security_token)
         if result.get("ok") != 1:
             raise RuntimeError(f"command failed: {result}")
         return result
 
-    def find_one(self, database, collection, tenant, doc_id):
+    def find_one(self, database, collection, tenant=None, security_token=None, doc_id=None):
         result = self.ok(
             database,
             {
@@ -113,10 +148,98 @@ class MongoWire:
                 "limit": 1,
                 "singleBatch": True,
             },
-            tenant,
+            tenant=tenant,
+            security_token=security_token,
         )
         batch = result["cursor"]["firstBatch"]
         return batch[0] if batch else None
+
+
+def start_mongod(args, dbpath, log, keyfile, authenticated):
+    command = [
+        args.mongod,
+        "--dbpath", str(dbpath),
+        "--bind_ip", "127.0.0.1",
+        "--port", str(args.port),
+        "--replSet", "applyops-e2e",
+        "--setParameter", "multitenancySupport=true",
+        "--logpath", str(log),
+        "--logappend",
+    ]
+    if authenticated:
+        command.extend([
+            "--auth",
+            "--keyFile", str(keyfile),
+            "--setParameter", "featureFlagSecurityToken=true",
+            "--setParameter", f"testOnlyValidatedTenancyScopeKey={TEST_TOKEN_SECRET}",
+        ])
+    process = subprocess.Popen(
+        command,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.STDOUT,
+    )
+    mongo = MongoWire(args.port)
+    deadline = time.time() + 90
+    while True:
+        if process.poll() is not None:
+            raise RuntimeError(
+                f"mongod exited (authenticated={authenticated}): "
+                f"{log.read_text(errors='replace')[-10000:]}"
+            )
+        try:
+            mongo.ok("admin", {"ping": 1})
+            break
+        except Exception:
+            if time.time() > deadline:
+                raise RuntimeError("mongod did not become ready")
+            time.sleep(1)
+    return process, mongo
+
+
+def wait_primary(process, mongo, log):
+    deadline = time.time() + 90
+    while True:
+        if process.poll() is not None:
+            raise RuntimeError(f"mongod exited while waiting for primary: {log.read_text(errors='replace')[-8000:]}")
+        try:
+            hello = mongo.ok("admin", {"hello": 1})
+            if hello.get("isWritablePrimary"):
+                return
+        except Exception:
+            pass
+        if time.time() > deadline:
+            raise RuntimeError("mongod did not become primary")
+        time.sleep(1)
+
+
+def stop_mongod(process):
+    if process is not None and process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+
+
+def apply_insert(mongo, tenant_outer, tenant_entry, database, collection, probe_id, owner,
+                 security_token=None):
+    command = {
+        "applyOps": [
+            {
+                "op": "i",
+                "ns": database + "." + collection,
+                "tid": tenant_entry,
+                "o": {"_id": probe_id, "owner": owner},
+            }
+        ]
+    }
+    return mongo.command(
+        "admin",
+        command,
+        tenant=tenant_outer if security_token is None else None,
+        security_token=security_token,
+    )
 
 
 def main():
@@ -131,40 +254,22 @@ def main():
     dbpath = work / "db"
     dbpath.mkdir(exist_ok=True)
     log = work / "mongod.log"
+    keyfile = work / "replset-key"
+    keyfile.write_text("mongodb-applyops-e2e-replica-set-key-2027")
+    os.chmod(keyfile, 0o600)
 
-    process = subprocess.Popen(
-        [
-            args.mongod,
-            "--dbpath",
-            str(dbpath),
-            "--bind_ip",
-            "127.0.0.1",
-            "--port",
-            str(args.port),
-            "--replSet",
-            "applyops-e2e",
-            "--setParameter",
-            "multitenancySupport=true",
-            "--logpath",
-            str(log),
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.STDOUT,
-    )
-    mongo = MongoWire(args.port)
+    process = None
+    mongo = None
+    tenant_a, tenant_b = ObjectId(), ObjectId()
+    database, collection = "applyops_tid_e2e", "same_name"
+    seed_id = "tenant-marker"
+    unauth_probe = "cross-tenant-insert-probe"
+    auth_control_probe = "authenticated-same-tenant-control"
+    auth_cross_probe = "authenticated-cross-tenant-probe"
+
     try:
-        deadline = time.time() + 90
-        while True:
-            if process.poll() is not None:
-                raise RuntimeError(f"mongod exited: {log.read_text(errors='replace')[-8000:]}")
-            try:
-                mongo.ok("admin", {"ping": 1})
-                break
-            except Exception:
-                if time.time() > deadline:
-                    raise
-                time.sleep(1)
-
+        # Phase 1: reproduce the routing mismatch without auth, isolated from authorization.
+        process, mongo = start_mongod(args, dbpath, log, keyfile, authenticated=False)
         initiated = mongo.command(
             "admin",
             {
@@ -176,29 +281,9 @@ def main():
         )
         if initiated.get("ok") != 1 and initiated.get("codeName") != "AlreadyInitialized":
             raise RuntimeError(f"replSetInitiate failed: {initiated}")
+        wait_primary(process, mongo, log)
 
-        deadline = time.time() + 90
-        while True:
-            if process.poll() is not None:
-                raise RuntimeError(
-                    f"mongod exited during initiation: {log.read_text(errors='replace')[-8000:]}"
-                )
-            try:
-                hello = mongo.ok("admin", {"hello": 1})
-                if hello.get("isWritablePrimary"):
-                    break
-            except Exception:
-                pass
-            if time.time() > deadline:
-                raise RuntimeError("mongod did not become primary")
-            time.sleep(1)
-
-        tenant_a, tenant_b = ObjectId(), ObjectId()
-        database, collection = "applyops_tid_e2e", "same_name"
-        seed_id = "tenant-marker"
-        probe_id = "cross-tenant-insert-probe"
         print(f"TENANT_A={tenant_a} TENANT_B={tenant_b}", flush=True)
-
         for tid, owner in (
             (tenant_a, "tenant-A-original"),
             (tenant_b, "tenant-B-original"),
@@ -210,63 +295,162 @@ def main():
                 tid,
             )
 
-        before_a = mongo.find_one(database, collection, tenant_a, seed_id)
-        before_b = mongo.find_one(database, collection, tenant_b, seed_id)
+        before_a = mongo.find_one(database, collection, tenant=tenant_a, doc_id=seed_id)
+        before_b = mongo.find_one(database, collection, tenant=tenant_b, doc_id=seed_id)
         print("BEFORE_A", before_a, flush=True)
         print("BEFORE_B", before_b, flush=True)
         assert before_a and before_a["owner"] == "tenant-A-original"
         assert before_b and before_b["owner"] == "tenant-B-original"
-        assert mongo.find_one(database, collection, tenant_a, probe_id) is None
-        assert mongo.find_one(database, collection, tenant_b, probe_id) is None
 
-        reply = mongo.command(
+        unauth_reply = apply_insert(
+            mongo, tenant_a, tenant_b, database, collection,
+            unauth_probe, "inserted-by-entry-B",
+        )
+        print("UNAUTH_APPLYOPS_REPLY", json.dumps(unauth_reply, default=str, sort_keys=True), flush=True)
+        if unauth_reply.get("ok") != 1:
+            raise RuntimeError(f"unauthenticated baseline applyOps failed: {unauth_reply}")
+        unauth_after_a = mongo.find_one(
+            database, collection, tenant=tenant_a, doc_id=unauth_probe
+        )
+        unauth_after_b = mongo.find_one(
+            database, collection, tenant=tenant_b, doc_id=unauth_probe
+        )
+        print("UNAUTH_AFTER_A", unauth_after_a, flush=True)
+        print("UNAUTH_AFTER_B", unauth_after_b, flush=True)
+        if not (
+            unauth_after_a
+            and unauth_after_a.get("owner") == "inserted-by-entry-B"
+            and unauth_after_b is None
+        ):
+            raise RuntimeError("unauthenticated baseline did not reproduce the known A/B routing mismatch")
+        print("UNAUTH_RESULT=CONFIRMED_MISDIRECTED_INSERT_OUTER_A_ENTRY_TID_B", flush=True)
+
+        # Still without auth, provision realistic tenant-scoped users and roles.
+        # Tenant A can applyOps in A and read/write A's test database, but has no B privileges.
+        mongo.ok(
             "admin",
             {
-                "applyOps": [
-                    {
-                        "op": "i",
-                        "ns": database + "." + collection,
-                        "tid": tenant_b,
-                        "o": {"_id": probe_id, "owner": "inserted-by-entry-B"},
-                    }
-                ]
+                "createRole": "applyOpsAndReadWriteA",
+                "privileges": [
+                    {"resource": {"cluster": True}, "actions": ["applyOps"]}
+                ],
+                "roles": [{"role": "readWrite", "db": database}],
             },
             tenant_a,
         )
-        print("APPLYOPS_REPLY", json.dumps(reply, default=str, sort_keys=True), flush=True)
-        if reply.get("ok") != 1:
-            raise RuntimeError(f"applyOps failed: {reply}")
+        mongo.ok(
+            "admin",
+            {
+                "createUser": "tenantAOperator",
+                "pwd": "unused-e2e-password",
+                "roles": [{"role": "applyOpsAndReadWriteA", "db": "admin"}],
+            },
+            tenant_a,
+        )
+        mongo.ok(
+            "admin",
+            {
+                "createUser": "tenantBReader",
+                "pwd": "unused-e2e-password",
+                "roles": [{"role": "read", "db": database}],
+            },
+            tenant_b,
+        )
+        print("AUTH_FIXTURES=TENANT_A_APPLYOPS_PLUS_READWRITE;TENANT_B_READ_ONLY", flush=True)
 
-        after_a = mongo.find_one(database, collection, tenant_a, probe_id)
-        after_b = mongo.find_one(database, collection, tenant_b, probe_id)
-        print("AFTER_A_PROBE", after_a, flush=True)
-        print("AFTER_B_PROBE", after_b, flush=True)
+        # Restart the exact same replica-set data with auth and signed test-only security tokens.
+        stop_mongod(process)
+        process = None
+        process, mongo = start_mongod(args, dbpath, log, keyfile, authenticated=True)
+        wait_primary(process, mongo, log)
+
+        token_a = signed_user_token(tenant_a, "admin.tenantAOperator")
+        token_b = signed_user_token(tenant_b, "admin.tenantBReader")
+        print("AUTHENTICATED_TENANT_TOKENS=SIGNED_HS256_TEST_ONLY", flush=True)
+
+        # Prove both identities authenticate and can read only their own tenant's collection.
+        auth_before_a = mongo.find_one(
+            database, collection, security_token=token_a, doc_id=seed_id
+        )
+        auth_before_b = mongo.find_one(
+            database, collection, security_token=token_b, doc_id=seed_id
+        )
+        print("AUTH_BEFORE_A", auth_before_a, flush=True)
+        print("AUTH_BEFORE_B", auth_before_b, flush=True)
+        assert auth_before_a and auth_before_a["owner"] == "tenant-A-original"
+        assert auth_before_b and auth_before_b["owner"] == "tenant-B-original"
+
+        # Control: tenant A's authenticated user can applyOps to an A entry.
+        control_reply = apply_insert(
+            mongo, None, tenant_a, database, collection,
+            auth_control_probe, "same-tenant-A-control",
+            security_token=token_a,
+        )
+        print("AUTH_CONTROL_REPLY", json.dumps(control_reply, default=str, sort_keys=True), flush=True)
+        if control_reply.get("ok") != 1:
+            raise RuntimeError(
+                "authenticated same-tenant applyOps control failed; cross-tenant result is inconclusive: "
+                + json.dumps(control_reply, default=str, sort_keys=True)
+            )
+        control_after_a = mongo.find_one(
+            database, collection, security_token=token_a, doc_id=auth_control_probe
+        )
+        control_after_b = mongo.find_one(
+            database, collection, security_token=token_b, doc_id=auth_control_probe
+        )
+        print("AUTH_CONTROL_AFTER_A", control_after_a, flush=True)
+        print("AUTH_CONTROL_AFTER_B", control_after_b, flush=True)
+        assert control_after_a and control_after_a.get("owner") == "same-tenant-A-control"
+        assert control_after_b is None
+
+        # Test: same authenticated tenant-A principal, but the entry asks for tenant B.
+        cross_reply = apply_insert(
+            mongo, None, tenant_b, database, collection,
+            auth_cross_probe, "inserted-by-tenant-A-user-entry-B",
+            security_token=token_a,
+        )
+        print("AUTH_CROSS_APPLYOPS_REPLY", json.dumps(cross_reply, default=str, sort_keys=True), flush=True)
+        cross_after_a = mongo.find_one(
+            database, collection, security_token=token_a, doc_id=auth_cross_probe
+        )
+        cross_after_b = mongo.find_one(
+            database, collection, security_token=token_b, doc_id=auth_cross_probe
+        )
+        print("AUTH_CROSS_AFTER_A", cross_after_a, flush=True)
+        print("AUTH_CROSS_AFTER_B", cross_after_b, flush=True)
 
         if (
-            after_a
-            and after_a.get("owner") == "inserted-by-entry-B"
-            and after_b is None
+            cross_reply.get("ok") == 1
+            and cross_after_a
+            and cross_after_a.get("owner") == "inserted-by-tenant-A-user-entry-B"
+            and cross_after_b is None
         ):
-            print("RESULT=CONFIRMED_MISDIRECTED_INSERT_OUTER_A_ENTRY_TID_B", flush=True)
+            print("AUTH_RESULT=CONFIRMED_AUTHENTICATED_CROSS_TENANT_WRITE", flush=True)
         elif (
-            after_b
-            and after_b.get("owner") == "inserted-by-entry-B"
-            and after_a is None
+            cross_reply.get("ok") != 1
+            and cross_reply.get("codeName") == "Unauthorized"
+            and cross_after_a is None
+            and cross_after_b is None
         ):
-            print("RESULT=ENTRY_TENANT_B_RECEIVED_INSERT", flush=True)
+            print("AUTH_RESULT=TENANT_SCOPED_AUTHORIZATION_BLOCKED_CROSS_TENANT_INSERT", flush=True)
         else:
-            raise RuntimeError("unexpected postcondition; inspect BEFORE/AFTER values")
+            raise RuntimeError(
+                "authenticated cross-tenant postcondition unexpected: "
+                + json.dumps(
+                    {
+                        "reply": cross_reply,
+                        "afterA": cross_after_a,
+                        "afterB": cross_after_b,
+                    },
+                    default=str,
+                    sort_keys=True,
+                )
+            )
     finally:
-        if process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=5)
+        stop_mongod(process)
         if log.exists():
             print("MONGOD_LOG_TAIL", flush=True)
-            print("\n".join(log.read_text(errors="replace").splitlines()[-70:]), flush=True)
+            print("\n".join(log.read_text(errors="replace").splitlines()[-100:]), flush=True)
 
 
 if __name__ == "__main__":
@@ -275,5 +459,3 @@ if __name__ == "__main__":
     except Exception as error:
         print(f"E2E_FAILURE: {error}", file=sys.stderr, flush=True)
         raise
-
-# 2027-01-01: Trigger the public Actions push workflow for the real-mongod E2E.

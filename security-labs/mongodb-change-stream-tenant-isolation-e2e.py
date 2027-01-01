@@ -40,7 +40,7 @@ def main():
     process = None
     try:
         process, mongo = _base.start_mongod(
-            args, dbpath, log, keyfile, authenticated=False
+            args, dbpath, log, keyfile, authenticated=False, require_tenant_id=True
         )
         initiated = mongo.command(
             "admin",
@@ -87,18 +87,21 @@ def main():
         process = None
 
         process, mongo = _base.start_mongod(
-            args, dbpath, log, keyfile, authenticated=True
+            args, dbpath, log, keyfile, authenticated=True, require_tenant_id=True
         )
         _base.wait_primary(process, mongo, log)
 
-        token_a = _base.signed_user_token(tenant_a, "admin.tenantAReader")
-        token_b = _base.signed_user_token(tenant_b, "admin.tenantBWriter")
+        token_a = _base.signed_user_token(tenant_a, "admin.tenantAReader", expect_prefix=True)
+        token_b = _base.signed_user_token(tenant_b, "admin.tenantBWriter", expect_prefix=True)
+        database_a = str(tenant_a) + "_" + database
+        database_b = str(tenant_b) + "_" + database
+        admin_a = str(tenant_a) + "_admin"
 
         marker_a = mongo.find_one(
-            database, collection, security_token=token_a, doc_id="tenant-marker"
+            database_a, collection, security_token=token_a, doc_id="tenant-marker"
         )
         marker_b = mongo.find_one(
-            database, collection, security_token=token_b, doc_id="tenant-marker"
+            database_b, collection, security_token=token_b, doc_id="tenant-marker"
         )
         print("AUTH_MARKER_A", marker_a, flush=True)
         print("AUTH_MARKER_B", marker_b, flush=True)
@@ -117,7 +120,7 @@ def main():
             mongo.exchange(stream_socket, "admin", {"hello": 1, "helloOk": True})
             opened = mongo.exchange(
                 stream_socket,
-                "admin",
+                admin_a,
                 {
                     "aggregate": 1,
                     "pipeline": [{"$changeStream": {"allChangesForCluster": True}}],
@@ -135,7 +138,7 @@ def main():
 
             probe_id = "tenant-B-secret-cross-tenant-stream-probe"
             written = mongo.command(
-                database,
+                database_b,
                 {
                     "insert": collection,
                     "documents": [{"_id": probe_id, "secret": "B-only-secret-value"}],
@@ -150,10 +153,10 @@ def main():
             # Critical negative control: A's ordinary tenant-scoped find must not
             # see the B-only document, while B's own token must see it.
             direct_a = mongo.find_one(
-                database, collection, security_token=token_a, doc_id=probe_id
+                database_a, collection, security_token=token_a, doc_id=probe_id
             )
             direct_b = mongo.find_one(
-                database, collection, security_token=token_b, doc_id=probe_id
+                database_b, collection, security_token=token_b, doc_id=probe_id
             )
             print("DIRECT_READ_A_OF_B_PROBE", direct_a, flush=True)
             print("DIRECT_READ_B_OF_B_PROBE", direct_b, flush=True)
@@ -165,7 +168,7 @@ def main():
             cursor_ns = cursor.get("ns", "admin.$cmd.aggregate")
             get_more = mongo.exchange(
                 stream_socket,
-                "admin",
+                admin_a,
                 {
                     "getMore": cursor_id,
                     "collection": cursor_ns.split(".", 1)[1],

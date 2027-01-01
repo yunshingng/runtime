@@ -1,0 +1,27 @@
+name: MongoDB nested-view authorization E2E
+
+on:
+  push:
+    branches:
+      - lab/mongodb-view-authz-pipeline-matrix
+    paths:
+      - security/mongodb-view-authz-pipeline-matrix.sh
+      - .github/workflows/mongodb-view-authz-pipeline-matrix.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  authenticated-three-shard-matrix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Docker environment
+        run: docker version
+
+      - name: Run MongoDB 9.0.9 authenticated view matrix
+        run: bash security/mongodb-view-authz-pipeline-matrix.sh

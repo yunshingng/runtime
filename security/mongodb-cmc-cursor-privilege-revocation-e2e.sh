@@ -193,11 +193,17 @@ docker exec -i mongos mongosh --quiet --host localhost:27017 \
   -u cmcReader -p "$READER_PASS" --authenticationDatabase admin \
   --eval '
 const admin = db.getSiblingDB("admin");
-const fresh = admin.runCommand({checkMetadataConsistency:1,cursor:{batchSize:1}});
-if (fresh.ok === 1 || fresh.code !== 13) {
+let fresh;
+try {
+  fresh = admin.runCommand({checkMetadataConsistency:1,cursor:{batchSize:1}});
+} catch (error) {
+  if (error.code !== 13) throw error;
+  print("NEW_COMMAND=BLOCKED_UNAUTHORIZED");
+}
+if (fresh && (fresh.ok === 1 || fresh.code !== 13)) {
   throw new Error("new CMC request should be Unauthorized after revocation: " + EJSON.stringify(fresh));
 }
-print("NEW_COMMAND=BLOCKED_UNAUTHORIZED");
+if (!fresh) print("NEW_COMMAND=BLOCKED_UNAUTHORIZED");
 ' 
 
 GETMORE_OUTPUT=$(docker exec -i mongos mongosh --quiet --host localhost:27017 \

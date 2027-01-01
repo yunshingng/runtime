@@ -96,16 +96,16 @@ ok(admin.adminCommand({split:"viewlab.source",middle:{_id:2}}), "split two");
 ok(admin.adminCommand({moveChunk:"viewlab.source",find:{_id:1},to:"s1",_waitForDelete:true}), "move s1");
 ok(admin.adminCommand({moveChunk:"viewlab.source",find:{_id:2},to:"s2",_waitForDelete:true}), "move s2");
 const d = db.getSiblingDB("viewlab");
-ok(d.source.insertMany([
+ok(d.runCommand({insert:"source",documents:[
   {_id:-1,visibility:"public",code:"PUBLIC_NEG",next:2},
   {_id:1,visibility:"public",code:"PUBLIC_ONE",next:2},
   {_id:2,visibility:"private",code:"PRIVATE_TWO",privatePayload:"CANARY_VALUE_7F3A",next:1}
-]), "insert source");
-ok(d.entry.insertMany([
+]}), "insert source");
+ok(d.runCommand({insert:"entry",documents:[
   {_id:"a",refId:-1,next:2},
   {_id:"b",refId:1,next:2},
   {_id:"c",refId:2,next:2}
-]), "insert entry");
+]}), "insert entry");
 ok(d.runCommand({create:"filtered",viewOn:"source",pipeline:[{$match:{visibility:"public"}}]}),
    "create filtered view");
 ok(d.runCommand({create:"filteredNested",viewOn:"filtered",pipeline:[{$addFields:{viewLevel:2}}]}),

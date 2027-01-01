@@ -41,7 +41,7 @@ def main():
     process = None
     try:
         process, mongo = _base.start_mongod(
-            args, dbpath, log, keyfile, authenticated=False, require_tenant_id=True
+            args, dbpath, log, keyfile, authenticated=False, require_tenant_id=False
         )
         initiated = mongo.command(
             "admin",
@@ -88,7 +88,7 @@ def main():
         process = None
 
         process, mongo = _base.start_mongod(
-            args, dbpath, log, keyfile, authenticated=True, require_tenant_id=True
+            args, dbpath, log, keyfile, authenticated=True, require_tenant_id=False
         )
         _base.wait_primary(process, mongo, log)
 
@@ -180,7 +180,7 @@ def main():
             )
             print("TENANT_A_CLUSTER_STREAM_GETMORE", json.dumps(get_more, default=str, sort_keys=True), flush=True)
             if get_more.get("ok") != 1:
-                raise RuntimeError("tenant A getMore failed: " + json.dumps(get_more))
+                raise RuntimeError("tenant A getMore failed: " + json.dumps(get_more, default=str, sort_keys=True))
             events = get_more.get("cursor", {}).get("nextBatch", [])
             leaked = [
                 event for event in events

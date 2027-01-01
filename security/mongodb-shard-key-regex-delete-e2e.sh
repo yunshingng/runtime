@@ -4,6 +4,7 @@ set -euo pipefail
 MONGO_IMAGE="mongo:9.0.9"
 NETWORK="mongodb-regex-shard-e2e"
 CONTAINERS=(cfg shard0 shard1 shard2 mongos)
+JS_FILE="${RUNNER_TEMP:-/tmp}/mongodb-regex-shard-e2e.js"
 
 cleanup() {
   docker rm -f "${CONTAINERS[@]}" >/dev/null 2>&1 || true
@@ -69,67 +70,104 @@ docker run -d --name mongos --network "$NETWORK" -p 27017:27017 "$MONGO_IMAGE" \
   mongos --configdb cfg/cfg:27019 --port 27017 --bind_ip_all
 wait_ping mongos mongos:27017
 
-docker exec -i mongos mongosh --quiet --host mongos:27017 <<'MONGO'
-const admin = db.getSiblingDB("admin");
-assert.commandWorked(admin.runCommand({addShard: "s0/shard0:27018"}));
-assert.commandWorked(admin.runCommand({addShard: "s1/shard1:27018"}));
-assert.commandWorked(admin.runCommand({addShard: "s2/shard2:27018"}));
-assert.commandWorked(admin.runCommand({enableSharding: "regexlab"}));
-assert.commandWorked(admin.runCommand({shardCollection: "regexlab.docs", key: {sk: 1}}));
+cat > "$JS_FILE" <<'MONGO'
+function dump(value) {
+    return EJSON.stringify(value, {relaxed: false});
+}
+function check(condition, label, details) {
+    if (!condition) {
+        throw new Error(label + (details === undefined ? "" : ": " + dump(details)));
+    }
+}
+function commandWorked(result, label) {
+    check(result && result.ok === 1, label, result);
+    return result;
+}
+function checkEq(expected, actual, label) {
+    check(EJSON.stringify(expected) === EJSON.stringify(actual),
+          label + " expected=" + dump(expected) + " actual=" + dump(actual));
+}
 
-// Three ordered chunks: ordinary matching strings on shard0, destination on shard1,
-// and the BSON-RegExp shard-key value on shard2.
-assert.commandWorked(admin.runCommand({split: "regexlab.docs", middle: {sk: "b"}}));
-assert.commandWorked(admin.runCommand({split: "regexlab.docs", middle: {sk: "y"}}));
-assert.commandWorked(admin.runCommand({moveChunk: "regexlab.docs", find: {sk: "b"}, to: "s1"}));
-assert.commandWorked(admin.runCommand({moveChunk: "regexlab.docs", find: {sk: "y"}, to: "s2"}));
+const admin = db.getSiblingDB("admin");
+commandWorked(admin.runCommand({addShard: "s0/shard0:27018"}), "add shard0");
+commandWorked(admin.runCommand({addShard: "s1/shard1:27018"}), "add shard1");
+commandWorked(admin.runCommand({addShard: "s2/shard2:27018"}), "add shard2");
+commandWorked(admin.runCommand({enableSharding: "regexlab"}), "enable sharding");
+commandWorked(admin.runCommand({shardCollection: "regexlab.docs", key: {sk: 1}}),
+              "shard collection");
+
+commandWorked(admin.runCommand({split: "regexlab.docs", middle: {sk: "b"}}), "split at b");
+commandWorked(admin.runCommand({split: "regexlab.docs", middle: {sk: "y"}}), "split at y");
+commandWorked(admin.runCommand({moveChunk: "regexlab.docs", find: {sk: "b"}, to: "s1"}),
+              "move middle chunk");
+commandWorked(admin.runCommand({moveChunk: "regexlab.docs", find: {sk: "y"}, to: "s2"}),
+              "move upper chunk");
 
 const coll = db.getSiblingDB("regexlab").docs;
-assert.commandWorked(coll.insertMany([
+const inserted = coll.insertMany([
     {_id: 1, sk: /^a/, payload: "same"},
     {_id: 1, sk: "aaa", payload: "same"},
     {_id: 2, sk: "a1", payload: "control"}
-]));
+]);
+check(inserted.acknowledged === true, "insert fixture docs", inserted);
 
-// Verify that the setup created two duplicate _id values on separate shards and a RegExp key.
 const before = coll.find({_id: 1}).toArray();
-assert.eq(2, before.length, tojson(before));
-assert.eq(1, before.filter(d => d.sk instanceof RegExp).length, tojson(before));
-assert.eq(1, before.filter(d => d.sk === "aaa").length, tojson(before));
+checkEq(2, before.length, "two same-_id documents must exist on separate shards");
+checkEq(1, before.filter(d => d.sk instanceof RegExp).length,
+       "one BSON Regex shard-key document must exist");
+checkEq(1, before.filter(d => d.sk === "aaa").length,
+       "one string neighbour must exist");
 print("SETUP=THREE_SHARD_CHUNKS_READY");
-print("BEFORE=" + tojson(before));
+print("BEFORE=" + dump(before));
+
+// Use an explicit retryable session. MongoDB requires retryWrites or a transaction for
+// a shard-key update that changes the owning shard on 9.0.9.
+const session = db.getMongo().startSession({retryWrites: true});
+const sessionDb = session.getDatabase("regexlab");
 
 // Control case: a normal string shard-key move must delete only its pre-image.
-const controlUpdate = coll.updateOne({_id: 2, sk: "a1"}, {$set: {sk: "n", controlMoved: true}});
-assert.eq(1, controlUpdate.matchedCount, tojson(controlUpdate));
-assert.eq(1, controlUpdate.modifiedCount, tojson(controlUpdate));
+const controlUpdate = sessionDb.docs.updateOne(
+    {_id: 2, sk: "a1"},
+    {$set: {sk: "n", controlMoved: true}}
+);
+checkEq(1, controlUpdate.matchedCount, "control update matched");
+checkEq(1, controlUpdate.modifiedCount, "control update modified");
 const controlAfter = coll.find({_id: 2}).toArray();
-assert.eq(1, controlAfter.length, tojson(controlAfter));
-assert.eq("n", controlAfter[0].sk, tojson(controlAfter));
-assert.eq(true, controlAfter[0].controlMoved, tojson(controlAfter));
+checkEq(1, controlAfter.length, "control document count after shard-key move");
+checkEq("n", controlAfter[0].sk, "control shard-key post-image");
+checkEq(true, controlAfter[0].controlMoved, "control update marker");
 print("CONTROL=PASS_NORMAL_STRING_SHARD_KEY_MIGRATION");
 
-// The filter selects the BSON RegExp-valued shard-key document specifically.
-const update = coll.updateOne({_id: 1, sk: {$type: "regex"}}, {$set: {sk: "m", moved: true}});
-print("REGEX_UPDATE=" + tojson(update));
-assert.eq(1, update.matchedCount, tojson(update));
-assert.eq(1, update.modifiedCount, tojson(update));
+// Select the Regex-valued shard-key document by BSON type. The migration delete's pre-image
+// includes sk: /^a/. convertDocumentIntoQuery() currently appends Regex values unwrapped.
+const update = sessionDb.docs.updateOne(
+    {_id: 1, sk: {$type: "regex"}},
+    {$set: {sk: "m", moved: true}}
+);
+print("REGEX_UPDATE=" + dump(update));
+checkEq(1, update.matchedCount, "regex update matched");
+checkEq(1, update.modifiedCount, "regex update modified");
 
 const after = coll.find({_id: 1}).toArray();
 const oldRegex = after.filter(d => d.sk instanceof RegExp).length;
 const neighbor = after.filter(d => d.sk === "aaa").length;
 const moved = after.filter(d => d.sk === "m" && d.moved === true).length;
-print("AFTER=" + tojson(after));
-print("COUNTS=" + tojson({oldRegex, neighbor, moved}));
+print("AFTER=" + dump(after));
+print("COUNTS=" + dump({oldRegex, neighbor, moved}));
+
+session.endSession();
 
 if (oldRegex === 1 && neighbor === 0 && moved === 1) {
     print("RESULT=CONFIRMED_WRONG_DOCUMENT_DELETED");
-    print("IMPACT=Shard-key update deleted the string-valued neighbor matching the regex pre-image, left the original BSON-RegExp document behind, and inserted the post-image on the destination shard.");
+    print("IMPACT=Shard-key update deleted the string-valued neighbour matching the Regex pre-image, left the original BSON-RegExp document behind, and inserted the post-image on the destination shard.");
 } else if (oldRegex === 0 && neighbor === 1 && moved === 1) {
     print("RESULT=NO_REPRODUCTION_EXPECTED_BEHAVIOR");
-    quit(1);
+    throw new Error("The pre-image Regex was treated as a literal; no incorrect deletion occurred.");
 } else {
     print("RESULT=UNEXPECTED_STATE");
-    quit(2);
+    throw new Error("Unexpected post-update data distribution");
 }
 MONGO
+
+docker cp "$JS_FILE" mongos:/tmp/mongodb-regex-shard-e2e.js
+docker exec mongos mongosh --quiet --host mongos:27017 --file /tmp/mongodb-regex-shard-e2e.js

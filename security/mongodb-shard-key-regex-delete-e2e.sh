@@ -138,10 +138,11 @@ checkEq("n", controlAfter[0].sk, "control shard-key post-image");
 checkEq(true, controlAfter[0].controlMoved, "control update marker");
 print("CONTROL=PASS_NORMAL_STRING_SHARD_KEY_MIGRATION");
 
-// Select the Regex-valued shard-key document by BSON type. The migration delete's pre-image
-// includes sk: /^a/. convertDocumentIntoQuery() currently appends Regex values unwrapped.
+// Select the Regex-valued shard-key document using an exact Regex-value equality predicate.
+// The migration delete's pre-image includes sk: /^a/. convertDocumentIntoQuery() currently
+// appends Regex values unwrapped, changing this to a pattern match against strings.
 const update = sessionDb.docs.updateOne(
-    {_id: 1, sk: {$type: "regex"}},
+    {_id: 1, sk: {$eq: /^a/}},
     {$set: {sk: "m", moved: true}}
 );
 print("REGEX_UPDATE=" + dump(update));

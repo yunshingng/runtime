@@ -260,7 +260,7 @@ def main():
     dbpath.mkdir(exist_ok=True)
     log = work / "mongod.log"
     keyfile = work / "replset-key"
-    keyfile.write_text("mongodb-applyops-e2e-replica-set-key-2027")
+    keyfile.write_text(base64.b64encode(b"mongodb-applyops-e2e-replica-set-key-2027").decode())
     os.chmod(keyfile, 0o600)
 
     process = None

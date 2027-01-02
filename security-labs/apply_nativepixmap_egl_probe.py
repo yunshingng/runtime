@@ -30,7 +30,6 @@ test_source = r'''// Copyright 2027 The Chromium Authors
 #include <utility>
 
 #include "base/files/scoped_file.h"
-#include "base/memory/scoped_refptr.h"
 #include "components/viz/common/resources/shared_image_format.h"
 #include "testing/gtest/include/gtest/gtest.h"
 #include "ui/gfx/color_space.h"
@@ -52,9 +51,9 @@ TEST(NativePixmapEGLBindingTest, ShortPlaneVectorReadsPastEndOnPlaneOne) {
   handle.planes.emplace_back(/*stride=*/64, /*offset=*/0,
                              /*size=*/64 * 64, std::move(fd));
 
-  scoped_refptr<gfx::NativePixmap> pixmap =
-      base::MakeRefCounted<gfx::NativePixmapDmaBuf>(
-          kSize, viz::MultiPlaneFormat::kNV12, std::move(handle));
+  scoped_refptr<gfx::NativePixmap> pixmap(
+      new gfx::NativePixmapDmaBuf(kSize, viz::MultiPlaneFormat::kNV12,
+                                  std::move(handle)));
   ASSERT_TRUE(pixmap->AreDmaBufFdsValid());
   ASSERT_EQ(1u, pixmap->GetNumberOfPlanes());
 

@@ -56,7 +56,7 @@ echo "[INFO] Node B (replacement Pod): $NODE_B"
 # Extract the real kubelet client certificate from Node A. A kubelet is allowed
 # to DELETE Pods by the Node authorizer; NodeRestriction must ensure that the
 # Pod is still bound to that same Node when the deletion is committed.
-docker cp "$CLUSTER_NAME-$NODE_A:/var/lib/kubelet/pki/kubelet-client-current.pem" "$NODE_CLIENT_PEM"
+docker cp "$NODE_A:/var/lib/kubelet/pki/kubelet-client-current.pem" "$NODE_CLIENT_PEM"
 awk '/-----BEGIN CERTIFICATE-----/{copy=1} copy{print} /-----END CERTIFICATE-----/{exit}' "$NODE_CLIENT_PEM" > "$NODE_CERT"
 awk '/-----BEGIN .*PRIVATE KEY-----/{copy=1} copy{print} /-----END .*PRIVATE KEY-----/{if(copy) exit}' "$NODE_CLIENT_PEM" > "$NODE_KEY"
 if ! grep -q "BEGIN CERTIFICATE" "$NODE_CERT" || ! grep -q "PRIVATE KEY" "$NODE_KEY"; then

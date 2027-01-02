@@ -1,20 +1,7 @@
 diff --git a/gpu/ipc/service/shared_image_stub_validation_unittest.cc b/gpu/ipc/service/shared_image_stub_validation_unittest.cc
 --- a/gpu/ipc/service/shared_image_stub_validation_unittest.cc
 +++ b/gpu/ipc/service/shared_image_stub_validation_unittest.cc
-@@ -17,8 +17,12 @@
- #include "third_party/skia/include/gpu/ganesh/GrTypes.h"
- #include "ui/gfx/color_space.h"
- #include "ui/gfx/geometry/size.h"
- #include "ui/gfx/gpu_memory_buffer_handle.h"
- 
-+#if BUILDFLAG(IS_OZONE) && (BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS))
-+#include "ui/gfx/native_pixmap_handle.h"
-+#endif
-+
- #if BUILDFLAG(IS_MAC)
- #include <CoreFoundation/CoreFoundation.h>
- #include <CoreVideo/CoreVideo.h>
-@@ -72,6 +76,24 @@ TEST(SharedImageStubValidationTest, InvalidClientInfoNotAccepted) {
+@@ -71,5 +71,24 @@
    EXPECT_FALSE(
        ValidateClientInfo(viz::mojom::GpuClientType::kRenderer, metadata));
  }
@@ -36,3 +23,5 @@ diff --git a/gpu/ipc/service/shared_image_stub_validation_unittest.cc b/gpu/ipc/
 +      viz::mojom::GpuClientType::kRenderer, handle, metadata));
 +}
 +#endif  // BUILDFLAG(IS_OZONE) && (BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS))
++
+ #if BUILDFLAG(IS_MAC)

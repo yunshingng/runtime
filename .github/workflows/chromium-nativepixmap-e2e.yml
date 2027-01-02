@@ -44,10 +44,10 @@ jobs:
           set -euxo pipefail
           export PATH="$RUNNER_TEMP/depot_tools:$PATH"
           "$RUNNER_TEMP/depot_tools/ensure_bootstrap"
-          cd "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/chromium"
+          cd "$RUNNER_TEMP/chromium"
           fetch --nohooks --no-history chromium
           cd "$RUNNER_TEMP/chromium/src"
-          gclient sync --no-history
           git rev-parse HEAD | tee "$RUNNER_TEMP/chromium-source-revision.txt"
           df -h
           free -h

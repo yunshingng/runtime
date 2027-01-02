@@ -198,8 +198,8 @@ EOF
 
   wait "$race_pid" || true
   cat "$RACE_LOG"
-  if [[ -f "$RESULTS_FILE" ]] && awk -F, -v uid="$new_uid" '$3 == uid {found=1} END{exit !found}' "$RESULTS_FILE"; then
-    echo "[PROOF] Node A deleted replacement Pod UID=$new_uid assigned to Node B=$NODE_B"
+  if [[ -f "$RESULTS_FILE" ]] && awk -F, -v uid="$new_uid" '$3 == uid && $4 != "" {found=1} END{exit !found}' "$RESULTS_FILE"; then
+    echo "[PROOF] Node A forced replacement Pod UID=$new_uid on Node B=$NODE_B into Terminating"
     return 0
   fi
 

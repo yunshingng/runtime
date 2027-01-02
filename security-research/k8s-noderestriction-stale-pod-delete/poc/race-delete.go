@@ -45,8 +45,8 @@ func main() {
 	}
 	server, caPath, certPath, keyPath := os.Args[1], os.Args[2], os.Args[3], os.Args[4]
 	namespace, podName, oldUID := os.Args[5], os.Args[6], os.Args[7]
-	durationSeconds, _ := strconv.Atoi(os.Args[7])
-	workers, _ := strconv.Atoi(os.Args[8])
+	durationSeconds, _ := strconv.Atoi(os.Args[8])
+	workers, _ := strconv.Atoi(os.Args[9])
 
 	pair, err := tls.X509KeyPair(mustRead(certPath), mustRead(keyPath))
 	if err != nil {

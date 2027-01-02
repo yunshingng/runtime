@@ -155,10 +155,14 @@ fi
 
 # This verb/resource check has no resourceNames field. The RoleBinding below
 # grants only impersonate-on:user-info:get, not ordinary get on secrets.
+set +e
 DIRECT_CAN_I="$("${REQUESTOR[@]}" auth can-i get secrets -n "$NAMESPACE")"
-echo "[BASELINE] requester can-i get secrets: $DIRECT_CAN_I"
-if [[ "$DIRECT_CAN_I" != "no" ]]; then
-  echo "[FAIL] test identity unexpectedly has direct Secret read permission" >&2
+DIRECT_CAN_I_RC=$?
+set -e
+echo "[BASELINE] requester can-i get secrets: $DIRECT_CAN_I (exit=$DIRECT_CAN_I_RC)"
+# kubectl auth can-i exits 1 when the answer is "no"; this is expected.
+if [[ "$DIRECT_CAN_I" != "no" || "$DIRECT_CAN_I_RC" -ne 1 ]]; then
+  echo "[FAIL] test identity unexpectedly has direct Secret read permission or can-i failed unexpectedly" >&2
   exit 1
 fi
 

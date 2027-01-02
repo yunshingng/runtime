@@ -1,0 +1,26 @@
+diff --git a/ui/gfx/linux/native_pixmap_dmabuf_unittest.cc b/ui/gfx/linux/native_pixmap_dmabuf_unittest.cc
+--- a/ui/gfx/linux/native_pixmap_dmabuf_unittest.cc
++++ b/ui/gfx/linux/native_pixmap_dmabuf_unittest.cc
+@@ -73,4 +73,22 @@ TEST_P(NativePixmapDmaBufTest, Convert) {
+   }
+ }
+ 
++TEST(NativePixmapDmaBufRegressionTest, PlaneCountMismatchReadsPastVector) {
++  // NV12 declares two format planes, but this pixmap exposes only one plane
++  // descriptor. The GPU import path asks for plane 1 when binding NV12 planes.
++  gfx::NativePixmapHandle handle;
++  base::ScopedFD fd(open("/dev/zero", O_RDONLY));
++  ASSERT_TRUE(fd.is_valid());
++  handle.planes.emplace_back(128, 0, 8192, std::move(fd));
++
++  scoped_refptr<gfx::NativePixmap> pixmap(new gfx::NativePixmapDmaBuf(
++      gfx::Size(128, 64), viz::MultiPlaneFormat::kNV12, std::move(handle)));
++  ASSERT_TRUE(pixmap->AreDmaBufFdsValid());
++
++  // NativePixmapDmaBuf::GetDmaBufFd uses planes[plane] after a DCHECK.
++  // Release ASAN builds remove that DCHECK and instrument the real access.
++  volatile int stale_fd = pixmap->GetDmaBufFd(1);
++  (void)stale_fd;
++}
++
+ }  // namespace gfx

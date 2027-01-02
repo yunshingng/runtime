@@ -64,7 +64,7 @@ jobs:
         run: |
           set -euxo pipefail
           cd "$RUNNER_TEMP/chromium/src"
-          gn gen out/asan --args='is_debug=false is_component_build=true is_asan=true dcheck_always_on=false symbol_level=1 blink_symbol_level=0 use_ozone=true ozone_platform_drm=true'
+          gn gen out/asan --args='is_debug=false is_component_build=true is_asan=true dcheck_always_on=false symbol_level=1 blink_symbol_level=0 use_ozone=true ozone_platform_x11=true'
           gn args out/asan --list=is_asan
           gn args out/asan --list=ozone_platform_drm
 

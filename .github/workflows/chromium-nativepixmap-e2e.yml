@@ -36,13 +36,14 @@ jobs:
           git clone --depth=1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$RUNNER_TEMP/depot_tools"
           echo "$RUNNER_TEMP/depot_tools" >> "$GITHUB_PATH"
 
-      - name: Fetch Chromium source and dependencies
+      - name: Bootstrap depot_tools and fetch Chromium
         shell: bash
         env:
           DEPOT_TOOLS_UPDATE: "0"
         run: |
           set -euxo pipefail
           export PATH="$RUNNER_TEMP/depot_tools:$PATH"
+          python3 "$RUNNER_TEMP/depot_tools/update_depot_tools"
           cd "$RUNNER_TEMP"
           fetch --nohooks --no-history chromium
           cd "$RUNNER_TEMP/chromium/src"
@@ -104,7 +105,7 @@ jobs:
             echo "ERROR: unmodified validation unexpectedly accepted the regression test."
             exit 1
           fi
-          if ! grep -E '\[  FAILED  \].*RendererNativePixmapPlaneCountMismatchRejected' "$RUNNER_TEMP/baseline-unpatched.log"; then
+          if ! grep -E '\\[  FAILED  \\].*RendererNativePixmapPlaneCountMismatchRejected' "$RUNNER_TEMP/baseline-unpatched.log"; then
             echo "ERROR: test did not fail at the intended plane-count assertion."
             exit 1
           fi

@@ -25,8 +25,17 @@ client certificate from worker A, and repeatedly:
 3. immediately recreates the same Pod name on worker B;
 4. checks whether any successful DELETE response identifies the new Pod UID.
 
+To reduce the timing gap, the concurrent Go client issues the replacement Pod's
+admin-authenticated POST itself immediately after the first successful DELETE
+response for the old Pod. The same Go process continues issuing concurrent DELETEs
+with worker A's actual kubelet client certificate. It also polls the replacement
+Pod through the admin connection for a UID match plus a non-empty
+`metadata.deletionTimestamp`.
+
 The test includes a negative control after cache convergence: worker A's DELETE
-must then be rejected with 403.
+must then be rejected with 403. The disposable control-plane container is CPU
+throttled during the race to widen informer scheduling delay without changing
+Kubernetes code.
 
 This is a race hypothesis until the public CI run logs show the new Pod UID being
 deleted by the old Node identity. A failure to hit the window is not proof that

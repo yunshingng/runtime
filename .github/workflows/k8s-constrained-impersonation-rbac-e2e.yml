@@ -1,0 +1,66 @@
+name: k8s-constrained-impersonation-rbac-e2e
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - security/k8s-constrained-impersonation-rbac-e2e
+    paths:
+      - '.github/workflows/k8s-constrained-impersonation-rbac-e2e.yml'
+      - 'security-research/k8s-constrained-impersonation-rbac/**'
+  pull_request:
+    paths:
+      - '.github/workflows/k8s-constrained-impersonation-rbac-e2e.yml'
+      - 'security-research/k8s-constrained-impersonation-rbac/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: k8s-constrained-impersonation-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  kind-e2e:
+    name: Kubernetes ${{ matrix.kubernetes }} default-gate E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kubernetes: v1.37.0
+            node_image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+          - kubernetes: v1.36.4
+            node_image: kindest/node:v1.36.4@sha256:099e049362a1526b2db71494e1947aae99bd16290d7c895f2b7ea312e3cbfaed
+    steps:
+      - name: Checkout public PoC
+        uses: actions/checkout@v4
+
+      - name: Install pinned Kind v0.33.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSLo kind https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
+          curl -fsSLo kind-linux-amd64.sha256sum https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64.sha256sum
+          sha256sum --check kind-linux-amd64.sha256sum
+          sudo install -m 0755 kind /usr/local/bin/kind
+          kind version
+
+      - name: Install kubectl v1.37.0 with checksum verification
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSLo kubectl https://dl.k8s.io/release/v1.37.0/bin/linux/amd64/kubectl
+          curl -fsSLo kubectl.sha256 https://dl.k8s.io/release/v1.37.0/bin/linux/amd64/kubectl.sha256
+          echo "$(cat kubectl.sha256)  kubectl" | sha256sum --check
+          sudo install -m 0755 kubectl /usr/local/bin/kubectl
+          kubectl version --client
+
+      - name: Run RBAC authorization controls against Kind
+        env:
+          K8S_VERSION: ${{ matrix.kubernetes }}
+          NODE_IMAGE: ${{ matrix.node_image }}
+          KEEP_CLUSTER: "0"
+        shell: bash
+        run: bash security-research/k8s-constrained-impersonation-rbac/poc/run-kind-e2e.sh

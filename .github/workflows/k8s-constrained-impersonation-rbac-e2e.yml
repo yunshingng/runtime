@@ -8,16 +8,14 @@ on:
     paths:
       - '.github/workflows/k8s-constrained-impersonation-rbac-e2e.yml'
       - 'security-research/k8s-constrained-impersonation-rbac/**'
-  pull_request:
-    paths:
-      - '.github/workflows/k8s-constrained-impersonation-rbac-e2e.yml'
-      - 'security-research/k8s-constrained-impersonation-rbac/**'
 
 permissions:
   contents: read
 
+# Keep each push run independent so a stale diagnostic attempt cannot block
+# a newer E2E revision from running.
 concurrency:
-  group: k8s-constrained-impersonation-${{ github.ref }}
+  group: k8s-constrained-impersonation-${{ github.run_id }}
   cancel-in-progress: false
 
 jobs:

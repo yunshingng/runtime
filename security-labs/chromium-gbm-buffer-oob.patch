@@ -1,16 +1,14 @@
 diff --git a/ui/gfx/linux/gbm_wrapper.h b/ui/gfx/linux/gbm_wrapper.h
 --- a/ui/gfx/linux/gbm_wrapper.h
 +++ b/ui/gfx/linux/gbm_wrapper.h
-@@ -7,10 +7,23 @@
- #define UI_GFX_LINUX_GBM_WRAPPER_H_
- 
+@@ -8,3 +8,6 @@
 +#include <cstddef>
  #include <memory>
  
 +#include "base/check.h"
  #include "ui/gfx/linux/gbm_device.h"
 +#include "ui/gfx/native_pixmap_handle.h"
- 
+@@ -12,4 +15,13 @@
  namespace ui {
  
 +namespace gbm_wrapper::internal {
@@ -29,7 +27,7 @@ diff --git a/ui/gfx/linux/gbm_wrapper.h b/ui/gfx/linux/gbm_wrapper.h
 diff --git a/ui/gfx/linux/gbm_wrapper.cc b/ui/gfx/linux/gbm_wrapper.cc
 --- a/ui/gfx/linux/gbm_wrapper.cc
 +++ b/ui/gfx/linux/gbm_wrapper.cc
-@@ -205,4 +205,3 @@
+@@ -205,5 +205,4 @@
    size_t GetNumPlanes() const override { return handle_.planes.size(); }
    int GetPlaneFd(size_t plane) const override {
 -    DCHECK_LT(plane, handle_.planes.size());
@@ -40,9 +38,7 @@ diff --git a/ui/gfx/linux/gbm_wrapper.cc b/ui/gfx/linux/gbm_wrapper.cc
 diff --git a/ui/gfx/linux/gbm_util_unittest.cc b/ui/gfx/linux/gbm_util_unittest.cc
 --- a/ui/gfx/linux/gbm_util_unittest.cc
 +++ b/ui/gfx/linux/gbm_util_unittest.cc
-@@ -5,12 +5,17 @@
- #include "ui/gfx/linux/gbm_util.h"
- 
+@@ -7,9 +7,13 @@
  #include <drm_fourcc.h>
  
 +#include <fcntl.h>
@@ -56,7 +52,7 @@ diff --git a/ui/gfx/linux/gbm_util_unittest.cc b/ui/gfx/linux/gbm_util_unittest.
 +#include "ui/gfx/linux/gbm_wrapper.h"
  
  namespace ui {
-@@ -49,4 +54,18 @@ TEST(GbmUtilTest, SelectGbmModifiersStopsOnModifierNotInList) {
+@@ -45,4 +49,16 @@
    EXPECT_EQ(probes, 1);
  }
  
@@ -66,9 +62,7 @@ diff --git a/ui/gfx/linux/gbm_util_unittest.cc b/ui/gfx/linux/gbm_util_unittest.
 +  ASSERT_TRUE(fd.is_valid());
 +  handle.planes.emplace_back(128, 0, 8192, std::move(fd));
 +
-+  // The actual GBM Buffer::GetPlaneFd implementation delegates to this
-+  // production helper. A renderer-supplied NV12 handle can contain only plane
-+  // zero; requesting plane one must be rejected before this access.
++  // This is the exact production helper used by Buffer::GetPlaneFd.
 +  volatile int invalid_fd =
 +      gbm_wrapper::internal::GetPlaneFdFromHandle(handle, 1);
 +  (void)invalid_fd;

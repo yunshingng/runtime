@@ -20,8 +20,8 @@ def append_target(path: str, marker: str, addition: str) -> None:
         anchor = 'import("//ui/gl/features.gni")'
         if anchor not in text:
             raise SystemExit(f"Could not find GN import anchor: {path}")
-        text = text.replace(anchor, anchor + "\\n" + import_line, 1)
-    p.write_text(text.rstrip() + "\\n\\n" + addition.lstrip() + "\\n")
+        text = text.replace(anchor, anchor + "\n" + import_line, 1)
+    p.write_text(text.rstrip() + "\n\n" + addition.lstrip() + "\n")
 
 
 test_source = r'''// Copyright 2027 The Chromium Authors

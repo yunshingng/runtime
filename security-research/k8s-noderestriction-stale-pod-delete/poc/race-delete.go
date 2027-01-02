@@ -39,18 +39,18 @@ func mustRead(path string) []byte {
 }
 
 func main() {
-	if len(os.Args) != 9 {
-		fmt.Fprintln(os.Stderr, "usage: race-delete <server> <ca.pem> <kubelet-client.pem> <namespace> <pod> <old-uid> <duration-seconds> <workers>")
+	if len(os.Args) != 10 {
+		fmt.Fprintln(os.Stderr, "usage: race-delete <server> <ca.pem> <client-cert.pem> <client-key.pem> <namespace> <pod> <old-uid> <duration-seconds> <workers>")
 		os.Exit(2)
 	}
-	server, caPath, clientPath := os.Args[1], os.Args[2], os.Args[3]
-	namespace, podName, oldUID := os.Args[4], os.Args[5], os.Args[6]
+	server, caPath, certPath, keyPath := os.Args[1], os.Args[2], os.Args[3], os.Args[4]
+	namespace, podName, oldUID := os.Args[5], os.Args[6], os.Args[7]
 	durationSeconds, _ := strconv.Atoi(os.Args[7])
 	workers, _ := strconv.Atoi(os.Args[8])
 
-	pair, err := tls.X509KeyPair(mustRead(clientPath), mustRead(clientPath))
+	pair, err := tls.X509KeyPair(mustRead(certPath), mustRead(keyPath))
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "load combined kubelet client PEM: %v\n", err)
+		fmt.Fprintf(os.Stderr, "load kubelet client certificate/key: %v\n", err)
 		os.Exit(2)
 	}
 	caPool := x509.NewCertPool()

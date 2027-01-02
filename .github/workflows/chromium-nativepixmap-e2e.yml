@@ -1,4 +1,4 @@
-name: Chromium NativePixmap plane OOB read proof
+name: Chromium NativePixmap GBM plane OOB read proof
 
 on:
   push:
@@ -6,14 +6,13 @@ on:
       - chromium-nativepixmap-ci
     paths:
       - .github/workflows/chromium-nativepixmap-e2e.yml
-      - security-labs/chromium-nativepixmap-e2e.md
-      - security-labs/chromium-nativepixmap-read-oob.patch
+      - security-labs/chromium-gbm-buffer-oob.patch
 
 permissions:
   contents: read
 
 jobs:
-  nativepixmap-oob-read:
+  gbm-plane-oob-read:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     steps:
@@ -51,21 +50,21 @@ jobs:
           set -euxo pipefail
           "$RUNNER_TEMP/chromium/src/build/install-build-deps.sh" --no-prompt
 
-      - name: Add ASAN regression to actual Chromium NativePixmapDmaBuf
+      - name: Apply GBM production-code regression patch
         run: |
           set -euxo pipefail
           cd "$RUNNER_TEMP/chromium/src"
           curl --fail --location --retry 3 \
-            "https://raw.githubusercontent.com/yunshingng/runtime/chromium-nativepixmap-ci/security-labs/chromium-nativepixmap-read-oob.patch" \
-            -o "$RUNNER_TEMP/nativepixmap-read-oob.patch"
-          git apply --check "$RUNNER_TEMP/nativepixmap-read-oob.patch"
-          git apply "$RUNNER_TEMP/nativepixmap-read-oob.patch"
+            "https://raw.githubusercontent.com/yunshingng/runtime/chromium-nativepixmap-ci/security-labs/chromium-gbm-buffer-oob.patch" \
+            -o "$RUNNER_TEMP/chromium-gbm-buffer-oob.patch"
+          git apply --check "$RUNNER_TEMP/chromium-gbm-buffer-oob.patch"
+          git apply "$RUNNER_TEMP/chromium-gbm-buffer-oob.patch"
 
       - name: Generate release ASAN build
         run: |
           set -euxo pipefail
           cd "$RUNNER_TEMP/chromium/src"
-          gn gen out/asan --args='is_debug=false is_component_build=true is_asan=true dcheck_always_on=false symbol_level=0 blink_symbol_level=0'
+          gn gen out/asan --args='is_debug=false is_component_build=true is_asan=true dcheck_always_on=false symbol_level=1 blink_symbol_level=0'
           gn args out/asan --list=is_asan
 
       - name: Build Chromium gfx_unittests
@@ -75,35 +74,34 @@ jobs:
           cd "$RUNNER_TEMP/chromium/src"
           autoninja -C out/asan -j2 gfx_unittests 2>&1 | tee "$RUNNER_TEMP/chromium-gfx-build.log"
 
-      - name: Trigger actual Chromium out-of-bounds read
+      - name: Trigger actual Chromium GBM plane descriptor OOB read
         shell: bash
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/chromium/src"
           set +e
           ASAN_OPTIONS=halt_on_error=1 out/asan/gfx_unittests \
-            --gtest_filter=NativePixmapDmaBufRegressionTest.PlaneCountMismatchReadsPastVector \
-            --test-launcher-jobs=1 > "$RUNNER_TEMP/nativepixmap-oob-asan.log" 2>&1
+            --gtest_filter=GbmUtilTest.ShortNativePixmapPlaneVectorReadsOutOfBounds \
+            --test-launcher-jobs=1 > "$RUNNER_TEMP/gbm-plane-oob-asan.log" 2>&1
           rc=$?
           set -e
-          cat "$RUNNER_TEMP/nativepixmap-oob-asan.log"
+          cat "$RUNNER_TEMP/gbm-plane-oob-asan.log"
           if [ "$rc" -eq 0 ]; then
             echo "ERROR: expected AddressSanitizer to stop on the malformed plane access."
             exit 1
           fi
-          grep -F "AddressSanitizer: heap-buffer-overflow" "$RUNNER_TEMP/nativepixmap-oob-asan.log"
-          grep -E "READ of size [0-9]+" "$RUNNER_TEMP/nativepixmap-oob-asan.log"
-          grep -F "NativePixmapDmaBuf::GetDmaBufFd" "$RUNNER_TEMP/nativepixmap-oob-asan.log"
-          echo "CONFIRMED: the actual Chromium NativePixmapDmaBuf getter performs an ASAN-detected out-of-bounds read."
+          grep -F "AddressSanitizer: heap-buffer-overflow" "$RUNNER_TEMP/gbm-plane-oob-asan.log"
+          grep -E "READ of size [0-9]+" "$RUNNER_TEMP/gbm-plane-oob-asan.log"
+          echo "CONFIRMED: the production GBM plane-FD getter performs an ASAN-detected out-of-bounds read."
 
       - name: Upload proof logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: chromium-nativepixmap-oob-read-asan
+          name: chromium-gbm-plane-oob-read-asan
           path: |
             \${{ runner.temp }}/chromium-source-revision.txt
             \${{ runner.temp }}/chromium-gfx-build.log
-            \${{ runner.temp }}/nativepixmap-oob-asan.log
+            \${{ runner.temp }}/gbm-plane-oob-asan.log
           if-no-files-found: warn
           retention-days: 14

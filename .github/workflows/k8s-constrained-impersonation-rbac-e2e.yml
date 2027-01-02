@@ -41,10 +41,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          curl -fsSLo kind https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
+          curl -fsSLo kind-linux-amd64 https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64
           curl -fsSLo kind-linux-amd64.sha256sum https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-amd64.sha256sum
           sha256sum --check kind-linux-amd64.sha256sum
-          sudo install -m 0755 kind /usr/local/bin/kind
+          sudo install -m 0755 kind-linux-amd64 /usr/local/bin/kind
           kind version
 
       - name: Install kubectl v1.37.0 with checksum verification

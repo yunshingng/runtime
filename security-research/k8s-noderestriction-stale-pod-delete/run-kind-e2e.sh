@@ -58,9 +58,11 @@ echo "[INFO] Node B (replacement Pod): $NODE_B"
 # Pod is still bound to that same Node when the deletion is committed.
 echo "[INFO] Discover kubelet credential files inside $NODE_A"
 docker exec "$NODE_A" sh -c 'for d in /var/lib/kubelet/pki /etc/kubernetes/pki /etc/kubernetes; do echo "--- $d"; ls -la "$d" 2>/dev/null || true; done; find /var/lib/kubelet /etc/kubernetes -maxdepth 5 -type f 2>/dev/null | sort | head -n 80'
-docker cp "$NODE_A:/var/lib/kubelet/pki/kubelet-client-current.pem" "$NODE_CLIENT_PEM" || true
+NODE_CERT_REAL="$(docker exec "$NODE_A" readlink -f /var/lib/kubelet/pki/kubelet-client-current.pem)"
+echo "[INFO] Resolved kubelet client cert path: $NODE_CERT_REAL"
+docker cp "$NODE_A:$NODE_CERT_REAL" "$NODE_CLIENT_PEM"
 if [[ ! -s "$NODE_CLIENT_PEM" ]]; then
-  echo "[FAIL] kubelet-client-current.pem not found at the expected location"
+  echo "[FAIL] Resolved kubelet client certificate file is empty"
   exit 1
 fi
 awk '/-----BEGIN CERTIFICATE-----/{copy=1} copy{print} /-----END CERTIFICATE-----/{exit}' "$NODE_CLIENT_PEM" > "$NODE_CERT"

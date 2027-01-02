@@ -141,7 +141,7 @@ SA_KUBECONFIG="$(mktemp)"
 kubectl --kubeconfig="$SA_KUBECONFIG" config set-credentials poc-requestor --token="$TOKEN" >/dev/null
 kubectl --kubeconfig="$SA_KUBECONFIG" config set-context poc-requestor \
   --cluster="$CONTEXT" --user=poc-requestor --namespace="$NAMESPACE" >/dev/null
-REQUESTOR=(kubectl --kubeconfig="$SA_KUBECONFIG" --context=poc-requestor)
+REQUESTOR=(kubectl --request-timeout=20s --kubeconfig="$SA_KUBECONFIG" --context=poc-requestor)
 
 WHOAMI="$("${REQUESTOR[@]}" auth whoami -o jsonpath='{.status.userInfo.username}')"
 WHOAMI_GROUPS="$("${REQUESTOR[@]}" auth whoami -o jsonpath='{.status.userInfo.groups}')"
@@ -153,18 +153,8 @@ if [[ "$WHOAMI" != "$EXPECTED_USER" ]]; then
   exit 1
 fi
 
-# This verb/resource check has no resourceNames field. The RoleBinding below
-# grants only impersonate-on:user-info:get, not ordinary get on secrets.
-set +e
-DIRECT_CAN_I="$("${REQUESTOR[@]}" auth can-i get secrets -n "$NAMESPACE")"
-DIRECT_CAN_I_RC=$?
-set -e
-echo "[BASELINE] requester can-i get secrets: $DIRECT_CAN_I (exit=$DIRECT_CAN_I_RC)"
-# kubectl auth can-i exits 1 when the answer is "no"; this is expected.
-if [[ "$DIRECT_CAN_I" != "no" || "$DIRECT_CAN_I_RC" -ne 1 ]]; then
-  echo "[FAIL] test identity unexpectedly has direct Secret read permission or can-i failed unexpectedly" >&2
-  exit 1
-fi
+# Use a real GET request as the baseline instead of a SelfSubjectAccessReview.
+# The RoleBinding below grants only impersonate-on:user-info:get, not get on secrets.
 
 expect_denied() {
   local label="$1"

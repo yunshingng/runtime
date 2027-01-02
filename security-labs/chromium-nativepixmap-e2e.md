@@ -1,21 +1,26 @@
-# Chromium NativePixmap plane-count regression CI
+# Chromium NativePixmap EGL plane-count ASAN probe
 
-This workflow builds Chromium's gpu_unittests with AddressSanitizer on Ubuntu Linux.
-It adds a regression test for a Linux/Ozone Renderer NativePixmap handle whose plane vector
-is shorter than the declared NV12 format.
+This workflow attempts to compile a focused Chromium unit test under AddressSanitizer.
 
-The job deliberately runs the test twice:
+The injected test constructs Chromium's production `gfx::NativePixmapDmaBuf`
+with a two-plane NV12 format but only one `NativePixmapHandle::planes` entry,
+then invokes the production `ui::NativePixmapEGLBinding::Create()` consumer
+for plane index 1. The expected sanitizer finding is an out-of-bounds read in
+the production pixmap plane getter before EGL import is attempted.
 
-1. With only the regression test added, against the unmodified Chromium validation code.
-   The test is expected to fail, proving the current Renderer validation accepts the mismatch.
-2. After applying the validation change, the same test is expected to pass.
+This is stronger than a standalone model: the test executes Chromium's actual
+`NativePixmapEGLBinding` and `NativePixmapDmaBuf` implementations. It is still
+**not** a complete compromised-Renderer-to-GPU-process reproduction:
+- It does not send the malformed handle through SharedImage Mojo IPC.
+- It does not construct a real `GbmPixmap` using an actual GBM/minigbm device.
+- It does not demonstrate information disclosure, controlled memory corruption,
+  code execution, or exploitability.
 
-This is a real Chromium source build and GPU-service validation unit test. It is NOT
-a hardware-backed Renderer-to-GBM-to-Ozone GPU-process E2E test: GitHub-hosted runners
-do not provide a real DRM NativePixmap device. Do not interpret it as proof of the
-downstream OOB read or exploitability.
+The separate source review traces the missing Renderer validation through the
+SharedImage and GBM code. The run should be treated as confirmation of the
+production EGL consumer's OOB read only if the ASAN log contains a real
+`heap-buffer-overflow` stack trace from the Chromium test binary.
 
-Artifacts include the source revision, baseline failure, patched pass, and build log.
+Workflow link:
+https://github.com/yunshingng/runtime/actions/workflows/chromium-nativepixmap-e2e.yml
 
-
-CI bootstrap follow-up: depot_tools is explicitly initialized before invoking fetch.

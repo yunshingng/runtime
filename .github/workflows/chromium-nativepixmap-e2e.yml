@@ -41,6 +41,7 @@ jobs:
           cd "$RUNNER_TEMP/chromium"
           fetch --nohooks --no-history chromium
           cd "$RUNNER_TEMP/chromium/src"
+          gclient runhooks
           git rev-parse HEAD | tee "$RUNNER_TEMP/chromium-source-revision.txt"
           df -h
           free -h
@@ -94,14 +95,21 @@ jobs:
           grep -E "READ of size [0-9]+" "$RUNNER_TEMP/gbm-plane-oob-asan.log"
           echo "CONFIRMED: the production GBM plane-FD getter performs an ASAN-detected out-of-bounds read."
 
+      - name: Stage proof logs
+        if: always()
+        run: |
+          mkdir -p artifacts
+          for name in chromium-source-revision.txt chromium-gfx-build.log gbm-plane-oob-asan.log; do
+            if [ -f "$RUNNER_TEMP/$name" ]; then
+              cp "$RUNNER_TEMP/$name" artifacts/
+            fi
+          done
+
       - name: Upload proof logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: chromium-gbm-plane-oob-read-asan
-          path: |
-            \${{ runner.temp }}/chromium-source-revision.txt
-            \${{ runner.temp }}/chromium-gfx-build.log
-            \${{ runner.temp }}/gbm-plane-oob-asan.log
+          path: artifacts/
           if-no-files-found: warn
           retention-days: 14

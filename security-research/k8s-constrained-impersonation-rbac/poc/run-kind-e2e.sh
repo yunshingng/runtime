@@ -123,7 +123,29 @@ subjects:
 YAML
 
 TOKEN="$("${K[@]}" -n "$NAMESPACE" create token poc-requestor --duration=10m)"
+if [[ -z "$TOKEN" ]]; then
+  echo "[FAIL] TokenRequest returned an empty token" >&2
+  exit 1
+fi
+echo "[INFO] ServiceAccount token length: ${#TOKEN} characters"
 REQUESTOR=("${K[@]}" --token="$TOKEN")
+
+WHOAMI="$("${REQUESTOR[@]}" auth whoami -o jsonpath='{.status.userInfo.username}')"
+WHOAMI_GROUPS="$("${REQUESTOR[@]}" auth whoami -o jsonpath='{.status.userInfo.groups}')"
+echo "[IDENTITY] username=$WHOAMI"
+echo "[IDENTITY] groups=$WHOAMI_GROUPS"
+EXPECTED_USER="system:serviceaccount:$NAMESPACE:poc-requestor"
+if [[ "$WHOAMI" != "$EXPECTED_USER" ]]; then
+  echo "[FAIL] TokenRequest authenticated as '$WHOAMI', expected '$EXPECTED_USER'" >&2
+  exit 1
+fi
+
+DIRECT_CAN_I="$("${REQUESTOR[@]}" auth can-i get secrets --resource-name="$SECRET_NAME" -n "$NAMESPACE")"
+echo "[BASELINE] requester can-i get named Secret: $DIRECT_CAN_I"
+if [[ "$DIRECT_CAN_I" != "no" ]]; then
+  echo "[FAIL] test identity unexpectedly has direct Secret read permission" >&2
+  exit 1
+fi
 
 expect_denied() {
   local label="$1"

@@ -8,6 +8,7 @@ NAMESPACE="impersonation-poc"
 SECRET_NAME="poc-secret"
 SECRET_MARKER="CONSTRAINED_IMPERSONATION_RBAC_BYPASS_PROVEN"
 CONTEXT="kind-${KIND_CLUSTER_NAME}"
+SA_KUBECONFIG=""
 
 for bin in kind kubectl docker; do
   command -v "$bin" >/dev/null 2>&1 || {
@@ -22,6 +23,9 @@ if kind get clusters | grep -Fxq "$KIND_CLUSTER_NAME"; then
 fi
 
 cleanup() {
+  if [[ -n "${SA_KUBECONFIG:-}" ]]; then
+    rm -f "$SA_KUBECONFIG"
+  fi
   if [[ "${KEEP_CLUSTER:-0}" == "1" ]]; then
     echo "[INFO] KEEP_CLUSTER=1; retaining cluster '$KIND_CLUSTER_NAME'."
   else
@@ -128,7 +132,16 @@ if [[ -z "$TOKEN" ]]; then
   exit 1
 fi
 echo "[INFO] ServiceAccount token length: ${#TOKEN} characters"
-REQUESTOR=("${K[@]}" --token="$TOKEN")
+
+# Kind's default kubeconfig authenticates with the kubernetes-admin client
+# certificate. Passing --token alongside that cert does not switch identity.
+# Use a separate context with a token-only user to guarantee SA authentication.
+SA_KUBECONFIG="$(mktemp)"
+"${K[@]}" config view --raw --flatten > "$SA_KUBECONFIG"
+kubectl --kubeconfig="$SA_KUBECONFIG" config set-credentials poc-requestor --token="$TOKEN" >/dev/null
+kubectl --kubeconfig="$SA_KUBECONFIG" config set-context poc-requestor \
+  --cluster="$CONTEXT" --user=poc-requestor --namespace="$NAMESPACE" >/dev/null
+REQUESTOR=(kubectl --kubeconfig="$SA_KUBECONFIG" --context=poc-requestor)
 
 WHOAMI="$("${REQUESTOR[@]}" auth whoami -o jsonpath='{.status.userInfo.username}')"
 WHOAMI_GROUPS="$("${REQUESTOR[@]}" auth whoami -o jsonpath='{.status.userInfo.groups}')"

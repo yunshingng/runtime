@@ -63,4 +63,5 @@ jobs:
           NODE_IMAGE: ${{ matrix.node_image }}
           KEEP_CLUSTER: "0"
         shell: bash
+        # The script prints and asserts the exact ServiceAccount identity first.
         run: bash security-research/k8s-constrained-impersonation-rbac/poc/run-kind-e2e.sh

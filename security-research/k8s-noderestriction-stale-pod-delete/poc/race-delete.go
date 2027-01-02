@@ -97,6 +97,16 @@ func main() {
 	var count200, count403, count404, count429, countOther, countErrors atomic.Int64
 	var outputMu sync.Mutex
 	var wg sync.WaitGroup
+	var observerWG sync.WaitGroup
+
+	recordProof := func(message string) {
+		if proofSeen.CompareAndSwap(false, true) {
+			fmt.Printf("[PROOF] %s\n", message)
+			if marker := os.Getenv("PROOF_MARKER_FILE"); marker != "" {
+				_ = os.WriteFile(marker, []byte(message+"\n"), 0600)
+			}
+		}
+	}
 
 	createReplacement := func() {
 		createDeadline := time.Now().Add(2 * time.Second)
@@ -119,6 +129,30 @@ func main() {
 				replacementUID.Store(uid)
 				_ = os.WriteFile(os.Getenv("NEW_POD_UID_FILE"), []byte(uid), 0600)
 				fmt.Printf("[CREATE] replacement Pod created by in-process admin client: status=%d uid=%s\n", resp.StatusCode, uid)
+				observerWG.Add(1)
+				go func(candidateUID string) {
+					defer observerWG.Done()
+					getURL := fmt.Sprintf("%s/api/v1/namespaces/%s/pods/%s", server, namespace, podName)
+					for time.Now().Before(deadline) {
+						req, err := http.NewRequest(http.MethodGet, getURL, nil)
+						if err == nil {
+							resp, err := adminClient.Do(req)
+							if err == nil {
+								raw, _ := io.ReadAll(resp.Body)
+								resp.Body.Close()
+								if resp.StatusCode == http.StatusOK {
+									observedUID := responseField(raw, "metadata", "uid")
+									deletionTimestamp := responseField(raw, "metadata", "deletionTimestamp")
+									if observedUID == candidateUID && deletionTimestamp != "" {
+										recordProof(fmt.Sprintf("Node A identity caused replacement UID=%s on Node B to receive deletionTimestamp=%s", candidateUID, deletionTimestamp))
+										return
+									}
+								}
+							}
+						}
+						time.Sleep(5 * time.Millisecond)
+					}
+				}(uid)
 				return
 			}
 			if resp.StatusCode != http.StatusConflict {
@@ -174,9 +208,8 @@ func main() {
 						}
 					}
 
-					if candidate, ok := replacementUID.Load().(string); ok && candidate != "" && uid == candidate && deletionTimestamp != "" {
-						proofSeen.Store(true)
-						fmt.Printf("[PROOF] Node A DELETE set deletionTimestamp on replacement UID=%s\n", candidate)
+					if candidate, ok := replacementUID.Load().(string); ok && candidate != "" && uid == candidate {
+						recordProof(fmt.Sprintf("Node A DELETE response identified replacement UID=%s (deletionTimestamp=%s)", candidate, deletionTimestamp))
 					}
 
 					outputMu.Lock()
@@ -200,6 +233,7 @@ func main() {
 	}
 
 	wg.Wait()
+	observerWG.Wait()
 	nodeClient.CloseIdleConnections()
 	adminClient.CloseIdleConnections()
 	fmt.Printf("[RACE] HTTP 200/202=%d 403=%d 404=%d 429=%d other=%d errors=%d\n",

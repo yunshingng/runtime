@@ -1,4 +1,4 @@
-name: Chromium NativePixmap plane-count regression
+name: Chromium NativePixmap plane OOB read proof
 
 on:
   push:
@@ -7,37 +7,31 @@ on:
     paths:
       - .github/workflows/chromium-nativepixmap-e2e.yml
       - security-labs/chromium-nativepixmap-e2e.md
-      - security-labs/chromium-plane-count-test-only.patch
-      - security-labs/chromium-plane-count-validation-only.patch
+      - security-labs/chromium-nativepixmap-read-oob.patch
 
 permissions:
   contents: read
 
 jobs:
-  chromium-gpu-validation-regression:
+  nativepixmap-oob-read:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     steps:
       - name: Record runner capacity
-        shell: bash
         run: |
           set -euxo pipefail
           uname -a
           nproc
           free -h
           df -h
-          sudo apt-get clean
-          df -h
 
       - name: Install depot_tools
-        shell: bash
         run: |
           set -euxo pipefail
           git clone --depth=1 https://chromium.googlesource.com/chromium/tools/depot_tools.git "$RUNNER_TEMP/depot_tools"
           echo "$RUNNER_TEMP/depot_tools" >> "$GITHUB_PATH"
 
-      - name: Bootstrap depot_tools and fetch Chromium
-        shell: bash
+      - name: Bootstrap and fetch Chromium
         env:
           DEPOT_TOOLS_UPDATE: "0"
         run: |
@@ -53,100 +47,63 @@ jobs:
           free -h
 
       - name: Install Chromium Linux build dependencies
-        shell: bash
         run: |
           set -euxo pipefail
           "$RUNNER_TEMP/chromium/src/build/install-build-deps.sh" --no-prompt
 
-      - name: Download regression patches
-        shell: bash
-        run: |
-          set -euxo pipefail
-          mkdir -p "$RUNNER_TEMP/chromium-patches"
-          base="https://raw.githubusercontent.com/yunshingng/runtime/chromium-nativepixmap-ci/security-labs"
-          curl --fail --location --retry 3 "$base/chromium-plane-count-test-only.patch" -o "$RUNNER_TEMP/chromium-patches/test-only.patch"
-          curl --fail --location --retry 3 "$base/chromium-plane-count-validation-only.patch" -o "$RUNNER_TEMP/chromium-patches/validation-only.patch"
-          sha256sum "$RUNNER_TEMP/chromium-patches/"*.patch
-
-      - name: Add regression test to unmodified Chromium
-        shell: bash
+      - name: Add ASAN regression to actual Chromium NativePixmapDmaBuf
         run: |
           set -euxo pipefail
           cd "$RUNNER_TEMP/chromium/src"
-          git apply --check "$RUNNER_TEMP/chromium-patches/test-only.patch"
-          git apply "$RUNNER_TEMP/chromium-patches/test-only.patch"
+          curl --fail --location --retry 3 \
+            "https://raw.githubusercontent.com/yunshingng/runtime/chromium-nativepixmap-ci/security-labs/chromium-nativepixmap-read-oob.patch" \
+            -o "$RUNNER_TEMP/nativepixmap-read-oob.patch"
+          git apply --check "$RUNNER_TEMP/nativepixmap-read-oob.patch"
+          git apply "$RUNNER_TEMP/nativepixmap-read-oob.patch"
 
-      - name: Generate ASAN build
-        shell: bash
+      - name: Generate release ASAN build
         run: |
           set -euxo pipefail
           cd "$RUNNER_TEMP/chromium/src"
           gn gen out/asan --args='is_debug=false is_component_build=true is_asan=true dcheck_always_on=false symbol_level=0 blink_symbol_level=0'
           gn args out/asan --list=is_asan
 
-      - name: Build Chromium GPU unit tests
+      - name: Build Chromium gfx_unittests
         shell: bash
         run: |
           set -euxo pipefail
           cd "$RUNNER_TEMP/chromium/src"
-          autoninja -C out/asan -j2 gpu_unittests 2>&1 | tee "$RUNNER_TEMP/chromium-build.log"
+          autoninja -C out/asan -j2 gfx_unittests 2>&1 | tee "$RUNNER_TEMP/chromium-gfx-build.log"
 
-      - name: Prove baseline regression (expected failure)
+      - name: Trigger actual Chromium out-of-bounds read
         shell: bash
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/chromium/src"
           set +e
-          out/asan/gpu_unittests --gtest_filter=SharedImageStubValidationTest.RendererNativePixmapPlaneCountMismatchRejected --test-launcher-jobs=1 > "$RUNNER_TEMP/baseline-unpatched.log" 2>&1
+          ASAN_OPTIONS=halt_on_error=1 out/asan/gfx_unittests \
+            --gtest_filter=NativePixmapDmaBufRegressionTest.PlaneCountMismatchReadsPastVector \
+            --test-launcher-jobs=1 > "$RUNNER_TEMP/nativepixmap-oob-asan.log" 2>&1
           rc=$?
           set -e
-          cat "$RUNNER_TEMP/baseline-unpatched.log"
+          cat "$RUNNER_TEMP/nativepixmap-oob-asan.log"
           if [ "$rc" -eq 0 ]; then
-            echo "ERROR: unmodified validation unexpectedly accepted the regression test."
+            echo "ERROR: expected AddressSanitizer to stop on the malformed plane access."
             exit 1
           fi
-          if ! grep -E '\\[  FAILED  \\].*RendererNativePixmapPlaneCountMismatchRejected' "$RUNNER_TEMP/baseline-unpatched.log"; then
-            echo "ERROR: test did not fail at the intended plane-count assertion."
-            exit 1
-          fi
-          echo "Confirmed: baseline Renderer validation does not reject the short NV12 plane vector."
+          grep -F "AddressSanitizer: heap-buffer-overflow" "$RUNNER_TEMP/nativepixmap-oob-asan.log"
+          grep -E "READ of size [0-9]+" "$RUNNER_TEMP/nativepixmap-oob-asan.log"
+          grep -F "NativePixmapDmaBuf::GetDmaBufFd" "$RUNNER_TEMP/nativepixmap-oob-asan.log"
+          echo "CONFIRMED: the actual Chromium NativePixmapDmaBuf getter performs an ASAN-detected out-of-bounds read."
 
-      - name: Apply validation fix
-        shell: bash
-        run: |
-          set -euxo pipefail
-          cd "$RUNNER_TEMP/chromium/src"
-          git apply --check "$RUNNER_TEMP/chromium-patches/validation-only.patch"
-          git apply "$RUNNER_TEMP/chromium-patches/validation-only.patch"
-
-      - name: Rebuild patched GPU unit tests
-        shell: bash
-        run: |
-          set -euxo pipefail
-          cd "$RUNNER_TEMP/chromium/src"
-          autoninja -C out/asan -j2 gpu_unittests 2>&1 | tee "$RUNNER_TEMP/chromium-patched-build.log"
-
-      - name: Verify patched regression test passes
-        shell: bash
-        run: |
-          set -euxo pipefail
-          cd "$RUNNER_TEMP/chromium/src"
-          out/asan/gpu_unittests --gtest_filter=SharedImageStubValidationTest.RendererNativePixmapPlaneCountMismatchRejected --test-launcher-jobs=1 2>&1 | tee "$RUNNER_TEMP/patched-regression.log"
-
-      - name: Collect logs
-        if: always()
-        shell: bash
-        run: |
-          mkdir -p artifacts
-          for f in chromium-source-revision.txt chromium-build.log chromium-patched-build.log baseline-unpatched.log patched-regression.log; do
-            if [ -f "$RUNNER_TEMP/$f" ]; then cp "$RUNNER_TEMP/$f" artifacts/; fi
-          done
-
-      - name: Upload CI evidence
+      - name: Upload proof logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: chromium-nativepixmap-plane-count-ci
+          name: chromium-nativepixmap-oob-read-asan
+          path: |
+            \${{ runner.temp }}/chromium-source-revision.txt
+            \${{ runner.temp }}/chromium-gfx-build.log
+            \${{ runner.temp }}/nativepixmap-oob-asan.log
           if-no-files-found: warn
           retention-days: 14
-          path: artifacts/

@@ -1,9 +1,7 @@
 diff --git a/gpu/ipc/service/shared_image_stub_validation.cc b/gpu/ipc/service/shared_image_stub_validation.cc
 --- a/gpu/ipc/service/shared_image_stub_validation.cc
 +++ b/gpu/ipc/service/shared_image_stub_validation.cc
-@@ -171,7 +171,12 @@ bool ValidateGpuMemoryBufferHandleWithMetadata(
-   }
- 
+@@ -173,3 +173,8 @@
  #if BUILDFLAG(IS_OZONE)
 -  if (client_type == viz::mojom::GpuClientType::kOOPVD &&
 +  bool validate_native_pixmap =
@@ -13,5 +11,3 @@ diff --git a/gpu/ipc/service/shared_image_stub_validation.cc b/gpu/ipc/service/s
 +#endif
 +  if (validate_native_pixmap &&
        buffer_handle.type == gfx::NATIVE_PIXMAP) {
-     const auto& pixmap_handle = buffer_handle.native_pixmap_handle();
-     auto format = metadata.format;

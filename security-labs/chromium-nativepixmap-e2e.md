@@ -16,3 +16,6 @@ do not provide a real DRM NativePixmap device. Do not interpret it as proof of t
 downstream OOB read or exploitability.
 
 Artifacts include the source revision, baseline failure, patched pass, and build log.
+
+
+CI bootstrap follow-up: depot_tools is explicitly initialized before invoking fetch.

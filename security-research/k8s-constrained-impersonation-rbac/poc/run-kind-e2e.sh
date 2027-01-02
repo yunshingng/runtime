@@ -153,8 +153,10 @@ if [[ "$WHOAMI" != "$EXPECTED_USER" ]]; then
   exit 1
 fi
 
-DIRECT_CAN_I="$("${REQUESTOR[@]}" auth can-i get secrets --resource-name="$SECRET_NAME" -n "$NAMESPACE")"
-echo "[BASELINE] requester can-i get named Secret: $DIRECT_CAN_I"
+# This verb/resource check has no resourceNames field. The RoleBinding below
+# grants only impersonate-on:user-info:get, not ordinary get on secrets.
+DIRECT_CAN_I="$("${REQUESTOR[@]}" auth can-i get secrets -n "$NAMESPACE")"
+echo "[BASELINE] requester can-i get secrets: $DIRECT_CAN_I"
 if [[ "$DIRECT_CAN_I" != "no" ]]; then
   echo "[FAIL] test identity unexpectedly has direct Secret read permission" >&2
   exit 1

@@ -1,0 +1,77 @@
+diff --git a/ui/gfx/linux/gbm_wrapper.h b/ui/gfx/linux/gbm_wrapper.h
+--- a/ui/gfx/linux/gbm_wrapper.h
++++ b/ui/gfx/linux/gbm_wrapper.h
+@@ -7,10 +7,23 @@
+ #define UI_GFX_LINUX_GBM_WRAPPER_H_
+ 
++#include <cstddef>
+ #include <memory>
+ 
++#include "base/check.h"
+ #include "ui/gfx/linux/gbm_device.h"
++#include "ui/gfx/native_pixmap_handle.h"
+ 
+ namespace ui {
+ 
++namespace gbm_wrapper::internal {
++
++inline int GetPlaneFdFromHandle(const gfx::NativePixmapHandle& handle,
++                                std::size_t plane) {
++  DCHECK_LT(plane, handle.planes.size());
++  return handle.planes[plane].fd.get();
++}
++
++}  // namespace gbm_wrapper::internal
++
+ std::unique_ptr<ui::GbmDevice> CreateGbmDevice(int fd);
+ std::unique_ptr<ui::GbmDevice> WrapGbmDevice(gbm_device* device);
+ 
+diff --git a/ui/gfx/linux/gbm_wrapper.cc b/ui/gfx/linux/gbm_wrapper.cc
+--- a/ui/gfx/linux/gbm_wrapper.cc
++++ b/ui/gfx/linux/gbm_wrapper.cc
+@@ -205,4 +205,3 @@
+   size_t GetNumPlanes() const override { return handle_.planes.size(); }
+   int GetPlaneFd(size_t plane) const override {
+-    DCHECK_LT(plane, handle_.planes.size());
+-    return handle_.planes[plane].fd.get();
++    return gbm_wrapper::internal::GetPlaneFdFromHandle(handle_, plane);
+   }
+ 
+diff --git a/ui/gfx/linux/gbm_util_unittest.cc b/ui/gfx/linux/gbm_util_unittest.cc
+--- a/ui/gfx/linux/gbm_util_unittest.cc
++++ b/ui/gfx/linux/gbm_util_unittest.cc
+@@ -5,12 +5,17 @@
+ #include "ui/gfx/linux/gbm_util.h"
+ 
+ #include <drm_fourcc.h>
+ 
++#include <fcntl.h>
+ #include <optional>
++#include <utility>
+ #include <vector>
+ 
++#include "base/files/scoped_file.h"
+ #include "testing/gmock/include/gmock/gmock.h"
+ #include "testing/gtest/include/gtest/gtest.h"
++#include "ui/gfx/linux/gbm_wrapper.h"
+ 
+ namespace ui {
+@@ -49,4 +54,18 @@ TEST(GbmUtilTest, SelectGbmModifiersStopsOnModifierNotInList) {
+   EXPECT_EQ(probes, 1);
+ }
+ 
++TEST(GbmUtilTest, ShortNativePixmapPlaneVectorReadsOutOfBounds) {
++  gfx::NativePixmapHandle handle;
++  base::ScopedFD fd(open("/dev/zero", O_RDONLY));
++  ASSERT_TRUE(fd.is_valid());
++  handle.planes.emplace_back(128, 0, 8192, std::move(fd));
++
++  // The actual GBM Buffer::GetPlaneFd implementation delegates to this
++  // production helper. A renderer-supplied NV12 handle can contain only plane
++  // zero; requesting plane one must be rejected before this access.
++  volatile int invalid_fd =
++      gbm_wrapper::internal::GetPlaneFdFromHandle(handle, 1);
++  (void)invalid_fd;
++}
++
+ }  // namespace ui

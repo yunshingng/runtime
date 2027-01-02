@@ -1,0 +1,38 @@
+diff --git a/gpu/ipc/service/shared_image_stub_validation_unittest.cc b/gpu/ipc/service/shared_image_stub_validation_unittest.cc
+--- a/gpu/ipc/service/shared_image_stub_validation_unittest.cc
++++ b/gpu/ipc/service/shared_image_stub_validation_unittest.cc
+@@ -17,8 +17,12 @@
+ #include "third_party/skia/include/gpu/ganesh/GrTypes.h"
+ #include "ui/gfx/color_space.h"
+ #include "ui/gfx/geometry/size.h"
+ #include "ui/gfx/gpu_memory_buffer_handle.h"
+ 
++#if BUILDFLAG(IS_OZONE) && (BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS))
++#include "ui/gfx/native_pixmap_handle.h"
++#endif
++
+ #if BUILDFLAG(IS_MAC)
+ #include <CoreFoundation/CoreFoundation.h>
+ #include <CoreVideo/CoreVideo.h>
+@@ -72,6 +76,24 @@ TEST(SharedImageStubValidationTest, InvalidClientInfoNotAccepted) {
+   EXPECT_FALSE(
+       ValidateClientInfo(viz::mojom::GpuClientType::kRenderer, metadata));
+ }
+ 
++#if BUILDFLAG(IS_OZONE) && (BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS))
++TEST(SharedImageStubValidationTest,
++     RendererNativePixmapPlaneCountMismatchRejected) {
++  gfx::NativePixmapHandle pixmap_handle;
++  // NV12 has two format planes. A one-entry handle must be rejected before
++  // the imported pixmap reaches a GPU representation.
++  pixmap_handle.planes.emplace_back();
++  gfx::GpuMemoryBufferHandle handle(std::move(pixmap_handle));
++
++  SharedImageMetadata metadata;
++  metadata.format = viz::MultiPlaneFormat::kNV12;
++  metadata.size = gfx::Size(64, 64);
++
++  EXPECT_FALSE(ValidateGpuMemoryBufferHandleWithMetadata(
++      viz::mojom::GpuClientType::kRenderer, handle, metadata));
++}
++#endif  // BUILDFLAG(IS_OZONE) && (BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS))

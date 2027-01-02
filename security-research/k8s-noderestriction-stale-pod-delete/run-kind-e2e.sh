@@ -289,7 +289,7 @@ EOF
   echo "[INFO] Start concurrent DELETEs using Node A's real kubelet certificate"
   RESULTS_FILE="$RESULTS_FILE" OLD_DELETED_MARKER="$OLD_DELETED_MARKER" \
     "$WORK_DIR/race-delete" "$SERVER" "$CA_FILE" "$NODE_CLIENT_PEM" \
-    "$NAMESPACE" "$pod_name" "$old_uid" 5 64 > "$RACE_LOG" 2>&1 &
+    "$NODE_CERT" "$NODE_KEY" "$NAMESPACE" "$pod_name" "$old_uid" 5 64 > "$RACE_LOG" 2>&1 &
   local race_pid=$!
 
   # Wait only for Node A to delete the old Pod. The same-name replacement is
